@@ -5,7 +5,9 @@
 // the count, the slope, the odd/even balance and a drawn spectrum, brought to one loudness with
 // the others; Damp brings the higher ones down faster through each note. Every partial's level
 // and phase step is ramped across the block, through the cuts at note edges, so moving any
-// control is click-free.
+// control is click-free. Peak and Focus multiply each partial's level by a raised cosine of its
+// distance from Peak (see the header of the browser file), and Lock and Clear latch and release
+// partials on a rising edge, for every voice.
 
 #include "own/pd-own.h"
 #include "own/dsp/adsr.h"
@@ -36,6 +38,8 @@ constexpr double kNyquistFade = 0.05;
 constexpr double kDampRate = 10;
 constexpr double kVoiceGain = 0.32;
 constexpr double kSilentPower = 1e-12;
+/** A trigger counts as pressed at or above this, as the Looper's. */
+constexpr double kPress = 0.5;
 
 /** The shared sine table; one more entry repeats the first, so a read never wraps. */
 struct SineTable {
@@ -221,6 +225,10 @@ struct Device : pd_own::Device<ids::kCount, 2> {
   /** A drawn spectrum, by Spectrum slot. Copied: the host's memory is not ours. */
   struct Drawn { float table[kShapePoints]; int length = 0; };
   Pool<Drawn> spectra;
+  /** The latched partials, shared by every voice; Lock and Clear as the last sample read them. */
+  bool locks[kPartials];
+  bool lockHeld = false;
+  bool clearHeld = false;
 
   void pd_init(double sr) {
     sampleRate = sr;
@@ -232,6 +240,9 @@ struct Device : pd_own::Device<ids::kCount, 2> {
     clock = 0;
     seed = 1;
     eventCount = 0;
+    for (int k = 0; k < kPartials; ++k) locks[k] = false;
+    lockHeld = false;
+    clearHeld = false;
   }
 
   void pd_note_on(float note, float velocity) { pd_note_on_at(note, velocity, 0); }
@@ -284,6 +295,22 @@ struct Device : pd_own::Device<ids::kCount, 2> {
     return isMoving(id) && frames > 0 ? static_cast<double>(pb[id][frames - 1]) : static_cast<double>(p[id]);
   }
 
+  /** Lock and Clear: a rising edge on either, read sample by sample in order (see the browser's). */
+  void triggers(int frames) {
+    for (int i = 0; i < frames; ++i) {
+      const bool clear = ctl(ids::clear, i) >= kPress;
+      if (clear && !clearHeld) for (int k = 0; k < kPartials; ++k) locks[k] = false;
+      clearHeld = clear;
+      const bool lock = ctl(ids::lock, i) >= kPress;
+      if (lock && !lockHeld) {
+        const double nearest = std::floor(ctl(ids::peak, i) + 0.5);
+        const int n = nearest < 1 ? 1 : (nearest > kPartials ? kPartials : static_cast<int>(nearest));
+        locks[n - 1] = true;
+      }
+      lockHeld = lock;
+    }
+  }
+
   /** The block's partials - ratios, levels, damping - from the controls where the block ends. */
   void prepare(int frames) {
     Params& q = params;
@@ -298,6 +325,9 @@ struct Device : pd_own::Device<ids::kCount, 2> {
     const Drawn* drawn = slot >= 1 && slot < spectra.size() && spectra[slot].length > 0 ? &spectra[slot] : nullptr;
     const float* table = drawn ? drawn->table : nullptr;
     const int length = drawn ? drawn->length : 0;
+    triggers(frames);
+    const double middle = std::fmin(partials, std::fmax(1.0, last(ids::peak, frames)));
+    const double sharp = std::fmin(1.0, std::fmax(0.0, last(ids::focus, frames)));
     const double oddLevel = std::fmin(1.0, 1 + odd);
     const double evenLevel = std::fmin(1.0, 1 - odd);
     for (int k = 0; k < kPartials; ++k) {
@@ -307,7 +337,9 @@ struct Device : pd_own::Device<ids::kCount, 2> {
       const double count01 = std::fmin(1.0, std::fmax(0.0, partials - k));
       const double slope = std::pow(10.0, (tilt * std::log2(ratio)) / 20);
       const double parity = n % 2 == 1 ? oddLevel : evenLevel;
-      q.base[k] = count01 * slope * parity * spectrumLevel(table, length, static_cast<double>(k) / (kPartials - 1));
+      double near = 1;
+      if (sharp > 0) near = locks[k] ? 1 : 0.5 * (1 + std::cos(M_PI * std::fmin(1.0, std::fabs(n - middle) * sharp)));
+      q.base[k] = count01 * slope * parity * spectrumLevel(table, length, static_cast<double>(k) / (kPartials - 1)) * near;
       q.dampMul[k] = std::exp(-(kDampRate * damp * (ratio - 1)) / sr);
     }
     q.attack = last(ids::ampenv_attack, frames);

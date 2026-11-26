@@ -1651,7 +1651,7 @@ function partialsFigure(descriptor, figure, read, sampleRate, { shapes, extras }
   const stretch = read('stretch') ?? 0;
   shapePartials({
     partials: read('partials') ?? 16, tilt: read('tilt') ?? 0, odd: read('odd') ?? 0, stretch, damp: read('damp') ?? 0,
-    table: drawn?.points ?? null,
+    table: drawn?.points ?? null, peak: read('peak') ?? 1, focus: read('focus') ?? 0,
   }, sampleRate, ratio, base, dampMul);
   const hz = midiToHz(PARTIALS_NOTE);
   const level = new Float64Array(ADDITIVE_PARTIALS);

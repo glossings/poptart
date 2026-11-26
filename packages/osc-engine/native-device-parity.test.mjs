@@ -472,6 +472,12 @@ const PINNED = {
     { partials: 48, stretch: -0.3, damp: 1, odd: 0.6, tilt: -3 },
     { partials: 40, odd: -1, tilt: -9 },
     { glide: 0.05 },
+    // Peak between partials and on them, Focus from a wide hill to a single partial, with the
+    // levels still shaped by Tilt, Odd and Damp.
+    { partials: 40, peak: 7.5, focus: 0.15 },
+    { partials: 24, peak: 5, focus: 1, tilt: 0 },
+    { partials: 24, peak: 5.4, focus: 1, damp: 0.5, odd: 0.5 },
+    { partials: 12, peak: 30, focus: 0.6, stretch: 0.03 },
   ],
   // Every preset it ships; every shape on both oscillators with sync, sub and noise; each filter
   // type at the top of Resonance and Drive; the ends of Key Track and Env Amount; and one voice
@@ -958,7 +964,7 @@ function sweptValues(param, frames, hz = 300) {
 }
 
 /** The browser's processor with one control swept, handed it as the worklet would: per block. */
-function runBrowserSwept(descriptor, { values, input, frames, notes, channels, sweptId, swept }) {
+function runBrowserSwept(descriptor, { values, input, frames, notes, channels, sweptId, swept, also = {} }) {
   const params = {};
   descriptor.params.forEach((p, i) => { params[p.id] = Math.fround(values[i]); });
   const out = new Float32Array(frames * outChannelsOf(descriptor));
@@ -973,6 +979,7 @@ function runBrowserSwept(descriptor, { values, input, frames, notes, channels, s
   for (let at = 0; at < frames; at += BLOCK) {
     const n = Math.min(BLOCK, frames - at);
     params[sweptId] = swept.subarray(at, at + n);
+    for (const [id, one] of Object.entries(also)) params[id] = one.subarray(at, at + n);
     left.fill(0);
     right.fill(0);
     if (synth) {
@@ -1235,7 +1242,7 @@ for (const id of SLIDERS) {
 // and step ramped there across the block, on both engines - so a signal on any of them has to come
 // out the same, and has to be heard moving.
 
-for (const param of ['partials', 'tilt', 'odd', 'stretch', 'damp']) {
+for (const param of ['partials', 'tilt', 'odd', 'stretch', 'damp', 'peak', 'focus']) {
   test(`Additive follows a signal on ${param} the same on both engines`, { skip: compiler ? false : 'no clang++' }, () => {
     const binary = buildHarness(devices);
     const { device } = devices.find((d) => d.id === 'Additive');
@@ -1243,7 +1250,7 @@ for (const param of ['partials', 'tilt', 'odd', 'stretch', 'damp']) {
     const index = device.params.findIndex((p) => p.id === param);
     const swept = sweptValues(device.params[index], frames, 20);
     const file = writeFile(path.join(WORK, `Additive-${param}.f32`), swept);
-    const values = device.params.map((p) => (p.id === 'partials' && param !== 'partials' ? 48 : p.default));
+    const values = device.params.map((p) => (p.id === 'partials' && param !== 'partials' ? 48 : p.id === 'focus' && param === 'peak' ? 0.7 : p.id === 'peak' && param === 'focus' ? 9.5 : p.default));
     const notes = [{ frame: 0, note: 45, velocity: 0.9 }, { frame: BLOCK * 3, note: 52, velocity: 0.7 }, { frame: BLOCK * 16, note: 45, velocity: 0 }];
     const input = new Float32Array(frames * 2);
     const native = runNative(binary, { id: 'Additive', values, input, frames, notes, moving: [{ param: index, file }] });
@@ -1256,6 +1263,36 @@ for (const param of ['partials', 'tilt', 'odd', 'stretch', 'damp']) {
     assert.ok(differs > 1e-3, `moving ${param} sounded no different from leaving it`);
   });
 }
+
+// Lock and Clear are triggers read on a rising edge, sample by sample, with Peak moving between
+// them: a chord sounding, a note started after two locks, a Clear, and a lock again.
+test('Additive latches and clears partials the same on both engines', { skip: compiler ? false : 'no clang++' }, () => {
+  const binary = buildHarness(devices);
+  const { device } = devices.find((d) => d.id === 'Additive');
+  const index = (id) => device.params.findIndex((p) => p.id === id);
+  const frames = BLOCK * 40;
+  const pulse = (...spans) => Float32Array.from({ length: frames }, (_, i) => (spans.some(([a, b]) => i >= a && i < b) ? 1 : 0));
+  const peak = Float32Array.from({ length: frames }, (_, i) => Math.fround(2.2 + 14 * (i / frames) + 3 * Math.sin((2 * Math.PI * 5 * i) / SAMPLE_RATE)));
+  const lock = pulse([BLOCK * 6 + 17, BLOCK * 6 + 90], [BLOCK * 12, BLOCK * 14], [BLOCK * 24 + 5, BLOCK * 24 + 6], [BLOCK * 30 + 40, BLOCK * 31]);
+  const clear = pulse([BLOCK * 20 + 64, BLOCK * 20 + 70]);
+  const sweeps = { peak, lock, clear };
+  const files = Object.fromEntries(Object.entries(sweeps).map(([id, v]) => [id, writeFile(path.join(WORK, `Additive-${id}.f32`), v)]));
+  const values = device.params.map((p) => ({ partials: 32, focus: 0.8, tilt: -3, damp: 0.2 })[p.id] ?? p.default);
+  const notes = [
+    { frame: 0, note: 45, velocity: 0.9 }, { frame: BLOCK * 3, note: 52, velocity: 0.7 },
+    { frame: BLOCK * 16 + 9, note: 57, velocity: 0.8 }, { frame: BLOCK * 34, note: 45, velocity: 0 },
+  ];
+  const input = new Float32Array(frames * 2);
+  const native = runNative(binary, { id: 'Additive', values, input, frames, notes, moving: Object.keys(sweeps).map((id) => ({ param: index(id), file: files[id] })) });
+  const browser = runBrowserSwept(device, { values, input, frames, notes, channels: 2, sweptId: 'peak', swept: peak, also: { lock, clear } });
+  const { rmsA } = compare('Additive', 'latching and clearing partials', native, browser);
+  assert.ok(rmsA > 1e-3, 'nothing came out');
+  // And the latches are heard: with no Lock at all the same run comes out otherwise.
+  const none = runBrowserSwept(device, { values, input, frames, notes, channels: 2, sweptId: 'peak', swept: peak, also: { lock: pulse(), clear } });
+  let differs = 0;
+  for (let i = 0; i < none.length; i++) differs = Math.max(differs, Math.abs(none[i] - browser[i]));
+  assert.ok(differs > 1e-3, 'Lock made no difference');
+});
 
 test('a drawn Additive spectrum plays the same on both engines', { skip: compiler ? false : 'no clang++' }, () => {
   const binary = buildHarness(devices);

@@ -350,6 +350,64 @@
           "open": true
         },
         {
+          "id": "peak",
+          "name": "Peak",
+          "min": 1,
+          "max": 64,
+          "default": 1,
+          "step": 0,
+          "curve": "lin",
+          "curveExp": 2,
+          "unit": "",
+          "ui": "knob",
+          "group": "Peak",
+          "rate": "a"
+        },
+        {
+          "id": "focus",
+          "name": "Focus",
+          "min": 0,
+          "max": 1,
+          "default": 0,
+          "step": 0,
+          "curve": "lin",
+          "curveExp": 2,
+          "unit": "",
+          "ui": "knob",
+          "group": "Peak",
+          "rate": "a"
+        },
+        {
+          "id": "lock",
+          "name": "Lock",
+          "min": 0,
+          "max": 1,
+          "default": 0,
+          "step": 0,
+          "curve": "lin",
+          "curveExp": 2,
+          "unit": "",
+          "ui": "button",
+          "group": "Peak",
+          "rate": "a",
+          "saved": false
+        },
+        {
+          "id": "clear",
+          "name": "Clear",
+          "min": 0,
+          "max": 1,
+          "default": 0,
+          "step": 0,
+          "curve": "lin",
+          "curveExp": 2,
+          "unit": "",
+          "ui": "button",
+          "group": "Peak",
+          "rate": "a",
+          "saved": false
+        },
+        {
           "id": "ampenv.attack",
           "name": "Amp Attack",
           "min": 0,
@@ -556,6 +614,36 @@
           "ampenv.attack": 0.08,
           "ampenv.sustain": 1,
           "ampenv.release": 0.2
+        },
+        "swell": {
+          "partials": 32,
+          "tilt": -2,
+          "peak": 6,
+          "focus": 0.35,
+          "ampenv.attack": 0.5,
+          "ampenv.sustain": 1,
+          "ampenv.release": 1
+        },
+        "reed": {
+          "partials": 40,
+          "tilt": -4,
+          "odd": 1,
+          "peak": 9,
+          "focus": 0.18,
+          "ampenv.attack": 0.03,
+          "ampenv.sustain": 1,
+          "ampenv.release": 0.15
+        },
+        "whistle": {
+          "partials": 24,
+          "tilt": 0,
+          "stretch": 0.02,
+          "peak": 12,
+          "focus": 0.9,
+          "damp": 0.2,
+          "ampenv.decay": 2,
+          "ampenv.sustain": 0,
+          "ampenv.release": 0.8
         },
         "buzz": {
           "partials": 64,

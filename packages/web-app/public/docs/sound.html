@@ -42,7 +42,7 @@
           <tr><td><code>Granular</code></td><td>a sample played as a cloud of grains</td></tr>
           <tr><td><code>Noise</code></td><td>noise in ten colors, from white to brown and on to velvet, crackle, digital, stepped and chaos</td></tr>
           <tr><td><code>Formant</code></td><td>a spectral peak that stays put while the note moves: VOSIM pulse trains, or a driven impulse fired every cycle</td></tr>
-          <tr><td><code>Additive</code></td><td>up to sixty-four sine partials a voice, shaped by a slope, the balance of odd and even, a stretch toward bells, damping that darkens each note as it rings, and a spectrum you draw as a named shape</td></tr>
+          <tr><td><code>Additive</code></td><td>up to sixty-four sine partials a voice, shaped by a slope, the balance of odd and even, a stretch toward bells, damping that darkens each note as it rings, a spectrum you draw as a named shape, and a movable peak that can latch partials</td></tr>
           <tr><td><code>Analog</code></td><td>two drifting oscillators, a sub and noise through an analog filter circuit with its own envelope on every voice: acid lines, basses, leads, pads, brass and strings (one voice is a monosynth)</td></tr>
           <tr><td><code>Acid</code></td><td>an acid bassline voice modeled from its circuit: saw or square into a diode ladder, with the accent sweep and the slide (monophonic)</td></tr>
           <tr><td><code>Kick</code></td><td>an analog-style bass drum: a saturated body swept down to <code>f0</code>, with a click (one hit at a time)</td></tr>
@@ -258,6 +258,24 @@ pad: note("&lt;[c3,eb3,g3,bb3] [ab2,c3,eb3,g3]&gt;").synth("Analog").preset("pad
         <pre data-run><code>bass: note("c2 c2 c3 bb2 eb2 c2 g1 c2").synth("Acid").preset("squelch")
   .vel("1 0.7 0.7 1 0.7 0.7 1 1").slide("0 0 0 1 0 0 0 0")
   .clip("0.5 0.5 1 0.5 0.5 0.5 0.5 0.5").postgain(0.6)</code></pre>
+
+        <h3 id="additive">Additive: Peak, Focus and Lock</h3>
+        <p>
+          <code>Peak</code> is which partial is loudest, from the first up to the last. It does not stick to
+          whole numbers: between two, both play, so moving it glides through the harmonics.
+          <code>Focus</code> is how sharply the levels fall away from it. At 0 <code>Peak</code> does nothing and
+          the sound is the one <code>Additive</code> made without it; at 1 only the partial at
+          <code>Peak</code> is left. In between, the partials near it are loudest and the level eases off
+          over 1 / <code>Focus</code> partials either side. It multiplies with <code>Tilt</code>, <code>Odd</code>,
+          <code>Spectrum</code> and <code>Damp</code>, and the sound stays as loud. <code>Lock</code> is a trigger:
+          each time it fires, the partial nearest <code>Peak</code> is latched at full level on every note, so it
+          stays when <code>Peak</code> moves on, and the spectrum builds up as you lock more.
+          <code>Clear</code> lets them all go. Locking only does anything while <code>Focus</code> is above 0.
+        </p>
+        <pre data-run><code>pad: note("c2 g2").synth("Additive").preset("bowed")
+  .param("Peak", sine(0.1).range(0.02, 0.3))
+  .param("Focus", 0.6)
+  .param("Lock", "1 0 0 0 0 0 0 0").postgain(0.6)</code></pre>
 
         <h2 id="params">Controls</h2>
         <p>

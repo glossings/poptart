@@ -252,3 +252,136 @@ test('the picture of the partials draws the levels the synth plays, with Spectru
   assert.equal(drawn.curveName, 'half');
   assert.ok(drawn.bars.at(-1).level < drawn.bars[0].level * 0.2);
 });
+
+// ---- Peak, Focus, Lock and Clear ----------------------------------------------------------------
+
+/** The level every partial of the first voice is going to play at, after a few blocks. */
+const levels = (synth) => Array.from(synth.voices[0].gain);
+
+test('Focus 0 leaves the sound as it was, whatever Peak says', () => {
+  const a = playing({ partials: 24, tilt: -3, damp: 0.2 }, [48, 55]);
+  const b = playing({ partials: 24, tilt: -3, damp: 0.2, peak: 9.37, focus: 0 }, [48, 55]);
+  const x = render(a.synth, a.values, 20);
+  const y = render(b.synth, b.values, 20);
+  for (let i = 0; i < x.length; i++) assert.equal(x[i], y[i]);
+});
+
+test('Focus 1 leaves the partial at Peak, and two neighbors crossfaded between whole numbers', () => {
+  const whole = playing({ partials: 32, peak: 5, focus: 1 });
+  render(whole.synth, whole.values, 3);
+  const g = levels(whole.synth);
+  g.forEach((v, k) => { if (k !== 4) assert.equal(v, 0, `partial ${k + 1}`); });
+  assert.ok(g[4] > 0);
+
+  const between = playing({ partials: 32, peak: 5.25, focus: 1 });
+  render(between.synth, between.values, 3);
+  const h = levels(between.synth);
+  h.forEach((v, k) => { if (k !== 4 && k !== 5) assert.equal(v, 0, `partial ${k + 1}`); });
+  assert.ok(h[4] > h[5] && h[5] > 0);
+});
+
+test('between the ends Focus is a smooth hill centered on Peak', () => {
+  const { synth, values } = playing({ partials: 32, tilt: 0, peak: 10, focus: 0.25 });
+  render(synth, values, 3);
+  const g = levels(synth);
+  for (let k = 0; k < 9; k++) assert.ok(g[k] <= g[k + 1] + 1e-12, 'rises to the peak');
+  for (let k = 9; k < 31; k++) assert.ok(g[k] >= g[k + 1] - 1e-12, 'falls from it');
+  assert.equal(g[13], 0.0, 'nothing more than 1/Focus partials away');
+});
+
+test('Focus does not change the loudness, and a chord at Focus 1 stays under full scale', () => {
+  const power = (focus) => {
+    const { synth, values } = playing({ partials: 24, peak: 6.4, focus, level: 1 }, [48]);
+    const out = render(synth, values, 40);
+    let s = 0;
+    for (let i = out.length >> 1; i < out.length; i++) s += out[i] * out[i];
+    return s;
+  };
+  const base = power(0);
+  for (const f of [0.1, 0.5, 1]) assert.ok(Math.abs(power(f) / base - 1) < 0.2, `focus ${f}`);
+  const { synth, values } = playing({ partials: 24, peak: 3, focus: 1, level: 1, 'ampenv.attack': 0.001, 'ampenv.sustain': 1 }, [48, 52, 55]);
+  const out = render(synth, values, 100);
+  let top = 0;
+  for (const v of out) top = Math.max(top, Math.abs(v));
+  assert.ok(top < 1, `peak ${top}`);
+});
+
+test('Lock fires on a rising edge, builds up, reaches voices started later, and Clear lets go', () => {
+  const { synth, values } = playing({ partials: 32, tilt: 0, peak: 3, focus: 1 }, [48]);
+  const press = (id) => { values[id] = 1; render(synth, values, 1); values[id] = 0; render(synth, values, 1); };
+  render(synth, values, 2);
+  press('lock');
+  values.peak = 10;
+  press('lock');
+  values.peak = 20;
+  render(synth, values, 3);
+  synth.queueNoteOn(60, 1, 0);
+  render(synth, values, 3);
+  for (const v of synth.voices.slice(0, 2)) {
+    const g = Array.from(v.gain);
+    assert.deepEqual([g[2] > 0, g[9] > 0, g[19] > 0, g[5] > 0], [true, true, true, false]);
+  }
+  press('clear');
+  render(synth, values, 3);
+  const g = levels(synth);
+  g.forEach((v, k) => { if (k !== 19) assert.equal(v, 0, `partial ${k + 1}`); });
+});
+
+test('a lock does nothing at Focus 0, and shows once Focus rises', () => {
+  const { synth, values } = playing({ partials: 16, tilt: 0, peak: 4, focus: 0 });
+  render(synth, values, 2);
+  const before = levels(synth);
+  values.lock = 1;
+  render(synth, values, 2);
+  assert.deepEqual(levels(synth), before);
+  values.lock = 0;
+  values.peak = 12;
+  values.focus = 1;
+  render(synth, values, 3);
+  const g = levels(synth);
+  assert.ok(g[3] > 0 && g[11] > 0);
+});
+
+test('a locked partial still follows Damp', () => {
+  const { synth, values } = playing({ partials: 16, tilt: 0, peak: 8, focus: 1, damp: 1, 'ampenv.sustain': 1 });
+  values.lock = 1;
+  render(synth, values, 1);
+  const d = synth.voices[0].damp;
+  render(synth, values, 40);
+  assert.ok(d[7] < d[0] && synth.voices[0].damp[7] < 1);
+});
+
+test('a fast sine on Peak makes no click', () => {
+  const swing = (hz, focus) => {
+    const { synth, values } = playing({ partials: 24, tilt: -3, focus, 'ampenv.sustain': 1, 'ampenv.attack': 0.001 }, [40]);
+    const blocks = 400;
+    const out = new Float32Array(blocks * BLOCK);
+    const l = new Float32Array(BLOCK);
+    const r = new Float32Array(BLOCK);
+    for (let b = 0; b < blocks; b++) {
+      values.peak = Float32Array.from({ length: BLOCK }, (_, i) => 1 + 11.5 * (1 + Math.sin((2 * Math.PI * hz * (b * BLOCK + i)) / SR)));
+      synth.setParams(values);
+      l.fill(0); r.fill(0);
+      synth.process(l, r, BLOCK);
+      out.set(l, b * BLOCK);
+    }
+    return out;
+  };
+  // A click is a step in a partial's level: a jump in the samples of up to its whole amplitude
+  // (about 0.2 here), so a second difference of that size. The sound itself, partials up to a few
+  // kHz, reaches only a few hundredths in its second difference.
+  const worst = (x) => { let m = 0; for (let i = 3000; i < x.length - 1; i++) m = Math.max(m, Math.abs(x[i + 1] - 2 * x[i] + x[i - 1])); return m; };
+  const moving = worst(swing(20, 1));
+  assert.ok(moving < 0.05, `second difference ${moving}`);
+  assert.ok(worst(swing(20, 0.4)) < 0.05);
+});
+
+test('a three-note chord at Focus 1 stays under full scale at the default Level, wherever Peak sits', () => {
+  for (const peak of [1, 2.5, 3.5, 5.5, 8.5, 14.2]) {
+    const { synth, values } = playing({ partials: 24, tilt: -3, peak, focus: 1, 'ampenv.attack': 0.001, 'ampenv.sustain': 1 }, [45, 52, 57]);
+    const out = render(synth, values, 200);
+    let top = 0;
+    for (const v of out) top = Math.max(top, Math.abs(v));
+    assert.ok(top < 1, `peak ${peak}: ${top}`);
+  }
+});

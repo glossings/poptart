@@ -13,6 +13,29 @@
 // signal on any of them moves the sound without a click. The ramp runs to the end of the WHOLE
 // block, through the cuts the block takes at note edges.
 //
+// PEAK AND FOCUS. Peak is which partial is loudest, a continuous number from 1 to the partial
+// count; Focus is how sharply the levels fall away from it. Each partial's level is multiplied by
+// a raised cosine of its distance d from Peak, in partials:
+//
+//   focusLevel = 0.5 * (1 + cos(pi * min(1, d * Focus)))
+//
+// so it is 1 at Peak, falls smoothly to 0 at 1/Focus partials away and stays 0 past that. At
+// Focus 0 it is exactly 1 for every partial, so the sound is the one Additive made before there was
+// a Peak. At Focus 1 it reaches 0 one partial away: only the partial at Peak is left, and a Peak
+// between two partials is a crossfade between them (weights summing to 1). In between, the bump
+// is a smooth hill whose width is 1/Focus partials, so moving Peak carries a resonance-like swell
+// up through the harmonics, with no step anywhere in it. It multiplies with Tilt, Odd, Spectrum
+// and Damp, and goes in before the levels are brought to one loudness, so Focus does not change
+// how loud the sound is.
+//
+// LOCK AND CLEAR. Lock is a trigger (a rising edge through 0.5, as Looper's Record): the partial
+// nearest Peak at that sample is latched, for every voice, those sounding and those started later.
+// A latched partial's Focus level is 1 whatever Peak does; it still follows Tilt, Odd, Spectrum,
+// Damp and the amp envelope. Locks pile up. Clear is a trigger that unlatches them all. With Focus
+// at 0 every partial is already at 1, so a lock changes nothing until Focus is raised. The latches
+// belong to the synth, so they outlast a re-evaluation of the code, and they are not a control
+// and so never saved.
+//
 // THE PARTIALS ARE A TABLE OF RATIOS. A partial's frequency is its ratio times the note, and the
 // ratios are worked out once a block for every voice; Stretch is the only thing that sets them
 // today. Tilt and Damp follow the ratio (a slope per octave of frequency), Odd and Spectrum the
@@ -27,6 +50,7 @@
 
 import { defineDevice } from '../descriptor.mjs';
 import { Adsr } from '../dsp/adsr.mjs';
+import { at } from '../dsp/control.mjs';
 import { hashPhase } from '../dsp/oscillator.mjs';
 import { midiToHz } from '../dsp/voice.mjs';
 
@@ -49,6 +73,9 @@ const ADD_VOICE_GAIN = 0.32;
 /** Below this, the partials' summed power is silence and is not brought up to level. */
 const ADD_SILENT_POWER = 1e-12;
 
+/** A trigger counts as pressed at or above this, as the Looper's. */
+const ADD_PRESS = 0.5;
+
 const additiveSeconds = (id, name, def) => ({
   id, name, min: 0, max: 10, default: def, unit: 's', curve: 'pow', curveExp: 3, group: 'Amp Env',
 });
@@ -62,6 +89,9 @@ export const ADDITIVE_PRESETS = Object.freeze({
   pluck: { partials: 40, tilt: -3, stretch: 0.012, damp: 0.5, 'ampenv.decay': 1.6, 'ampenv.sustain': 0, 'ampenv.release': 0.4, 'env.dcurve': -6 },
   chime: { partials: 6, tilt: -2, odd: 1, stretch: 0.45, damp: 0.15, 'ampenv.decay': 2.5, 'ampenv.sustain': 0, 'ampenv.release': 1.5 },
   flute: { partials: 4, tilt: -14, odd: 0.4, 'ampenv.attack': 0.08, 'ampenv.sustain': 1, 'ampenv.release': 0.2 },
+  swell: { partials: 32, tilt: -2, peak: 6, focus: 0.35, 'ampenv.attack': 0.5, 'ampenv.sustain': 1, 'ampenv.release': 1 },
+  reed: { partials: 40, tilt: -4, odd: 1, peak: 9, focus: 0.18, 'ampenv.attack': 0.03, 'ampenv.sustain': 1, 'ampenv.release': 0.15 },
+  whistle: { partials: 24, tilt: 0, stretch: 0.02, peak: 12, focus: 0.9, damp: 0.2, 'ampenv.decay': 2, 'ampenv.sustain': 0, 'ampenv.release': 0.8 },
   buzz: { partials: 64, tilt: -4, stretch: 0.003, 'ampenv.attack': 0.003, 'ampenv.decay': 0.4, 'ampenv.sustain': 0.6, 'ampenv.release': 0.1 },
 });
 
@@ -86,6 +116,14 @@ export const ADDITIVE = defineDevice({
       description: 'How much faster the higher partials die away than the lower ones through each note, so a struck sound darkens as it rings. At zero they hold.' },
     { id: 'spectrum', name: 'Spectrum', default: 0, options: ['flat'], takes: 'shape', rate: 'k', group: 'Partials',
       description: 'A level for each partial, laid over the rest: a curve you draw, read from the first partial at the left to the sixty-fourth at the right. Flat leaves them all at one.' },
+    { id: 'peak', name: 'Peak', min: 1, max: ADDITIVE_PARTIALS, default: 1, group: 'Peak',
+      description: 'Which partial is loudest, from the first up to the last. It is not stuck to whole numbers: between two, both play, so moving it glides through the partials.' },
+    { id: 'focus', name: 'Focus', min: 0, max: 1, default: 0, group: 'Peak',
+      description: 'How sharply the levels fall away from Peak. At zero Peak does nothing; at 1 only the partial at Peak is left.' },
+    { id: 'lock', name: 'Lock', min: 0, max: 1, default: 0, ui: 'button', saved: false, group: 'Peak',
+      description: 'Latches the partial nearest Peak at full level, for every note, so it stays when Peak moves on. Press it again elsewhere to build up a spectrum. Only does anything while Focus is above zero.' },
+    { id: 'clear', name: 'Clear', min: 0, max: 1, default: 0, ui: 'button', saved: false, group: 'Peak',
+      description: 'Lets go of every latched partial.' },
 
     { ...additiveSeconds('ampenv.attack', 'Amp Attack', 0.005), amp: 'attack' },
     { ...additiveSeconds('ampenv.decay', 'Amp Decay', 0.1), amp: 'decay' },
@@ -108,8 +146,8 @@ export const ADDITIVE = defineDevice({
       kind: 'partials',
       group: 'Partials',
       // No title: the Spectrum picker heads the picture, which is what it draws.
-      description: 'Every partial at its place above the note and at the level it plays, for middle C: Partials, Tilt, Odd, Stretch and the drawn Spectrum together. The pale part of a bar is what Damp takes away in the first quarter second.',
-      params: { spectrum: 'spectrum', partials: 'partials', tilt: 'tilt', odd: 'odd', stretch: 'stretch', damp: 'damp' },
+      description: 'Every partial at its place above the note and at the level it plays, for middle C: Partials, Tilt, Odd, Stretch, the drawn Spectrum and Peak with Focus together. The pale part of a bar is what Damp takes away in the first quarter second.',
+      params: { spectrum: 'spectrum', partials: 'partials', tilt: 'tilt', odd: 'odd', stretch: 'stretch', damp: 'damp', peak: 'peak', focus: 'focus' },
       subsumes: ['spectrum'],
     },
     {
@@ -125,7 +163,7 @@ export const ADDITIVE = defineDevice({
       subsumes: ['acurve', 'dcurve', 'rcurve'],
     },
   ],
-  panel: { rows: [['Partials'], ['Amp Env', 'Voice']] },
+  panel: { rows: [['Partials', 'Peak'], ['Amp Env', 'Voice']] },
   presets: ADDITIVE_PRESETS,
 });
 
@@ -145,8 +183,10 @@ export function spectrumLevel(table, x) {
  * and what Damp multiplies that level by each sample - from the controls. Shared by the synth and
  * by the picture of it (figures.mjs), so the bars drawn are the levels played.
  */
-export function shapePartials({ partials, tilt, odd, stretch, damp, table }, sampleRate, ratioOut, baseOut, dampOut) {
+export function shapePartials({ partials, tilt, odd, stretch, damp, table, peak = 1, focus = 0, locks = null }, sampleRate, ratioOut, baseOut, dampOut) {
   const count = Math.min(ADDITIVE_PARTIALS, Math.max(1, partials));
+  const middle = Math.min(count, Math.max(1, peak));
+  const sharp = Math.min(1, Math.max(0, focus));
   const balance = Math.min(1, Math.max(-1, odd));
   const fall = Math.max(0, damp);
   const oddLevel = Math.min(1, 1 + balance);
@@ -158,7 +198,10 @@ export function shapePartials({ partials, tilt, odd, stretch, damp, table }, sam
     const count01 = Math.min(1, Math.max(0, count - k));
     const slope = Math.pow(10, (tilt * Math.log2(ratio)) / 20);
     const parity = n % 2 === 1 ? oddLevel : evenLevel;
-    baseOut[k] = count01 * slope * parity * spectrumLevel(table, k / (ADDITIVE_PARTIALS - 1));
+    // The raised cosine of the distance from Peak (see the header); a latched partial is at 1.
+    let near = 1;
+    if (sharp > 0) near = locks !== null && locks[k] ? 1 : 0.5 * (1 + Math.cos(Math.PI * Math.min(1, Math.abs(n - middle) * sharp)));
+    baseOut[k] = count01 * slope * parity * spectrumLevel(table, k / (ADDITIVE_PARTIALS - 1)) * near;
     dampOut[k] = Math.exp(-(ADD_DAMP_RATE * fall * (ratio - 1)) / sampleRate);
   }
 }
@@ -195,7 +238,7 @@ class AdditiveParams {
     this.base = new Float64Array(ADDITIVE_PARTIALS);
     this.dampMul = new Float64Array(ADDITIVE_PARTIALS);
     // The controls shapePartials reads, kept here so a block does not build an object for them.
-    this.settings = { partials: 16, tilt: -6, odd: 0, stretch: 0, damp: 0, table: null };
+    this.settings = { partials: 16, tilt: -6, odd: 0, stretch: 0, damp: 0, table: null, peak: 1, focus: 0, locks: null };
     this.block = 128;
     this.attack = 0.005; this.decay = 0.1; this.sustain = 0.8; this.release = 0.15;
     this.acurve = -4; this.dcurve = -4; this.rcurve = -4;
@@ -353,6 +396,29 @@ export class AdditiveSynth {
     this.seed = 1;
     this.events = [];
     this.tables = [];  // option index -> a drawn spectrum, sampled by the engine
+    this.locks = new Uint8Array(ADDITIVE_PARTIALS); // the latched partials, shared by every voice
+    this.lockHeld = false;  // Lock and Clear as the last sample read them
+    this.clearHeld = false;
+  }
+
+  /**
+   * Lock and Clear: a rising edge through ADD_PRESS on either, read sample by sample in order. A
+   * Lock latches the partial nearest Peak at that sample; a Clear lets every one go. Clear is read
+   * first where both rise on the same sample.
+   */
+  _triggers(count) {
+    const s = this.params.values;
+    for (let i = 0; i < count; i++) {
+      const clear = at(s.clear, i) >= ADD_PRESS;
+      if (clear && !this.clearHeld) this.locks.fill(0);
+      this.clearHeld = clear;
+      const lock = at(s.lock, i) >= ADD_PRESS;
+      if (lock && !this.lockHeld) {
+        const nearest = Math.floor(at(s.peak, i) + 0.5);
+        this.locks[Math.min(ADDITIVE_PARTIALS, Math.max(1, nearest)) - 1] = 1;
+      }
+      this.lockHeld = lock;
+    }
   }
 
   /** The controls in real units: a number, or a block of values for one a signal is moving. */
@@ -477,6 +543,10 @@ export class AdditiveSynth {
     set.stretch = endOf(s.stretch);
     set.damp = endOf(s.damp);
     set.table = slot >= 1 ? (this.tables[slot] ?? null) : null;
+    this._triggers(count);
+    set.peak = endOf(s.peak);
+    set.focus = endOf(s.focus);
+    set.locks = this.locks;
     shapePartials(set, sr, p.ratio, p.base, p.dampMul);
     p.attack = endOf(s['ampenv.attack']);
     p.decay = endOf(s['ampenv.decay']);
