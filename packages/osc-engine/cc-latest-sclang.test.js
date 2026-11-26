@@ -45,6 +45,7 @@ var midiCCSeen = Dictionary.new, midiSawCC, midiLatestCC;
 var oscSeen = Dictionary.new, oscInPort = 57997;
 var midiEnable = {}, oscEnable = {}, dropRamp = { |key, track, k| };
 var midiWarnMissing = { |context, device| ("MISSING<" ++ device ++ ">").postln };
+var midiAnnounce = { |call, device, src| };
 var src = (device: "Encoder Box", name: "Port 1", uid: 4242);
 var midiSourceFor = { |pattern| if ("encoder box port 1".contains(pattern.asString.toLower)) { src } };
 var awaitTrack = { |key| tracks[key] };
