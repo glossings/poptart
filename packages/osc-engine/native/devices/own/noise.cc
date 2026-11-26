@@ -1,14 +1,13 @@
-// The Noise synth: a noise source per voice, in ten colors, with an amplitude envelope.
+// The Noise synth: a noise source per voice, in eleven colors, with an amplitude envelope.
 //
 // Translated from web-engine/src/devices/noise.mjs, which says what each color is and why. The
 // same state, the same arithmetic in the same order, in double; the parity test holds the two
 // together. A control a signal moves is read per sample where the browser reads it per sample
 // (see own/pd-own.h).
 //
-// The chaotic map is the one place where the order of two multiplications decides the sound -
-// it is chaotic, so one bit of rounding becomes a different sequence within a few hundred steps
-// - so it is compiled without the reassociation and fused multiply-adds -ffast-math would
-// otherwise allow, and does exactly what the JavaScript does.
+// Two places are held to the JavaScript bit for bit, because a last-bit difference in either
+// grows into a different sound: the chaotic map (see logistic below) and the clocks, which count
+// in whole steps of 2^-32 of a cycle so no engine rounds a phase (see kCycle).
 
 #include "own/pd-own.h"
 #include "own/dsp/adsr.h"
@@ -21,8 +20,8 @@ using namespace pd_own;
 
 /** The voices a fresh device has room for: the old most, and no most (see the Wavetable's kFirstVoices). */
 constexpr int kFirstVoices = 16;
-constexpr int kColors = 10;
-enum { kWhite = 0, kPink, kBrown, kBlue, kViolet, kVelvet, kCrackle, kDigital, kStepped, kChaos };
+constexpr int kColors = 11;
+enum { kWhite = 0, kPink, kBrown, kBlue, kViolet, kVelvet, kCrackle, kDigital, kStepped, kChaos, kBand };
 
 constexpr double kToneTop = 20000;
 constexpr double kDcHz = 5;
@@ -33,7 +32,12 @@ constexpr double kCrackleRing = 0.0003;
 constexpr double kChaosGain = 0.8;
 /** The voice's level against the controls: a chord of white noise at the default stays under full scale. */
 constexpr double kVoiceGain = 0.55;
+/** The band color's level against white: sqrt(35/13), as noise.mjs works out. */
+constexpr double kBandGain = 1.6408529862417428;
 constexpr double kDigitalGain = 0.5773502691896258;
+/** Every clock counts in 2^-32 of a cycle, as integers in doubles (noise.mjs says why). */
+constexpr double kCycle = 4294967296.0;
+inline double toGrid(double rate) { return std::floor(rate * kCycle + 0.5); }
 constexpr double kPi = 3.141592653589793;
 constexpr double kSqrtHalf = 0.7071067811865476;
 
@@ -64,15 +68,27 @@ struct Scales {
   }
 };
 
-/** The logistic map's next value, rounded exactly as the browser rounds it. */
-#pragma clang fp contract(off)
-#pragma clang fp reassociate(off)
+/**
+ * The logistic map's next value, and a starting point for it, rounded exactly as the browser rounds
+ * them. This is the place where it matters: the map is chaotic, so one bit of difference in the
+ * state is a different sequence a few dozen steps later. -O3 -ffast-math would otherwise turn
+ * r x (1 - x) into rx - x rx, a fused multiply-subtract, and 0.8 u + 0.1 into a fused
+ * multiply-add, each of which rounds once where the JavaScript rounds twice. (The clang fp
+ * pragmas do not hold against the flag once the function is inlined, which is what the first
+ * version of this relied on and why the two drifted apart after about a second.) Every
+ * intermediate goes through a volatile, which the compiler can neither fuse across nor
+ * redistribute.
+ */
 inline double logistic(double r, double x) {
-  const double rx = r * x;
-  return rx * (1 - x);
+  volatile double rx = r * x;
+  volatile double om = 1 - x;
+  return rx * om;
 }
-#pragma clang fp reassociate(on)
-#pragma clang fp contract(fast)
+
+inline double chaosStart(double u) {
+  volatile double m = 0.8 * u;
+  return 0.1 + m;
+}
 
 struct Stream {
   const Scales* scales = nullptr;
@@ -84,6 +100,7 @@ struct Stream {
   double pop = 0;
   unsigned int reg = 1;
   double held = 0, from = 0, chaos = 0.5;
+  double osc = 0;
 
   void reset() {
     for (double& s : pinkState) s = 0;
@@ -91,13 +108,14 @@ struct Stream {
     phase = 0; target = 0; fired = true;
     pop = 0; reg = 1;
     held = 0; from = 0; chaos = 0.5;
+    osc = 0;
   }
 
   void seed(unsigned int s) {
     state = s ? s : 1u;
     reg = next() & 0x7fffu;
     if (!reg) reg = 1;
-    chaos = 0.1 + 0.8 * unit();
+    chaos = chaosStart(unit());
     held = unit() * 2 - 1;
     from = held;
   }
@@ -114,7 +132,7 @@ struct Stream {
   double unit() { return static_cast<double>(next()) / 4294967296.0; }
   double white() { return static_cast<double>(next()) / 2147483648.0 - 1.0; }
 
-  double sample(int color, double clock, double density, double character, double ring, double brownK) {
+  double sample(int color, double clock, double density, double character, double ring, double brownK, double bandRate) {
     switch (color) {
       case kPink: case kBlue: {
         const double w = white();
@@ -141,9 +159,9 @@ struct Stream {
       }
       case kVelvet: {
         phase += density;
-        if (phase >= 1) {
-          phase -= std::floor(phase);
-          target = unit();
+        if (phase >= kCycle) {
+          phase -= kCycle;
+          target = static_cast<double>(next());
           fired = false;
         }
         if (!fired && phase >= target) {
@@ -153,7 +171,7 @@ struct Stream {
         return 0;
       }
       case kCrackle: {
-        if (unit() < density) {
+        if (static_cast<double>(next()) < density) {
           const double w = white();
           pop = w * w * w;
         }
@@ -163,15 +181,28 @@ struct Stream {
       }
       case kDigital: case kStepped: case kChaos: {
         phase += clock;
-        if (phase >= 1) {
-          phase -= std::floor(phase);
+        if (phase >= kCycle) {
+          phase -= kCycle;
           step(color, character);
         }
         if (color == kStepped) {
-          const double glide = std::fmin(1.0, phase / std::fmax(1e-6, character));
+          const double glide = std::fmin(1.0, (phase / kCycle) / std::fmax(1e-6, character));
           return from + (held - from) * glide;
         }
         return held;
+      }
+      case kBand: {
+        osc += clock;
+        if (osc >= kCycle) osc -= kCycle;
+        phase += bandRate;
+        if (phase >= kCycle) {
+          phase -= kCycle;
+          from = held;
+          held = white();
+        }
+        const double t = phase / kCycle;
+        const double level = from + (held - from) * (t * t * (3 - 2 * t));
+        return std::sin(2 * kPi * (osc / kCycle)) * level * kBandGain;
       }
       default:
         return white();
@@ -191,7 +222,7 @@ struct Stream {
     } else {
       const double r = 3.5 + 0.5 * character;
       double x = logistic(r, chaos);
-      if (!(x > 1e-9 && x < 1 - 1e-9)) x = 0.1 + 0.8 * unit();
+      if (!(x > 1e-9 && x < 1 - 1e-9)) x = chaosStart(unit());
       chaos = x;
       held = (x * 2 - 1) * kChaosGain;
     }
@@ -266,18 +297,20 @@ struct Voice {
     const double sr = sampleRate;
     env.setStages(p.attack, p.decay, p.sustain, p.release, p.acurve, p.dcurve, p.rcurve);
     const bool pitchMoving = c.isMoving(ids::pitch);
-    double clock = std::fmin(0.5, std::fmax(0.1 / sr, midiToHz(note + c.ctl(ids::pitch, 0) + p.bend) / sr));
+    double clock = toGrid(std::fmin(0.5, std::fmax(0.1 / sr, midiToHz(note + c.ctl(ids::pitch, 0) + p.bend) / sr)));
     const double dcR = 1 - (2 * kPi * kDcHz) / sr;
     double lastTone = -1;
     double toneK = 1;
     for (int i = 0; i < count; ++i) {
       if (pitchMoving && i > 0) {
-        clock = std::fmin(0.5, std::fmax(0.1 / sr, midiToHz(note + c.ctl(ids::pitch, i) + p.bend) / sr));
+        clock = toGrid(std::fmin(0.5, std::fmax(0.1 / sr, midiToHz(note + c.ctl(ids::pitch, i) + p.bend) / sr)));
       }
       const double character = std::fmin(1.0, std::fmax(0.0, c.ctl(ids::character, i)));
-      const double density = (20 * std::pow(1000.0, character)) / sr;
-      const double x = a.sample(p.color, clock, density, character, p.ring, p.brownK);
-      const double y = b.sample(p.color, clock, density, character, p.ring, p.brownK);
+      const double span = std::pow(1000.0, character);
+      const double density = toGrid((20 * span) / sr);
+      const double bandRate = toGrid(std::fmin(0.5, (4 * span) / sr));
+      const double x = a.sample(p.color, clock, density, character, p.ring, p.brownK, bandRate);
+      const double y = b.sample(p.color, clock, density, character, p.ring, p.brownK, bandRate);
       const double width = std::fmin(1.0, std::fmax(0.0, c.ctl(ids::width, i)));
       const double norm = 1 / std::sqrt(1 + width * width);
       double l = (x + width * y) * norm;

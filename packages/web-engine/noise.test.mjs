@@ -1,4 +1,4 @@
-// The Noise synth: ten colors of noise per voice.
+// The Noise synth: eleven colors of noise per voice.
 //
 // What has to hold: the five spectral colors have the slopes their names promise and play at
 // the same loudness, so changing color is a change of tone and not of level; the clocked colors
@@ -160,4 +160,74 @@ test('no color plays anything that is not a number, at either end of every contr
       }
     }
   }
+});
+
+/** Fraction of the spectrum's power within `half` Hz of `center`, from one windowed DFT per bin. */
+function powerNear(x, center, half, N = 8192) {
+  let near = 0;
+  let all = 0;
+  for (let start = 4800; start + N <= x.length && start < 4800 + 2 * N; start += N) {
+    for (let k = 1; k < N / 2; k++) {
+      let re = 0;
+      let im = 0;
+      for (let i = 0; i < N; i++) {
+        const w = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / N);
+        re += x[start + i] * w * Math.cos((2 * Math.PI * k * i) / N);
+        im -= x[start + i] * w * Math.sin((2 * Math.PI * k * i) / N);
+      }
+      const e = re * re + im * im;
+      all += e;
+      if (Math.abs((k * SR) / N - center) <= half) near += e;
+    }
+  }
+  return near / all;
+}
+
+test('band is the last color, so saved colors keep their meaning', () => {
+  assert.equal(NOISE_COLORS.indexOf('band'), 10);
+  assert.deepEqual(NOISE_COLORS.slice(0, 10), ['white', 'pink', 'brown', 'blue', 'violet', 'velvet', 'crackle', 'digital', 'stepped', 'chaos']);
+});
+
+test('band keeps its energy within the width Character sets, centered on the note', () => {
+  const A4 = 440;
+  for (const character of [0.1, 0.5, 0.75]) {
+    const width = 4 * 1000 ** character;
+    const { L } = render({ color: NOISE_COLORS.indexOf('band'), character, width: 0 }, { note: 69, frames: SR });
+    const share = powerNear(L, A4, width);
+    assert.ok(share > 0.95, `character ${character}: ${(share * 100).toFixed(1)}% of the power within ${width.toFixed(0)} Hz of the note`);
+  }
+  // And Pitch moves the center: an octave up puts it at 880.
+  const { L } = render({ color: NOISE_COLORS.indexOf('band'), character: 0.3, pitch: 12, width: 0 }, { note: 69, frames: SR });
+  assert.ok(powerNear(L, 880, 40) > 0.95);
+});
+
+test('band plays at the loudness white does, at either end of Character', () => {
+  const white = rms(render({ color: 0 }).L, 4800);
+  for (const character of [0.5, 1]) {
+    let power = 0;
+    const notes = [36, 48, 60, 72, 84];
+    for (const note of notes) power += rms(render({ color: 10, character }, { note, frames: SR }).L, 4800) ** 2;
+    const db = 10 * Math.log10(power / notes.length / white ** 2);
+    assert.ok(Math.abs(db) < 1, `band at ${character} is ${db.toFixed(2)} dB from white`);
+  }
+});
+
+test('band decorrelates the two sides at full Width, and is one signal at zero', () => {
+  const mono = render({ color: 10, width: 0 });
+  for (let i = 0; i < mono.L.length; i++) assert.equal(mono.L[i], mono.R[i]);
+  const wide = render({ color: 10, width: 1 });
+  let c = 0;
+  for (let i = 0; i < wide.L.length; i++) c += wide.L[i] * wide.R[i];
+  const corr = c / (rms(wide.L) * rms(wide.R) * wide.L.length);
+  assert.ok(Math.abs(corr) < 0.1, `correlation ${corr.toFixed(3)}`);
+});
+
+test('band starts a note without a click, even at its widest', () => {
+  const { L } = render({ color: 10, character: 1, width: 1, 'ampenv.attack': 0 }, { frames: 4800 });
+  assert.ok(Math.abs(L[0]) < 0.05, `first sample ${L[0]}`);
+  let step = 0;
+  let steady = 0;
+  for (let i = 1; i < 100; i++) step = Math.max(step, Math.abs(L[i] - L[i - 1]));
+  for (let i = 2000; i < 4800; i++) steady = Math.max(steady, Math.abs(L[i] - L[i - 1]));
+  assert.ok(step <= steady * 1.2, `the first steps (${step.toFixed(3)}) are no bigger than the steady ones (${steady.toFixed(3)})`);
 });

@@ -40,7 +40,7 @@
           <tr><td><code>Wavetable</code></td><td>two wavetable oscillators with warping, a sub and noise</td></tr>
           <tr><td><code>FM</code></td><td>eight operators, each able to modulate every other</td></tr>
           <tr><td><code>Granular</code></td><td>a sample played as a cloud of grains</td></tr>
-          <tr><td><code>Noise</code></td><td>noise in ten colors, from white to brown and on to velvet, crackle, digital, stepped and chaos</td></tr>
+          <tr><td><code>Noise</code></td><td>noise in eleven colors, from white to brown and on to velvet, crackle, digital, stepped, chaos and band</td></tr>
           <tr><td><code>Formant</code></td><td>a spectral peak that stays put while the note moves: VOSIM pulse trains, or a driven impulse fired every cycle</td></tr>
           <tr><td><code>Additive</code></td><td>up to sixty-four sine partials a voice, shaped by a slope, the balance of odd and even, a stretch toward bells, damping that darkens each note as it rings, a spectrum you draw as a named shape, and a movable peak that can latch partials</td></tr>
           <tr><td><code>Analog</code></td><td>two drifting oscillators, a sub and noise through an analog filter circuit with its own envelope on every voice: acid lines, basses, leads, pads, brass and strings (one voice is a monosynth)</td></tr>
@@ -139,6 +139,20 @@ kick: s("bd*4")
   .param("Pitch Env", "drop").decay(0.6).postgain(0.8)
 
 _shape("drop", "0,0.4 0.25,0.2,-2 0.5,n 1,n")</code></pre>
+
+        <p>
+          <code>Noise</code> is a different noise on every voice. Most of its colors ignore the note and only
+          decide when they sound; <code>digital</code>, <code>stepped</code> and <code>chaos</code> run at the
+          note's pitch, and so does <code>band</code>, a sine at the note times a random level, which puts two
+          sidebands of noise around it. <code>Character</code> sets how wide the band is, from 4 Hz (a
+          fluttering, nearly pure sine) to 4 kHz (airy noise round the pitch), on an exponential curve.
+          <code>Pitch</code> and the track's bend move its center, <code>Width</code> gives each side its own
+          noise around the same sine, and <code>Tone</code> still lowpasses the result. The presets
+          <code>breath</code>, <code>halo</code> and <code>whistle</code> are band noise.
+        </p>
+        <pre data-run><code>air: note("&lt;[c3,g3,e4] [a2,e3,c4]&gt;").synth("Noise").preset("halo")
+  .param("Character", sine(0.1).range(0.15, 0.6))
+  .postgain(0.8)</code></pre>
 
         <p>
           <code>Hat</code> plays one hit per note, and a new hit cuts the last, so a closed hat chokes an open

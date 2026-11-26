@@ -1,4 +1,4 @@
-// The Noise synth: a noise source per voice, in ten colors, with an amplitude envelope.
+// The Noise synth: a noise source per voice, in eleven colors, with an amplitude envelope.
 //
 // The first five colors are the spectra - white, pink, brown, blue, violet - each scaled to the
 // same loudness as white, so changing color changes the tone and not the level. The other five
@@ -11,6 +11,17 @@
 // console's noise channel, and on stepped it is a sample-and-hold sequence at audio rate. Pitch
 // offsets that clock and the track's bend moves it. The other colors ignore the note's pitch;
 // a note is when they sound, not what they sound at.
+//
+// The eleventh color, band, is pitched too: a band of noise centered on the note. It is a sine
+// at the note's frequency (Pitch and the bend move it, as they move the clocked colors) times a
+// random level that picks a new target BAND_HZ times a second - Character, from 4 Hz to 4 kHz,
+// on the same exponential curve as the velvet and crackle density - and glides to each target
+// along a smoothstep (3t^2 - 2t^3), which has no corner at either end, so the sidebands fall
+// away quickly instead of leaving the band's edges ragged. Multiplying a sine by a slow random
+// signal puts two sidebands of noise around the note, as wide as the random signal is: a few Hz
+// is a fluttering, nearly pure sine, and a few kHz is airy noise round the pitch. Each side of
+// the stereo pair has its own random signal around the same sine, so Width decorrelates it as it
+// does every other color. Its level is scaled to white's (BAND_GAIN).
 //
 // Every voice has TWO independent streams, which is what Width blends between: at zero both
 // sides play the first one (mono), at one each side has its own (fully decorrelated).
@@ -26,7 +37,7 @@ import { midiToHz } from '../dsp/voice.mjs';
 
 /** The colors, in the order the control lists them. Index is what the DSP switches on. */
 export const NOISE_COLORS = Object.freeze([
-  'white', 'pink', 'brown', 'blue', 'violet', 'velvet', 'crackle', 'digital', 'stepped', 'chaos',
+  'white', 'pink', 'brown', 'blue', 'violet', 'velvet', 'crackle', 'digital', 'stepped', 'chaos', 'band',
 ]);
 
 // White is index 0, and the color every unknown index falls back to.
@@ -39,6 +50,7 @@ const CRACKLE = 6;
 const DIGITAL = 7;
 const STEPPED = 8;
 const CHAOS = 9;
+const BAND = 10;
 
 /** The most voices one track will ever run, whatever the voice count is set to. */
 /** How far the Voices knob reaches, which is no most (see the Wavetable's VOICES_KNOB). It stopped at 16 before. */
@@ -66,11 +78,31 @@ const CRACKLE_RING = 0.0003;
 /** How loud the chaotic map plays, against white. Its values bunch at the ends of the range. */
 const CHAOS_GAIN = 0.8;
 
+/**
+ * Every clock in this file - the clocked colors, velvet and crackle's density, the band's sine and
+ * its random level's rate - counts in whole steps of 2^-32 of a cycle, as integers held in doubles,
+ * where a sum is exact. The rate a note gives is computed with a power and a division, and the
+ * browser's and the desktop's can come out a last bit apart (the desktop is compiled with
+ * -ffast-math, which turns a division into a multiplication by the reciprocal). A phase summed in
+ * floating point carries that bit forward until a step falls one sample early on one engine and
+ * the two never agree again; rounded to this grid first, the rates are the same number and the
+ * sums have nothing to round. The grid is a tenth of a millionth of a cent of pitch.
+ */
+const CYCLE = 4294967296;
+const toGrid = (rate) => Math.floor(rate * CYCLE + 0.5);
+
 /** The voice's level against the controls: a chord of white noise at the default stays under full scale. */
 const NOISE_VOICE_GAIN = 0.55;
 
 /** The digital color's level: a sequence of +1 and -1 is a square wave's loudness, not noise's. */
 const DIGITAL_GAIN = 0.5773502691896258;
+
+/**
+ * The band color's level against white. The random level is a smoothstep between two uniform
+ * values, whose mean square over a step is (26/35)/3, and the sine halves it; the gain brings
+ * that to white's 1/3: sqrt(35/13).
+ */
+const BAND_GAIN = 1.6408529862417428;
 
 const envSeconds = (id, name, def) => ({
   id, name, min: 0, max: 10, default: def, unit: 's', curve: 'pow', curveExp: 3, group: 'Amp Env',
@@ -86,6 +118,9 @@ export const NOISE_PRESETS = Object.freeze({
   riser: { 'ampenv.attack': 3, 'ampenv.sustain': 1, 'ampenv.release': 0.3, 'env.acurve': 3 },
   chip: { color: 7, character: 0.8, 'ampenv.decay': 0.25, 'ampenv.sustain': 0.3, 'ampenv.release': 0.08 },
   steps: { color: 8, character: 0.1, pitch: -24, tone: 6000, 'ampenv.sustain': 1 },
+  breath: { color: 10, character: 0.7, 'ampenv.attack': 0.6, 'ampenv.sustain': 1, 'ampenv.release': 1.5, 'env.acurve': 0 },
+  halo: { color: 10, character: 0.25, tone: 6000, 'ampenv.attack': 1.5, 'ampenv.sustain': 1, 'ampenv.release': 3, 'env.acurve': 0 },
+  whistle: { color: 10, character: 0.1, 'ampenv.attack': 0.05, 'ampenv.decay': 0.4, 'ampenv.sustain': 0.7, 'ampenv.release': 0.4 },
 });
 
 export const NOISE = defineDevice({
@@ -94,15 +129,15 @@ export const NOISE = defineDevice({
   version: 1,
   license: 'AGPL-3.0-only',
   processor: 'poptart-noise',
-  description: 'A noise source per voice in ten colors - white, pink, brown, blue, violet, velvet, crackle, digital, stepped and chaos - with an amplitude envelope. The digital, stepped and chaos colors are clocked at the note\'s pitch.',
+  description: 'A noise source per voice in eleven colors - white, pink, brown, blue, violet, velvet, crackle, digital, stepped, chaos and band - with an amplitude envelope. The digital, stepped and chaos colors are clocked at the note\'s pitch, and band is a band of noise centered on it.',
   channels: { in: 0, out: 2 },
   params: [
     { id: 'color', name: 'Color', default: 0, options: [...NOISE_COLORS], rate: 'k', group: 'Noise',
-      description: 'The kind of noise. White to violet are spectra at equal loudness; velvet is sparse impulses, crackle random pops, digital a shift register, stepped a random level held at a rate, chaos an iterated chaotic map.' },
+      description: 'The kind of noise. White to violet are spectra at equal loudness; velvet is sparse impulses, crackle random pops, digital a shift register, stepped a random level held at a rate, chaos an iterated chaotic map, band a band of noise around the note\'s pitch.' },
     { id: 'character', name: 'Character', min: 0, max: 1, default: 0.5, group: 'Noise',
-      description: 'Velvet and crackle: how many impulses a second, from 20 to 20000. Digital: a long sequence below the middle, a short metallic one above. Stepped: how far each step glides into the next. Chaos: from periodic to fully chaotic.' },
+      description: 'Velvet and crackle: how many impulses a second, from 20 to 20000. Digital: a long sequence below the middle, a short metallic one above. Stepped: how far each step glides into the next. Chaos: from periodic to fully chaotic. Band: how wide the band is, from 4 Hz to 4000 Hz.' },
     { id: 'pitch', name: 'Pitch', min: -48, max: 48, default: 0, step: 1, unit: 'st', ui: 'number', group: 'Noise',
-      description: 'Moves the clock of the digital, stepped and chaos colors from the note\'s pitch, in semitones.' },
+      description: 'Moves the clock of the digital, stepped and chaos colors, and the center of the band color, from the note\'s pitch, in semitones.' },
     { id: 'tone', name: 'Tone', min: 20, max: TONE_TOP, default: TONE_TOP, unit: 'Hz', curve: 'exp', group: 'Noise',
       description: 'A 12 dB an octave lowpass on each voice. At the top, nothing is filtered.' },
     { id: 'width', name: 'Width', min: 0, max: 1, default: 1, group: 'Noise',
@@ -181,6 +216,7 @@ class NoiseStream {
     this.held = 0;
     this.from = 0;
     this.chaos = 0.5;
+    this.osc = 0;
   }
 
   seed(s) {
@@ -212,9 +248,10 @@ class NoiseStream {
   /**
    * One sample of a color. `clock` is the clocked colors' rate as a share of the sample rate
    * (cycles per sample); `density` the velvet and crackle impulses per sample; `character` the
-   * control as it is, for the colors that read it directly.
+   * control as it is, for the colors that read it directly. The three rates and the phase are on
+   * the CYCLE grid (see above).
    */
-  sample(color, clock, density, character, ring, brownK) {
+  sample(color, clock, density, character, ring, brownK, bandRate) {
     switch (color) {
       case PINK: case BLUE: {
         const w = this.white();
@@ -243,9 +280,9 @@ class NoiseStream {
       case VELVET: {
         // One impulse in every period, at a random point in it, of a random sign.
         this.phase += density;
-        if (this.phase >= 1) {
-          this.phase -= Math.floor(this.phase);
-          this.target = this.unit();
+        if (this.phase >= CYCLE) {
+          this.phase -= CYCLE;
+          this.target = this.next();
           this.fired = false;
         }
         if (!this.fired && this.phase >= this.target) {
@@ -256,7 +293,7 @@ class NoiseStream {
       }
       case CRACKLE: {
         // A pop at random, mostly small and now and then large, with a short ring after it.
-        if (this.unit() < density) {
+        if (this.next() < density) {
           const w = this.white();
           this.pop = w * w * w;
         }
@@ -266,17 +303,31 @@ class NoiseStream {
       }
       case DIGITAL: case STEPPED: case CHAOS: {
         this.phase += clock;
-        if (this.phase >= 1) {
-          this.phase -= Math.floor(this.phase);
+        if (this.phase >= CYCLE) {
+          this.phase -= CYCLE;
           this.step(color, character);
         }
         if (color === STEPPED) {
           // A glide from the last level to this one over the first part of each step: none at
           // zero, the whole step at one.
-          const glide = Math.min(1, this.phase / Math.max(1e-6, character));
+          const glide = Math.min(1, (this.phase / CYCLE) / Math.max(1e-6, character));
           return this.from + (this.held - this.from) * glide;
         }
         return this.held;
+      }
+      case BAND: {
+        // The sine at the note's pitch, times a random level that glides from target to target.
+        this.osc += clock;
+        if (this.osc >= CYCLE) this.osc -= CYCLE;
+        this.phase += bandRate;
+        if (this.phase >= CYCLE) {
+          this.phase -= CYCLE;
+          this.from = this.held;
+          this.held = this.white();
+        }
+        const t = this.phase / CYCLE;
+        const level = this.from + (this.held - this.from) * (t * t * (3 - 2 * t));
+        return Math.sin(2 * Math.PI * (this.osc / CYCLE)) * level * BAND_GAIN;
       }
       default:
         return this.white();
@@ -358,19 +409,22 @@ class NoiseVoice {
     this.env.setStages(at(p['ampenv.attack'], offset), at(p['ampenv.decay'], offset), at(p['ampenv.sustain'], offset),
       at(p['ampenv.release'], offset), s.acurve, s.dcurve, s.rcurve);
     const pitchMoving = isMoving(p.pitch) || s.bendArray !== null;
-    let clock = Math.min(0.5, Math.max(0.1 / sr, midiToHz(this.note + at(p.pitch, offset) + s.bendAt(offset)) / sr));
+    let clock = toGrid(Math.min(0.5, Math.max(0.1 / sr, midiToHz(this.note + at(p.pitch, offset) + s.bendAt(offset)) / sr)));
     const dcR = 1 - (2 * Math.PI * DC_HZ) / sr;
     let lastTone = -1;
     let toneK = 1;
     for (let i = 0; i < count; i++) {
       const j = offset + i;
       if (pitchMoving && i > 0) {
-        clock = Math.min(0.5, Math.max(0.1 / sr, midiToHz(this.note + at(p.pitch, j) + s.bendAt(j)) / sr));
+        clock = toGrid(Math.min(0.5, Math.max(0.1 / sr, midiToHz(this.note + at(p.pitch, j) + s.bendAt(j)) / sr)));
       }
       const character = Math.min(1, Math.max(0, at(p.character, j)));
-      const density = (20 * Math.pow(1000, character)) / sr;
-      const x = this.a.sample(color, clock, density, character, s.ring, s.brownK);
-      const y = this.b.sample(color, clock, density, character, s.ring, s.brownK);
+      const span = Math.pow(1000, character);
+      const density = toGrid((20 * span) / sr);
+      // The band color's width in Hz, as a share of the sample rate: 4 Hz to 4 kHz.
+      const bandRate = toGrid(Math.min(0.5, (4 * span) / sr));
+      const x = this.a.sample(color, clock, density, character, s.ring, s.brownK, bandRate);
+      const y = this.b.sample(color, clock, density, character, s.ring, s.brownK, bandRate);
       // Width: the two streams as mid and side, at a constant loudness.
       const width = Math.min(1, Math.max(0, at(p.width, j)));
       const norm = 1 / Math.sqrt(1 + width * width);

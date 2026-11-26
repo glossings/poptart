@@ -415,7 +415,12 @@ const PINNED = {
   // color's long sequence as well as its short one. The chaotic map is in the list on purpose:
   // it is the color one bit of rounding would send somewhere else.
   Noise: [
-    ...Array.from({ length: 10 }, (_, color) => ({ color, character: 0.7, tone: 3000, width: 0.4 })),
+    ...Array.from({ length: 11 }, (_, color) => ({ color, character: 0.7, tone: 3000, width: 0.4 })),
+    // The band color, from a fluttering sine to wide noise, mono and wide, and with Pitch moving
+    // its center (the track's bend is added to the same pitch in the same place).
+    ...[0, 0.2, 0.5, 1].map((character) => ({ color: 10, character, width: 1 })),
+    { color: 10, character: 0.4, width: 0, pitch: 7 },
+    { color: 10, character: 0.6, tone: 2000, pitch: -12 },
     { color: 7, character: 0.2, pitch: 12 },
     { color: 8, character: 0 },
     { color: 9, character: 1, pitch: -12 },
@@ -1340,6 +1345,49 @@ test('Drum strikes each hit with its controls where it lands, the same on both e
     loudest = Math.max(loudest, rmsA);
   }
   assert.ok(loudest > 1e-3, 'nothing came out');
+});
+
+// The band color's width and center moved per sample: both are read in the sample loop, and the
+// sine's phase and the random level's glide have to follow them the same way on both engines.
+for (const param of ['character', 'pitch']) {
+  test(`Noise's band color follows audio patched onto ${param} the same on both engines`, { skip: compiler ? false : 'no clang++' }, () => {
+    const binary = buildHarness(devices);
+    const { device } = devices.find((d) => d.id === 'Noise');
+    const frames = BLOCK * 24;
+    const index = device.params.findIndex((p) => p.id === param);
+    const swept = sweptValues(device.params[index], frames);
+    const file = writeFile(path.join(WORK, `Noise-band-${param}-swept.f32`), swept);
+    const colorIndex = device.params.findIndex((p) => p.id === 'color');
+    const values = defaultValues(device).map((v, i) => (i === colorIndex ? 10 : v));
+    const notes = [{ frame: 0, note: 57, velocity: 0.9 }, { frame: BLOCK * 12, note: 57, velocity: 0 }];
+    const input = new Float32Array(frames * inChannelsOf(device));
+    const native = runNative(binary, { id: 'Noise', values, input, frames, notes, samples: [], keyed: null, moving: [{ param: index, file }], outs: 2 });
+    const browser = runBrowserSwept(device, { values, input, frames, notes, channels: inChannelsOf(device), sweptId: param, swept });
+    const { rmsA } = compare('Noise', `band with ${param} swept at audio rate`, native, browser);
+    assert.ok(rmsA > 1e-3, 'nothing came out');
+  });
+}
+
+// Every Noise color over a minute: the chaotic map turns one bit of rounding into a different
+// sequence within a few hundred steps, and the shift register and the random streams never repeat
+// themselves, so the short runs above cannot see a divergence that begins later. One held note.
+test('Noise plays every color the same on both engines for a minute', { skip: compiler ? false : 'no clang++' }, () => {
+  const binary = buildHarness(devices);
+  const { device } = devices.find((d) => d.id === 'Noise');
+  const frames = SAMPLE_RATE * 60;
+  const notes = [{ frame: 0, note: 57, velocity: 0.9 }, { frame: frames - BLOCK * 8, note: 57, velocity: 0 }];
+  const input = new Float32Array(frames * inChannelsOf(device));
+  const settings = [];
+  for (let color = 0; color < 11; color++) for (const character of [0, 0.5, 1]) settings.push({ color, character });
+  // And a pitch that is not a whole number of semitones, which is the clock rounding the grid is for.
+  for (const color of [7, 8, 9, 10]) settings.push({ color, character: 0.35, pitch: 5.3 });
+  for (const one of settings) {
+    const values = device.params.map((p) => (p.id in one ? one[p.id] : p.id === 'ampenv.sustain' ? 1 : p.default));
+    const native = runNative(binary, { id: 'Noise', values, input, frames, notes, samples: [], keyed: null, outs: 2 });
+    const browser = runBrowser(device, { values, input, frames, notes, channels: inChannelsOf(device), keyed: false, load: null });
+    const { rmsA } = compare('Noise', `a minute of color ${one.color} at Character ${one.character}${one.pitch ? ` and Pitch ${one.pitch}` : ''}`, native, browser);
+    assert.ok(rmsA > 1e-3, `color ${one.color} at ${one.character}: nothing came out`);
+  }
 });
 
 // ---- the looper, played through passes ---------------------------------------------------------
