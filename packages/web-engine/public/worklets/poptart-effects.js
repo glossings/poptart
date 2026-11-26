@@ -3142,6 +3142,27 @@ class DelayLine {
     const b = this.buffer[(this.pos - whole - 1) & this.mask];
     return a + (b - a) * frac;
   }
+
+  /**
+   * Reads at a fractional delay through a cubic (Hermite) curve over the four samples around it.
+   *
+   * For a length that moves at audio rate. Linear interpolation dulls the top whenever the
+   * length sits between samples, so a length swept fast is dulled and undulled at the rate of
+   * the sweep, which is heard as a buzz riding it; the cubic is flat much further up. The newest
+   * of the four is never nearer than the sample just written.
+   */
+  readHermite(delay) {
+    const whole = Math.floor(delay);
+    const t = delay - whole;
+    const xm1 = this.buffer[(this.pos - Math.max(1, whole - 1)) & this.mask];
+    const x0 = this.buffer[(this.pos - whole) & this.mask];
+    const x1 = this.buffer[(this.pos - whole - 1) & this.mask];
+    const x2 = this.buffer[(this.pos - whole - 2) & this.mask];
+    const c1 = 0.5 * (x1 - xm1);
+    const c2 = xm1 - 2.5 * x0 + 2 * x1 - 0.5 * x2;
+    const c3 = 0.5 * (x2 - xm1) + 1.5 * (x0 - x1);
+    return ((c3 * t + c2) * t + c1) * t + x0;
+  }
 }
 
 /** A Schroeder allpass: passes everything at equal level but smears it in time. */
@@ -3552,6 +3573,313 @@ class FilterProcessor {
   }
 }
 
+// ---- src/dsp/clockeddelay.mjs ------------------------------------
+// A delay line that can sound like a clocked one: clean, a bucket-brigade line, or a cheap
+// digital delay chip clocked below its rating.
+//
+// Both clocked kinds hold a fixed number of samples, so the only way to a longer time is a
+// slower clock, and a slower clock is where their sound comes from. Here the line itself stays at
+// the engine's rate and is read at a fractional length, as the clean line is; what follows the
+// clock is everything around it. Each sample, `clock(length)` works out the clock that length
+// would need, and the filters, the sample-and-hold, the noise and the damage all follow it - so a
+// length moving at audio rate drags all of that with it, and the smear carries the grit.
+//
+// bbd: a bucket-brigade line of BBD_STAGES buckets, clocked at stages / (2 * time). In front of
+// it a lowpass against aliasing at BBD_FILTER_RATIO of the clock, a compressor (2:1 around
+// BBD_REF) and a soft saturation (the buckets' headroom), made up so a held loop keeps its level.
+// The clock's own steps are left to the two lowpasses, which take them out as the circuit's do:
+// held per clock here, they dulled every repeat by the hold's droop and drained a held loop. After
+// it, the line's hiss, rising with the time, the reconstruction lowpass at the same corner, and
+// the expander (1:2) that undoes the compressor. Both ends of the compander see the band the
+// line passes, so they track each other on a dark echo as on a bright one. The expander lifts the hiss with the signal and
+// drops it in the gaps, which is the breathing such a line is known for, and the two detectors
+// never quite agree on a transient, which softens attacks the same way.
+//
+// lofi: a memory of LOFI_WORDS eight-bit words (a sign and seven bits of size) clocked at words / time. Fixed filters made for
+// its rated clock (LOFI_RATED_HZ) and nothing that follows a slower one, so below it the clock
+// aliases. Every word is rounded to eight bits. Below LOFI_RETAIN_HZ the cells cannot hold their
+// charge from one clock to the next and bits read back clear, more of them the slower it goes: at
+// the longest times what is heard collapses into crunching noise. That loss is heard on every
+// repeat and not written back (`tap.heard` against what `read` returns), so a Feedback of one
+// still holds its repeats however broken they sound. The clock itself leaks into the output under
+// its rating (`whine()`), which a delay adds to what it plays but does not feed back.
+//
+// The hiss and the whine follow what the line carries, and a line that has carried nothing above
+// -120 dB for a while is written silence: fed silence, either one ends in silence.
+//
+// The line is passed through again on every repeat, so each repeat is darker, noisier or more
+// broken than the one before. A delay keeps its own Tone, Feedback, soft clip and DC blocker
+// around this; the line's own saturation and the word's eight bits keep any level it is handed
+// bounded.
+//
+// One line is one channel. `read` takes a tap - the line's own `main`, or `second` for a second
+// reader such as the tap a delay sends round a chain in its loop - because the read side holds
+// state (the reconstruction filter, the expander) that two taps must not share.
+
+
+/** The kinds, in the order a Mode control lists them. */
+const CLOCKED_MODES = Object.freeze(['clean', 'bbd', 'lofi']);
+
+/** How many buckets the brigade has: 0.375 s is a clock of about 11 kHz. */
+const BBD_STAGES = 8192;
+/** The corner of the lowpasses either side of the buckets, as a fraction of the clock. */
+const BBD_FILTER_RATIO = 0.35;
+/** And the highest it goes, for a short time whose clock is far above anything heard. */
+const BBD_TOP_HZ = 16000;
+/** The lowpasses' resonance on the state-variable core's scale: close to a Butterworth. */
+const BBD_FILTER_RES = 0.3;
+/** The level the compander leaves where it is; below it the compressor lifts, above it lowers. */
+const BBD_REF = 0.25;
+/** The compressor's detector is never read below this: at most 28 dB of lift. */
+const BBD_FLOOR = 0.01;
+/** The most the expander multiplies by, so a detector caught out by a transient cannot spike. */
+const BBD_EXPAND_MAX = 4;
+/** The detectors' attack and release, in seconds: both ends of the compander alike. */
+const BBD_ATTACK_SEC = 0.002;
+const BBD_RELEASE_SEC = 0.03;
+/** How hard the buckets are driven into their saturation, and taken back down after it. */
+const BBD_DRIVE = 1.5;
+/**
+ * What the saturation's level is made up by, against the square of the driven detector level:
+ * measured, a sine through the line at 220 Hz comes out at its own level from -34 dB to -6 dB
+ * (within 0.06 dB a pass, never above).
+ */
+const BBD_MAKEUP = 0.28;
+/** The hiss's peak at BBD_HISS_SEC, rising in proportion to the time. */
+const BBD_HISS = 0.002;
+const BBD_HISS_SEC = 0.375;
+
+/** How many words the chip holds: 0.375 s is a clock of about 22 kHz. */
+const LOFI_WORDS = 8192;
+/** The slowest clock the chip is made for. Below it the clock is heard. */
+const LOFI_RATED_HZ = 16000;
+/** Below this clock the cells lose bits. 2.7 s and longer. */
+const LOFI_RETAIN_HZ = 3000;
+/** Eight bits, a sign and seven of size: the largest word. */
+const LOFI_LEVELS = 127;
+/** Under this fraction of a step a word is rounded down to nothing (see `word`). */
+const LOFI_DEAD = 1;
+/** The fixed filters either side of the memory, made for the rated clock. */
+const LOFI_FILTER_HZ = 7000;
+/** The clock's leak at its slowest, as a peak level. */
+const LOFI_WHINE = 0.005;
+
+/**
+ * What the line carries: a follower of what is written into it, over CARRY_SEC. The hiss and the
+ * whine are scaled by it up to CARRY_FULL, so they come and go with the sound; below CARRY_FLOOR
+ * (-120 dB) the line is taken to be empty and is written silence, so a line fed silence ends in
+ * silence rather than in its own noise going round the loop.
+ */
+const CARRY_SEC = 0.1;
+const CARRY_FULL = 0.01;
+const CARRY_FLOOR = 1e-6;
+/** How fast the chance of a bit's loss rises below LOFI_RETAIN_HZ, and the most it can be. */
+const LOFI_ERRORS = 0.1;
+const LOFI_MOST_ERRORS = 0.5;
+
+/** One reader's state: the reconstruction filter, the expander's detector, and what it last heard. */
+class ClockedTap {
+  constructor(sampleRate) {
+    this.post = new Svf(sampleRate);
+    this.fixed = new Svf(sampleRate);
+    this.fixed.setCutoff(LOFI_FILTER_HZ, BBD_FILTER_RES);
+    this.crunch = new Svf(sampleRate);
+    this.crunch.setCutoff(LOFI_FILTER_HZ, BBD_FILTER_RES);
+    this.env = 0;
+    this.heard = 0;   // what the last read sounds like, which is not always what goes round
+  }
+
+  reset() {
+    this.post.reset();
+    this.fixed.reset();
+    this.crunch.reset();
+    this.env = 0;
+    this.heard = 0;
+  }
+}
+
+class ClockedLine {
+  /** `seed` starts the line's noise; two channels given two seeds hiss apart. */
+  constructor(sampleRate, maxSamples, seed = 1) {
+    this.sampleRate = sampleRate;
+    this.line = new DelayLine(maxSamples);
+    this.mode = 0;
+    this.pre = new Svf(sampleRate);
+    this.fixedPre = new Svf(sampleRate);
+    this.fixedPre.setCutoff(LOFI_FILTER_HZ, BBD_FILTER_RES);
+    this.main = new ClockedTap(sampleRate);
+    this.second = new ClockedTap(sampleRate);
+    this.attack = 1 - Math.exp(-1 / (BBD_ATTACK_SEC * sampleRate));
+    this.release = 1 - Math.exp(-1 / (BBD_RELEASE_SEC * sampleRate));
+    this.seed0 = (seed >>> 0) || 1;
+    this.clocked = -1;   // the length the clock was last worked out for
+    this.step = 1;       // clock ticks per sample, at most one
+    this.hiss = 0;
+    this.leak = 0;
+    this.errors = 0;
+    this.carryCoef = 1 - Math.exp(-1 / (CARRY_SEC * sampleRate));
+    this.reset();
+  }
+
+  reset() {
+    this.line.reset();
+    this.pre.reset();
+    this.fixedPre.reset();
+    this.main.reset();
+    this.second.reset();
+    this.env = 0;
+    this.phase = 0;
+    this.held = 0;
+    this.carry = 0;
+    this.gate = 0;
+    this.seed = this.seed0;
+  }
+
+  /** 0 clean, 1 bbd, 2 lofi (CLOCKED_MODES). */
+  setMode(mode) {
+    if (mode === this.mode) return;
+    this.mode = mode;
+    this.clocked = -1;
+  }
+
+  /** The next of the line's random numbers: xorshift32, the same sequence on both engines. */
+  random() {
+    let x = this.seed;
+    x ^= x << 13; x >>>= 0;
+    x ^= x >>> 17; x >>>= 0;
+    x ^= x << 5; x >>>= 0;
+    this.seed = x;
+    return x;
+  }
+
+  /** Works out the clock a length in samples needs. Once a sample, before `read` and `write`. */
+  clock(length) {
+    if (length === this.clocked) return;
+    this.clocked = length;
+    const sec = length / this.sampleRate;
+    if (this.mode === 1) {
+      const hz = BBD_STAGES / (2 * sec);
+      this.pre.setCutoff(Math.min(BBD_TOP_HZ, hz * BBD_FILTER_RATIO), BBD_FILTER_RES);
+      this.hiss = (BBD_HISS * sec) / BBD_HISS_SEC;
+    } else if (this.mode === 2) {
+      const hz = LOFI_WORDS / sec;
+      this.step = Math.min(1, hz / this.sampleRate);
+      const under = Math.max(0, 1 - hz / LOFI_RATED_HZ);
+      this.leak = LOFI_WHINE * under * under;
+      const r = LOFI_RETAIN_HZ / hz;
+      this.errors = Math.min(LOFI_MOST_ERRORS, Math.max(0, (r * r * r * r - 1) * LOFI_ERRORS));
+    }
+  }
+
+  /**
+   * Follows what is written into a clocked line (see CARRY_SEC), and gives what is to be written:
+   * nothing, once the line is empty.
+   */
+  carried(x) {
+    const level = Math.abs(x);
+    this.carry += (level - this.carry) * this.carryCoef;
+    this.gate = this.carry < CARRY_FLOOR ? 0 : Math.min(1, this.carry / CARRY_FULL);
+    return this.gate === 0 ? 0 : x;
+  }
+
+  /** One sample into the line. */
+  write(input) {
+    if (this.mode === 0) { this.line.write(input); return; }
+    const x = this.carried(input);
+    if (this.mode === 1) {
+      // The compressor listens to its own output, so its detector and the expander's hear the
+      // same compressed signal and track each other through a decay: with a loop shorter than
+      // their release, a pair that heard different signals would close the loop a little more
+      // on every pass and choke a short echo.
+      const f = this.pre.next(x, 0);
+      const c = (f * BBD_REF) / Math.max(BBD_FLOOR, this.env);
+      const level = Math.abs(c);
+      this.env += (level - this.env) * (level > this.env ? this.attack : this.release);
+      // The saturation, made up by what it takes from a wave of the level the detector hears, so
+      // the round trip is unity on average and a Feedback of one holds its repeats: it bends the
+      // shape of a loud one without draining a quiet one pass after pass. The compressor lifts a
+      // quiet signal into the curve, so without it no level would be left alone.
+      const e = BBD_DRIVE * this.env;
+      const s = (softClip(c * BBD_DRIVE) / BBD_DRIVE) * (1 + BBD_MAKEUP * e * e);
+      this.line.write(s);
+    } else {
+      const f = this.fixedPre.next(x, 0);
+      this.phase += this.step;
+      if (this.phase >= 1) { this.phase -= 1; this.held = this.word(f); }
+      this.line.write(this.held);
+    }
+  }
+
+  /**
+   * A sample as the chip stores it: a sign and seven bits of size.
+   *
+   * The size is rounded up or down at random, with the chance of up its fraction, so on average a
+   * word holds exactly what came in and a loop at a Feedback of one keeps its level. Under
+   * LOFI_DEAD of a step it is always rounded down, to nothing: a stray step that the filters round
+   * the loop spread into many small samples could otherwise come back as more than one stray
+   * step, and keep a loop at less than one ticking for ever. So a loop at less than one dies out
+   * to silence, word by word, and one at one loses only what sits that near the middle - the
+   * samples about a zero crossing.
+   */
+  word(x) {
+    const y = softClip(x);
+    const negative = y < 0;
+    const scaled = (negative ? -y : y) * LOFI_LEVELS;
+    let size = Math.floor(scaled);
+    if (this.random() / 4294967296 < scaled - size && scaled >= LOFI_DEAD) size += 1;
+    return (negative ? -size : size) / LOFI_LEVELS;
+  }
+
+  /**
+   * What lost charge does to a word as it is read: each of its bits, with the chance `errors`,
+   * read back as clear - a size bit makes it smaller, the sign bit turns it positive. Returned as
+   * the change it makes, which is heard and not fed back: words that lost charge and were written
+   * back would drain a held loop, and words made up to their level again would only turn it to
+   * noise louder than it began.
+   */
+  damage(raw) {
+    const negative = raw < 0;
+    let size = Math.min(LOFI_LEVELS, Math.floor((negative ? -raw : raw) * LOFI_LEVELS + 0.5));
+    const was = negative ? -size : size;
+    for (let bit = 0; bit < 7; bit++) {
+      if (this.random() / 4294967296 < this.errors) size &= ~(1 << bit);
+    }
+    const positive = !negative || this.random() / 4294967296 < this.errors;
+    return ((positive ? size : -size) - was) / LOFI_LEVELS;
+  }
+
+  /**
+   * The line `length` samples back (at least one), through `tap`'s read side: what goes round a
+   * loop. What is heard is `tap.heard`, the same but for a lofi line's lost charge.
+   */
+  read(length, tap = this.main) {
+    const raw = this.line.readHermite(length);
+    if (this.mode === 1) {
+      tap.post.follow(this.pre);
+      const noise = (this.random() / 2147483648 - 1) * this.hiss * this.gate;
+      const y = tap.post.next(raw + noise, 0);
+      const level = Math.abs(y);
+      tap.env += (level - tap.env) * (level > tap.env ? this.attack : this.release);
+      tap.heard = y * Math.min(BBD_EXPAND_MAX, tap.env / BBD_REF);
+      return tap.heard;
+    }
+    if (this.mode === 2) {
+      const y = tap.fixed.next(raw, 0);
+      tap.heard = this.errors > 0 ? y + tap.crunch.next(this.damage(raw), 0) : y;
+      return y;
+    }
+    tap.heard = raw;
+    return raw;
+  }
+
+  /** The clock leaking into the output, a square at the clock: lofi only, and only below its rating. */
+  whine() {
+    if (this.mode !== 2) return 0;
+    const level = this.leak * this.gate;
+    return this.phase < 0.5 ? level : -level;
+  }
+}
+
 // ---- src/dsp/sync.mjs --------------------------------------------
 // Tempo sync, for every effect with a rate or a time.
 //
@@ -3636,6 +3964,15 @@ function migrateSyncLists(ids) {
 // delay of any device in the chain - which the engine says with setLoop. The repeats are read
 // that much early, so they stay on the grid; a time shorter than the way round is held at it.
 // With no chain the device is the plain delay, sample for sample.
+//
+// A Time with a signal patched onto it is followed every sample, so an LFO or another track's
+// audio moves the read head at audio rate: chorus and flanger smear at small depths, frequency
+// modulation of the repeats at large ones. A jump in it still glides, as a set value does.
+//
+// The Mode is what the line is (dsp/clockeddelay.mjs): clean, a bucket-brigade line whose clock
+// slows as the time grows, or a cheap digital delay chip clocked below its rating. Clean at a set
+// time is the delay as it always was, sample for sample; a moving time, or either clocked mode,
+// reads the line through a cubic.
 
 
 const DELAY_MAX_SEC = 4;
@@ -3650,6 +3987,10 @@ const DELAY_PRESETS = Object.freeze({
   wash: { sync: 13, feedback: 0.7, tone: 3000, spread: 0.4, mix: 0.4 },
   doubler: { time: 0.022, feedback: 0, tone: 12000, spread: 0.7, mix: 0.4 },
   triplets: { sync: 8, feedback: 0.35, tone: 5000, pingpong: 1, mix: 0.3 },
+  bucket: { mode: 1, time: 0.36, feedback: 0.55, tone: 6000, mix: 0.35 },
+  murk: { mode: 1, time: 1.3, feedback: 0.75, tone: 4000, spread: 0.15, mix: 0.4 },
+  chip: { mode: 2, time: 0.28, feedback: 0.45, tone: 9000, mix: 0.3 },
+  crumble: { mode: 2, time: 3.2, feedback: 0.7, tone: 5000, mix: 0.4 },
 });
 
 const DELAY = defineDevice({
@@ -3660,16 +4001,18 @@ const DELAY = defineDevice({
   migrate: migrateSyncLists(['sync']),
   license: 'AGPL-3.0-only',
   processor: 'poptart-delay',
-  description: 'A stereo delay with feedback and a lowpass in the loop, in seconds or synced to the tempo, with a ping-pong mode.',
+  description: 'A stereo delay with feedback and a lowpass in the loop, in seconds or synced to the tempo, with a ping-pong mode and clean, bucket-brigade and lo-fi lines.',
   // The second output and the key are the feedback loop's way out and back in (see above).
   channels: { in: 2, out: 2, key: 2, outputs: 2 },
   loop: true,
   params: [
+    { id: 'mode', name: 'Mode', default: 0, options: [...CLOCKED_MODES], rate: 'k',
+      description: 'What the line is. Clean is a plain digital line. Bbd is a bucket-brigade line: a longer time is a slower clock, so long echoes are darker and noisier, with the breathing of its compander and a soft saturation. Lofi is a cheap delay chip clocked below its rating: eight bits, aliasing, the clock whining at long times and, past about three seconds, breaking up into noise.' },
     { id: 'sync', name: 'Sync', default: 0, options: [...SYNC_OPTIONS], rate: 'k',
       description: 'A division of the beat overrides the time control and follows the tempo. Free reads the time control.' },
     { id: 'time', name: 'Time', min: 0.001, max: DELAY_MAX_SEC, default: 0.375, unit: 's', curve: 'exp',
       active: { param: 'sync', is: 'free' },
-      description: 'The delay in seconds, when the sync is free.' },
+      description: 'The delay in seconds, when the sync is free. A signal patched onto it moves the repeats every sample.' },
     { id: 'feedback', name: 'Feedback', min: 0, max: 1, default: 0.4,
       description: 'How much of each repeat goes round again. At one the repeats hold their level, and the soft clip in the loop keeps them from running away.' },
     { id: 'tone', name: 'Tone', min: 200, max: 20000, default: 8000, unit: 'Hz', curve: 'exp',
@@ -3700,10 +4043,23 @@ const DELAY = defineDevice({
  */
 const clipTail = (x) => (x >= 1.5 ? 1 : x <= -1.5 ? -1 : x - (4 * x * x * x) / 27);
 
+
+/**
+ * A step in a moving Time larger than this, in seconds within one sample, is a jump rather than a
+ * movement, and glides as a set value does. A sweep at audio rate moves a few samples a sample;
+ * a knob or a pattern stepping the time moves hundreds at once.
+ */
+const DELAY_JUMP_SEC = 0.0005;
+
+/** The two lines' noise seeds, so the sides hiss apart. */
+const DELAY_SEEDS = [0x9e3779b9, 0x85ebca6b];
+
 class DelayProcessor {
   constructor(sampleRate) {
     this.sampleRate = sampleRate;
-    this.lines = [new DelayLine(Math.ceil(sampleRate * DELAY_MAX_SEC) + 4), new DelayLine(Math.ceil(sampleRate * DELAY_MAX_SEC) + 4)];
+    const size = Math.ceil(sampleRate * DELAY_MAX_SEC) + 4;
+    this.clocked = DELAY_SEEDS.map((seed) => new ClockedLine(sampleRate, size, seed));
+    this.lines = this.clocked.map((c) => c.line);
     this.tones = [new OnePole(sampleRate), new OnePole(sampleRate)];
     // And a DC blocker after the Tone and the clip: what goes round the loop is AC-coupled, as a
     // tape or an analog delay's is. Without it an offset - or the sub a chain in the loop adds, or
@@ -3712,6 +4068,7 @@ class DelayProcessor {
     // all the headroom there is, and the echoes are lost under it.
     this.dcs = [new DcBlocker(sampleRate), new DcBlocker(sampleRate)];
     this.length = [0, 0];       // the delay each channel is actually at, in samples
+    this.target = [0, 0];       // and the one it was last heading for
     this.bpm = 120;
     this.lastTone = -1;
     this.loopSec = -1;          // how late the loop's chain returns, in seconds; below zero, no loop
@@ -3723,62 +4080,101 @@ class DelayProcessor {
   setLoop(seconds) { this.loopSec = Number.isFinite(seconds) && seconds >= 0 ? seconds : -1; }
 
   reset() {
-    for (const l of this.lines) l.reset();
+    for (const c of this.clocked) c.reset();
     for (const t of this.tones) t.reset();
     for (const d of this.dcs) d.reset();
+  }
+
+  /**
+   * What a block shares between the plain delay and the looped one: the mode, the Tone, and
+   * whether the Time is moving per sample. A synced time never is: the tempo sets it.
+   */
+  begin(params, count) {
+    const mode = Math.min(2, Math.max(0, Math.round(at(params.mode, 0))));
+    for (const c of this.clocked) c.setMode(mode);
+    const tone = at(params.tone, 0);
+    if (tone !== this.lastTone) { for (const t of this.tones) t.glideTo(tone, count); this.lastTone = tone; }
+    const sync = Math.round(at(params.sync, 0));
+    const moving = isMoving(params.time) && syncedSeconds(sync, this.bpm, -1) < 0;
+    return { mode, sync, moving };
+  }
+
+  /** A channel's line `length` back: linear for a clean line at a set time, as it always was. */
+  tapAt(c, length, mode, cubic, tap) {
+    if (mode !== 0) return this.clocked[c].read(length, tap);
+    return cubic ? this.lines[c].readHermite(length) : this.lines[c].readLinear(length);
   }
 
   process(inputs, outputs, count, params, key = null, time = 0, more = null) {
     if (this.loopSec >= 0) { this.processLoop(inputs, outputs, count, params, key, more); return; }
     // No chain in the loop: nothing goes out of the second output.
     if (more?.[0]) for (const ch of more[0]) ch?.fill(0, 0, count);
-    const sync = Math.round(at(params.sync, 0));
+    const { mode, sync, moving } = this.begin(params, count);
     const seconds = Math.min(DELAY_MAX_SEC, Math.max(0.001, syncedSeconds(sync, this.bpm, at(params.time, 0))));
     const pingpong = at(params.pingpong, 0) >= 0.5;
     const spread = at(params.spread, 0);
-    const targetL = seconds * this.sampleRate;
+    const most = DELAY_MAX_SEC * this.sampleRate - 2;
+    const firstL = seconds * this.sampleRate;
     // The right side sits later by the spread, up to half again the time.
-    const targetR = Math.min(DELAY_MAX_SEC * this.sampleRate - 2, targetL * (1 + 0.5 * spread));
-    const tone = at(params.tone, 0);
-    if (tone !== this.lastTone) { for (const t of this.tones) t.glideTo(tone, count); this.lastTone = tone; }
+    const firstR = Math.min(most, firstL * (1 + 0.5 * spread));
     // The length approaches its target over about twenty milliseconds, which is a glide and not a
-    // jump; a set that sweeps the time hears a pitch bend, as it would from a tape.
+    // jump; a set that sweeps the time hears a pitch bend, as it would from a tape. A Time moving
+    // per sample is followed per sample, and only what jumps glides.
     const k = 1 - Math.exp(-1 / (0.02 * this.sampleRate));
+    const jump = DELAY_JUMP_SEC * this.sampleRate;
+    const cubic = moving || mode !== 0;
 
     const inL = inputs[0];
     const inR = inputs[1] ?? inputs[0];
     const outL = outputs[0];
     const outR = outputs[1] ?? outputs[0];
-    const [lineL, lineR] = this.lines;
+    const [clockL, clockR] = this.clocked;
     const [toneL, toneR] = this.tones;
-    let lenL = this.length[0] || targetL;
-    let lenR = this.length[1] || targetR;
+    let lenL = this.length[0] || firstL;
+    let lenR = this.length[1] || firstR;
+    let targetL = moving && this.target[0] ? this.target[0] : firstL;
+    let targetR = moving && this.target[1] ? this.target[1] : firstR;
 
     for (let i = 0; i < count; i++) {
+      if (moving) {
+        const nextL = Math.min(DELAY_MAX_SEC, Math.max(0.001, at(params.time, i))) * this.sampleRate;
+        const nextR = Math.min(most, nextL * (1 + 0.5 * spread));
+        if (Math.abs(nextL - targetL) <= jump) lenL += nextL - targetL;
+        if (Math.abs(nextR - targetR) <= jump) lenR += nextR - targetR;
+        targetL = nextL;
+        targetR = nextR;
+      }
       lenL += (targetL - lenL) * k;
       lenR += (targetR - lenR) * k;
       const fb = at(params.feedback, i);
       const mix = at(params.mix, i);
       const dryL = inL ? inL[i] : 0;
       const dryR = inR ? inR[i] : 0;
-      const readL = lineL.readLinear(lenL);
-      const readR = lineR.readLinear(lenR);
+      clockL.clock(lenL);
+      clockR.clock(lenR);
+      const readL = this.tapAt(0, lenL, mode, cubic, clockL.main);
+      const readR = this.tapAt(1, lenR, mode, cubic, clockR.main);
       // Ping-pong feeds each side's repeat into the other line; a plain delay feeds it back
       // into its own. The input enters on the left in ping-pong, so the first repeat is right.
       const fedL = this.dcs[0].next(clipTail(toneL.next(pingpong ? readR : readL) * fb));
       const fedR = this.dcs[1].next(clipTail(toneR.next(pingpong ? readL : readR) * fb));
       if (pingpong) {
-        lineL.write((dryL + dryR) * 0.5 + fedL);
-        lineR.write(fedR);
+        clockL.write((dryL + dryR) * 0.5 + fedL);
+        clockR.write(fedR);
       } else {
-        lineL.write(dryL + fedL);
-        lineR.write(dryR + fedR);
+        clockL.write(dryL + fedL);
+        clockR.write(dryR + fedR);
       }
-      outL[i] = dryL + (readL - dryL) * mix;
-      if (outR !== outL) outR[i] = dryR + (readR - dryR) * mix;
+      // A lofi line's lost charge and its clock's whine are heard and not fed back.
+      const wetL = mode === 2 ? clockL.main.heard + clockL.whine() : readL;
+      const wetR = mode === 2 ? clockR.main.heard + clockR.whine() : readR;
+      outL[i] = dryL + (wetL - dryL) * mix;
+      if (outR !== outL) outR[i] = dryR + (wetR - dryR) * mix;
     }
     this.length[0] = lenL;
     this.length[1] = lenR;
+    this.target[0] = targetL;
+    this.target[1] = targetR;
     if (!Number.isFinite(outL[count - 1])) this.reset();
   }
 
@@ -3787,20 +4183,21 @@ class DelayProcessor {
    * the repeat taken out through `more[0]` and brought back in through `key`. The output tap reads
    * the time; the tap that goes out to the chain reads it early by the way round (`loopSec`), so
    * what comes back is written at the time and every repeat after the first lands on the grid. A
-   * time shorter than the way round is held at it.
+   * time shorter than the way round is held at it. The tap that goes out has a read side of its
+   * own (the line's `second`), so a bbd or lofi line sounds the same round the chain as without.
    */
   processLoop(inputs, outputs, count, params, key, more) {
-    const sync = Math.round(at(params.sync, 0));
+    const { mode, sync, moving } = this.begin(params, count);
     const seconds = Math.min(DELAY_MAX_SEC, Math.max(0.001, syncedSeconds(sync, this.bpm, at(params.time, 0))));
     const pingpong = at(params.pingpong, 0) >= 0.5;
     const spread = at(params.spread, 0);
     const most = DELAY_MAX_SEC * this.sampleRate - 2;
     const trip = Math.min(most, this.loopSec * this.sampleRate);
-    const targetL = Math.max(trip, seconds * this.sampleRate);
-    const targetR = Math.max(trip, Math.min(most, seconds * this.sampleRate * (1 + 0.5 * spread)));
-    const tone = at(params.tone, 0);
-    if (tone !== this.lastTone) { for (const t of this.tones) t.glideTo(tone, count); this.lastTone = tone; }
+    const firstL = Math.max(trip, seconds * this.sampleRate);
+    const firstR = Math.max(trip, Math.min(most, seconds * this.sampleRate * (1 + 0.5 * spread)));
     const k = 1 - Math.exp(-1 / (0.02 * this.sampleRate));
+    const jump = DELAY_JUMP_SEC * this.sampleRate;
+    const cubic = moving || mode !== 0;
 
     const inL = inputs[0];
     const inR = inputs[1] ?? inputs[0];
@@ -3810,41 +4207,61 @@ class DelayProcessor {
     const backR = key?.[1] ?? backL;
     const sendL = more?.[0]?.[0] ?? null;
     const sendR = more?.[0]?.[1] ?? null;
-    const [lineL, lineR] = this.lines;
+    const [clockL, clockR] = this.clocked;
     const [toneL, toneR] = this.tones;
-    let lenL = this.length[0] || targetL;
-    let lenR = this.length[1] || targetR;
+    let lenL = this.length[0] || firstL;
+    let lenR = this.length[1] || firstR;
+    let targetL = moving && this.target[0] ? this.target[0] : firstL;
+    let targetR = moving && this.target[1] ? this.target[1] : firstR;
 
     for (let i = 0; i < count; i++) {
+      if (moving) {
+        const s = Math.min(DELAY_MAX_SEC, Math.max(0.001, at(params.time, i))) * this.sampleRate;
+        const nextL = Math.max(trip, s);
+        const nextR = Math.max(trip, Math.min(most, s * (1 + 0.5 * spread)));
+        if (Math.abs(nextL - targetL) <= jump) lenL += nextL - targetL;
+        if (Math.abs(nextR - targetR) <= jump) lenR += nextR - targetR;
+        targetL = nextL;
+        targetR = nextR;
+      }
       lenL += (targetL - lenL) * k;
       lenR += (targetR - lenR) * k;
       const fb = at(params.feedback, i);
       const mix = at(params.mix, i);
       const dryL = inL ? inL[i] : 0;
       const dryR = inR ? inR[i] : 0;
-      const readL = lineL.readLinear(lenL);
-      const readR = lineR.readLinear(lenR);
+      clockL.clock(lenL);
+      clockR.clock(lenR);
+      const readL = this.tapAt(0, lenL, mode, cubic, clockL.main);
+      const readR = this.tapAt(1, lenR, mode, cubic, clockR.main);
       const retL = backL ? backL[i] : 0;
       const retR = backR ? backR[i] : 0;
       const fedL = this.dcs[0].next(clipTail(toneL.next(pingpong ? retR : retL) * fb));
       const fedR = this.dcs[1].next(clipTail(toneR.next(pingpong ? retL : retR) * fb));
       if (pingpong) {
-        lineL.write((dryL + dryR) * 0.5 + fedL);
-        lineR.write(fedR);
+        clockL.write((dryL + dryR) * 0.5 + fedL);
+        clockR.write(fedR);
       } else {
-        lineL.write(dryL + fedL);
-        lineR.write(dryR + fedR);
+        clockL.write(dryL + fedL);
+        clockR.write(dryR + fedR);
       }
       // After the write, a tap of one is the sample just written: what goes out now comes back,
       // and is written, `trip` samples later - one length after it was written itself.
-      // A length still gliding up to a longer way round reads no nearer than that sample.
-      if (sendL) sendL[i] = lineL.readLinear(Math.max(1, lenL - trip + 1));
-      if (sendR) sendR[i] = lineR.readLinear(Math.max(1, lenR - trip + 1));
-      outL[i] = dryL + (readL - dryL) * mix;
-      if (outR !== outL) outR[i] = dryR + (readR - dryR) * mix;
+      // A length still gliding up to a longer way round reads no nearer than that sample. The tap
+      // is read whether or not there is a send to take it, so its read side never skips a sample.
+      const goneL = this.tapAt(0, Math.max(1, lenL - trip + 1), mode, cubic, clockL.second);
+      if (sendL) sendL[i] = goneL;
+      const goneR = this.tapAt(1, Math.max(1, lenR - trip + 1), mode, cubic, clockR.second);
+      if (sendR) sendR[i] = goneR;
+      const wetL = mode === 2 ? clockL.main.heard + clockL.whine() : readL;
+      const wetR = mode === 2 ? clockR.main.heard + clockR.whine() : readR;
+      outL[i] = dryL + (wetL - dryL) * mix;
+      if (outR !== outL) outR[i] = dryR + (wetR - dryR) * mix;
     }
     this.length[0] = lenL;
     this.length[1] = lenR;
+    this.target[0] = targetL;
+    this.target[1] = targetR;
     if (!Number.isFinite(outL[count - 1])) this.reset();
   }
 }

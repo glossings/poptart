@@ -95,6 +95,27 @@ export class DelayLine {
     const b = this.buffer[(this.pos - whole - 1) & this.mask];
     return a + (b - a) * frac;
   }
+
+  /**
+   * Reads at a fractional delay through a cubic (Hermite) curve over the four samples around it.
+   *
+   * For a length that moves at audio rate. Linear interpolation dulls the top whenever the
+   * length sits between samples, so a length swept fast is dulled and undulled at the rate of
+   * the sweep, which is heard as a buzz riding it; the cubic is flat much further up. The newest
+   * of the four is never nearer than the sample just written.
+   */
+  readHermite(delay) {
+    const whole = Math.floor(delay);
+    const t = delay - whole;
+    const xm1 = this.buffer[(this.pos - Math.max(1, whole - 1)) & this.mask];
+    const x0 = this.buffer[(this.pos - whole) & this.mask];
+    const x1 = this.buffer[(this.pos - whole - 1) & this.mask];
+    const x2 = this.buffer[(this.pos - whole - 2) & this.mask];
+    const c1 = 0.5 * (x1 - xm1);
+    const c2 = xm1 - 2.5 * x0 + 2 * x1 - 0.5 * x2;
+    const c3 = 0.5 * (x2 - xm1) + 1.5 * (x0 - x1);
+    return ((c3 * t + c2) * t + c1) * t + x0;
+  }
 }
 
 /** A Schroeder allpass: passes everything at equal level but smears it in time. */

@@ -81,6 +81,24 @@ struct DelayLine {
     const double b = buffer[(pos - whole - 1) & mask];
     return a + (b - a) * frac;
   }
+
+  /**
+   * Reads at a fractional delay through a cubic (Hermite) curve over the four samples around it,
+   * for a length that moves at audio rate. The newest of the four is never nearer than the sample
+   * just written.
+   */
+  double readHermite(double delay) const {
+    const int whole = static_cast<int>(std::floor(delay));
+    const double t = delay - whole;
+    const double xm1 = buffer[(pos - (whole - 1 > 1 ? whole - 1 : 1)) & mask];
+    const double x0 = buffer[(pos - whole) & mask];
+    const double x1 = buffer[(pos - whole - 1) & mask];
+    const double x2 = buffer[(pos - whole - 2) & mask];
+    const double c1 = 0.5 * (x1 - xm1);
+    const double c2 = xm1 - 2.5 * x0 + 2 * x1 - 0.5 * x2;
+    const double c3 = 0.5 * (x2 - xm1) + 1.5 * (x0 - x1);
+    return ((c3 * t + c2) * t + c1) * t + x0;
+  }
 };
 
 /** A Schroeder allpass: passes everything at equal level but smears it in time. */

@@ -153,7 +153,7 @@ export class Svf {
 }
 
 /** A cheap, well-behaved saturator for the ladder's feedback path. */
-const softClip = (x) => {
+export const softClip = (x) => {
   if (x < -3) return -1;
   if (x > 3) return 1;
   const x2 = x * x;

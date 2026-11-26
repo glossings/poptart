@@ -827,6 +827,121 @@ test('a looped Delay sends and takes back its repeats the same on both engines',
   assert.ok(loudest > 1e-3, 'the looped Delay never sent anything round its loop');
 });
 
+// ---- the Delay's modes, and its Time at audio rate ------------------------------------------------
+//
+// The bucket-brigade and lo-fi lines (dsp/clockeddelay) at times short enough for many repeats in
+// the run, at Feedback one and past it, at a long time whose clock is slow, and with the Time
+// moving per sample: a 90 Hz sine a few milliseconds deep, which smears the repeats, and a sweep
+// that steps, whose jumps glide. Each in the plain delay and with a chain in the loop.
+
+/** A Time moving per sample: a sine `depth` seconds either side of `base`, with a step halfway. */
+function movingTime(frames, { base, depth, hz, step = 0 }) {
+  return Float32Array.from({ length: frames }, (_, i) =>
+    Math.fround(base + (i >= frames / 2 ? step : 0) + depth * Math.sin((2 * Math.PI * hz * i) / SAMPLE_RATE)));
+}
+
+test('the Delay modes and an audio-rate Time sound the same on both engines', { skip: compiler ? false : 'no clang++' }, () => {
+  const binary = buildHarness(devices);
+  const { device } = devices.find((d) => d.id === 'Delay');
+  const at = (pin) => device.params.map((p) => (p.id in pin ? pin[p.id] : p.default));
+  const timeIndex = device.params.findIndex((p) => p.id === 'time');
+  const frames = BLOCK * 400;
+  const input = testSignal(frames, 4, 7, true);
+  const settings = [];
+  for (const mode of [0, 1, 2]) {
+    settings.push([`mode ${mode}, short, feedback one`, at({ mode, time: 0.011, feedback: 1, mix: 1 })]);
+    settings.push([`mode ${mode}, past one, ping-pong, spread`, at({ mode, time: 0.023, feedback: 1.1, pingpong: 1, spread: 0.7, tone: 2500, mix: 0.8 })]);
+  }
+  const sweeps = [
+    ['smeared', { base: 0.02, depth: 0.003, hz: 90 }],
+    ['frequency-modulated, with a jump', { base: 0.05, depth: 0.0004, hz: 700, step: 0.03 }],
+  ];
+  let loudest = 0;
+  for (const loop of [null, BLOCK / SAMPLE_RATE + 0.0021]) {
+    const where = loop === null ? 'plain' : 'looped';
+    const outs = loop === null ? 2 : 4;
+    for (const [what, values] of settings) {
+      const native = runNative(binary, { id: 'Delay', values, input, frames, outs: 4, loop });
+      const browser = runBrowser(device, { values, input, frames, channels: 4, keyed: true, loop });
+      compare('Delay', `${where}, ${what}`, native, browser);
+      for (let i = 0; i < frames * outs; i++) loudest = Math.max(loudest, Math.abs(browser[i]));
+    }
+    for (const mode of [0, 1, 2]) {
+      for (const [what, shape] of sweeps) {
+        const swept = movingTime(frames, shape);
+        const file = writeFile(path.join(WORK, `Delay-time-${mode}-${what.length}.f32`), swept);
+        const values = at({ mode, time: shape.base, feedback: 0.95, mix: 1 });
+        const native = runNative(binary, { id: 'Delay', values, input, frames, outs: 4, loop, moving: [{ param: timeIndex, file }] });
+        const browser = runBrowserMovingFx(device, { values, input, frames, loop, sweptId: 'time', swept });
+        compare('Delay', `${where}, mode ${mode}, Time ${what}`, native, browser);
+      }
+    }
+  }
+  // And a long time, whose clock is slowest: the bucket-brigade line at its darkest, the chip
+  // whining and losing bits. Long enough to hear the first repeat and a little of the second.
+  const long = BLOCK * 1700;
+  const longInput = testSignal(long, 4, 7, true);
+  for (const mode of [1, 2]) {
+    for (const time of [1.1, 3.9]) {
+      const values = at({ mode, time, feedback: 1, mix: 1 });
+      const native = runNative(binary, { id: 'Delay', values, input: longInput, frames: long, outs: 4 });
+      const browser = runBrowser(device, { values, input: longInput, frames: long, channels: 4, keyed: true });
+      const { rmsA } = compare('Delay', `mode ${mode}, ${time} s`, native, browser);
+      assert.ok(rmsA > 1e-2, `mode ${mode} at ${time} s was silent`);
+    }
+  }
+  // A short line fed a burst and then silence, through to the end of its tail: the hiss, the
+  // whine and the last steps of a word fade with what the line carries, then stop on both.
+  const quiet = BLOCK * 4000;
+  const burst = testSignal(quiet, 4, 7, true).map((v, i) => (i < SAMPLE_RATE * 0.3 * 4 ? v : 0));
+  for (const [mode, time, feedback] of [[1, 0.05, 0.8], [2, 0.6, 0.6]]) {
+    const values = at({ mode, time, feedback, mix: 1 });
+    const native = runNative(binary, { id: 'Delay', values, input: burst, frames: quiet, outs: 4 });
+    const browser = runBrowser(device, { values, input: burst, frames: quiet, channels: 4, keyed: true });
+    compare('Delay', `mode ${mode}, ${time} s, into silence`, native, browser);
+    for (let i = (quiet - SAMPLE_RATE * 0.5) * 4; i < quiet * 4; i++) {
+      assert.ok(browser[i] === 0, `mode ${mode} at ${time} s is still sounding at the end`);
+      assert.ok(native[i] === 0, `mode ${mode} at ${time} s is still sounding at the end, compiled`);
+    }
+  }
+  // And Feedback one: lofi past its retention, where its rounding is random and its lost charge is
+  // heard but not fed back, and bbd, whose saturation is made up - the repeats held, the same on both.
+  {
+    for (const [mode, time] of [[2, 3.2], [1, 0.3], [1, 2.5]]) {
+      const values = at({ mode, time, feedback: 1, mix: 1 });
+      const native = runNative(binary, { id: 'Delay', values, input: burst, frames: quiet, outs: 4 });
+      const browser = runBrowser(device, { values, input: burst, frames: quiet, channels: 4, keyed: true });
+      const { rmsA } = compare('Delay', `mode ${mode}, ${time} s, Feedback one`, native, browser);
+      assert.ok(rmsA > 1e-3, `mode ${mode} at Feedback one went silent`);
+    }
+  }
+  assert.ok(loudest > 1e-2, 'the Delay modes never made a sound');
+});
+
+/** The Delay with its Time handed over per block as a worklet would, and the loop's key as the test signal's. */
+function runBrowserMovingFx(descriptor, { values, input, frames, loop, sweptId, swept }) {
+  const fx = new PROCESSORS[descriptor.id](SAMPLE_RATE);
+  fx.setTempo(120, 0);
+  if (loop !== null) fx.setLoop(loop);
+  const params = {};
+  descriptor.params.forEach((p, i) => { params[p.id] = Math.fround(values[i]); });
+  const out = new Float32Array(frames * outChannelsOf(descriptor));
+  const inputs = [new Float32Array(BLOCK), new Float32Array(BLOCK)];
+  const key = [new Float32Array(BLOCK), new Float32Array(BLOCK)];
+  for (let at = 0; at < frames; at += BLOCK) {
+    const n = Math.min(BLOCK, frames - at);
+    params[sweptId] = swept.subarray(at, at + n);
+    for (let i = 0; i < n; i++) {
+      inputs[0][i] = input[(at + i) * 4];
+      inputs[1][i] = input[(at + i) * 4 + 1];
+      key[0][i] = input[(at + i) * 4 + 2];
+      key[1][i] = input[(at + i) * 4 + 3];
+    }
+    processBlock(fx, descriptor, inputs, n, params, key, at, out);
+  }
+  return out;
+}
+
 // ---- a control with audio patched onto it ------------------------------------------------------
 //
 // `.param("Cutoff", audio("mod"))` moves a control every sample. The browser's processor is

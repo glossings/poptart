@@ -66,6 +66,17 @@ verb: audio("space").fx("Reverb").param("Mix", 1).postgain(0.8)</code></pre>
         <pre data-run><code>dub: s("~ cp ~ ~").postgain(0.4)
   .fx("Delay", (x) => x.fx("Filter").param("Mode", "highpass").param("Cutoff", 0.4))
   .param("Feedback", 0.75)</code></pre>
+        <p>
+          The Delay's <code>Mode</code> is what the line is: <code>clean</code>; <code>bbd</code>, a
+          bucket-brigade line whose repeats grow darker, noisier and more compressed as the time grows;
+          or <code>lofi</code>, a cheap delay chip clocked below its rating, with eight bits, aliasing,
+          a whine at long times and, past about three seconds, repeats that break up. A signal on
+          <code>Time</code> moves the repeats every sample: a few milliseconds of a fast LFO smear them
+          like a chorus, and another track's <code>audio()</code> modulates their pitch.
+        </p>
+        <pre data-run><code>keys: note("&lt;c3 eb3&gt; g3").synth("Wavetable").adsr(0.01, 0.3, 0, 0.2)
+  .fx("Delay").param("Mode", "bbd").param("Feedback", 0.6)
+  .param("Time", sine('90hz').range("200ms", "203ms")).postgain(0.4)</code></pre>
 
         <h2 id="routing">Sources and sidechains</h2>
         <p>
