@@ -23,6 +23,7 @@ import { HAT, HatSynth } from '../devices/hat.mjs';
 import { DRUM, DrumSynth } from '../devices/drum.mjs';
 import { PLUCK, PluckSynth } from '../devices/pluck.mjs';
 import { ACID, AcidSynth } from '../devices/acid.mjs';
+import { DRONE, DroneSynth } from '../devices/drone.mjs';
 import { sharedBuiltInTables } from '../dsp/tables.mjs';
 import { Reporter, bendOf, isDispose, offsetInBlock, parameterDescriptorsFor, realParams } from './shared.mjs';
 
@@ -131,6 +132,7 @@ const SYNTHS = [
   [DRUM, () => new DrumSynth(sampleRate)],
   [PLUCK, () => new PluckSynth(sampleRate)],
   [ACID, () => new AcidSynth(sampleRate)],
+  [DRONE, () => new DroneSynth(sampleRate)],
 ];
 
 for (const [descriptor, make] of SYNTHS) {

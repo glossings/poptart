@@ -74,6 +74,7 @@ import { HAT } from '../../src/devices/hat.mjs';
 import { DRUM } from '../../src/devices/drum.mjs';
 import { PLUCK } from '../../src/devices/pluck.mjs';
 import { ACID } from '../../src/devices/acid.mjs';
+import { DRONE } from '../../src/devices/drone.mjs';
 import { LPG } from '../../src/devices/lpg.mjs';
 import { FILTERBANK } from '../../src/devices/filterbank.mjs';
 import { RESONATOR } from '../../src/devices/resonator.mjs';
@@ -170,6 +171,7 @@ const OWN = [
   { descriptor: DRUM, source: 'drum.cc' },
   { descriptor: PLUCK, source: 'pluck.cc' },
   { descriptor: ACID, source: 'acid.cc' },
+  { descriptor: DRONE, source: 'drone.cc' },
   { descriptor: LPG, source: 'lpg.cc' },
   { descriptor: FILTERBANK, source: 'filterbank.cc' },
   { descriptor: RESONATOR, source: 'resonator.cc' },

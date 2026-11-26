@@ -24,6 +24,7 @@ import { NOISE, NoiseSynth } from './src/devices/noise.mjs';
 import { KICK, KickSynth } from './src/devices/kick.mjs';
 import { DRUM, DrumSynth } from './src/devices/drum.mjs';
 import { HAT, HatSynth } from './src/devices/hat.mjs';
+import { DRONE, DroneSynth } from './src/devices/drone.mjs';
 
 const SR = 48000;
 const STEPS_PER_SEC = SR / CHARACTER_PERIOD;
@@ -207,7 +208,7 @@ const SYNTHS = {
   Analog: [ANALOG, AnalogSynth], FM: [FMSYNTH, FmSynth], Wavetable: [WAVETABLE, WavetableSynth],
   Additive: [ADDITIVE, AdditiveSynth], Acid: [ACID, AcidSynth], Formant: [FORMANT, FormantSynth],
   Pluck: [PLUCK, PluckSynth], Granular: [GRANULAR, GranularSynth], Noise: [NOISE, NoiseSynth],
-  Kick: [KICK, KickSynth], Drum: [DRUM, DrumSynth], Hat: [HAT, HatSynth],
+  Kick: [KICK, KickSynth], Drum: [DRUM, DrumSynth], Hat: [HAT, HatSynth], Drone: [DRONE, DroneSynth],
 };
 
 /** A file for the Granular: a tone with some noise. */
@@ -247,7 +248,7 @@ function render([descriptor, Synth], id, character, { seconds = 0.5, note = 64, 
 for (const [id, Synth] of Object.entries(SYNTHS)) {
   test(`${id}: character at zero changes nothing, and on it changes the sound`, () => {
     // The Noise is pitched only on its clocked colors.
-    const params = id === 'Noise' ? { color: 7 } : {};
+    const params = id === 'Noise' ? { color: 7 } : (id === 'Drone' ? { attack: 0.005 } : {});
     const plain = render(Synth, id, null, { params });
     const zero = render(Synth, id, [4242, 0, 0, 0], { params });
     assert.ok(plain.some((x) => Math.abs(x) > 1e-3), `${id} made no sound`);

@@ -63,6 +63,7 @@ import { HatSynth } from '../web-engine/src/devices/hat.mjs';
 import { DrumSynth } from '../web-engine/src/devices/drum.mjs';
 import { PluckSynth } from '../web-engine/src/devices/pluck.mjs';
 import { AcidSynth } from '../web-engine/src/devices/acid.mjs';
+import { DRONE_CHORDS, DRONE_DELAY_MODES, DroneSynth } from '../web-engine/src/devices/drone.mjs';
 import { LpgProcessor } from '../web-engine/src/devices/lpg.mjs';
 import { CrossoverProcessor } from '../web-engine/src/devices/crossover.mjs';
 import { CharacterProcessor } from '../web-engine/src/devices/character.mjs';
@@ -117,6 +118,7 @@ const PROCESSORS = {
   Drum: DrumSynth,
   Pluck: PluckSynth,
   Acid: AcidSynth,
+  Drone: DroneSynth,
   LPG: LpgProcessor,
   Crossover: CrossoverProcessor,
   Character: CharacterProcessor,
@@ -526,6 +528,23 @@ const PINNED = {
     { character: 1, resonance: 1, accent: 1, envmod: 1, cutoff: 2394, sweep: 4 },
     { character: 0.8, waveform: 1, resonance: 0.9, drive: 0.6 },
   ],
+  // Short attacks, so a 64 ms run is loud: every chord on a full stack, the shapes between and at
+  // the ends, Ring, the noise band at both widths, every delay mode short enough to come round
+  // inside the run with its feedback and Delay Mod up, the wash at both sizes with Shimmer, every
+  // filter type at the top of Resonance, and a release that ends inside the run.
+  Drone: [
+    ...DRONE_CHORDS.map((_, chord) => ({ attack: 0.01, stack: 5, chord, detune: 30, drift: 1 })),
+    ...[0, 0.5, 1.5, 2.5, 3].map((shape) => ({ attack: 0.005, shape, cross: 0, feedback: 0 })),
+    { attack: 0.01, stack: 5, ring: 1, cross: 0.4, envfm: 0 },
+    { attack: 0.01, stack: 4, ring: 0, cross: 0.4, motion: 1, 'motion.rate': 2 },
+    { attack: 0.01, noise: 1, 'noise.width': 0 },
+    { attack: 0.01, noise: 1, 'noise.width': 1, sub: 1 },
+    ...DRONE_DELAY_MODES.map((_, mode) => ({ attack: 0.005, 'delay.mode': mode, 'delay.time': 0.011, 'delay.feedback': 0.9, 'delay.mix': 0.7, 'delay.mod': 1, 'delay.tone': 0.2, feedback: 0 })),
+    { attack: 0.005, wash: 1, shimmer: 1, size: 0, feedback: 0 },
+    { attack: 0.005, wash: 0.7, shimmer: 0.5, size: 1, width: 1, feedback: 0 },
+    ...ANALOG_FILTER_TYPES.map((_, type) => ({ attack: 0.005, 'filter.type': type, resonance: 1, drive: 8, cutoff: 600 })),
+    { attack: 0.005, release: 0.01, voices: 2, level: 1 },
+  ],
   // The ends of every part: the most sweep on the longest pulse, all-noise click, the most drive,
   // the softest tone with the thinnest tail, the shortest hit, a pure tick low and high, and a
   // pulse dulled by Click Pitch.
@@ -603,7 +622,9 @@ function randomValues(descriptor, seed) {
  * where a difference in the last bit stays one, and by its ENVELOPE with every cell open - which
  * still catches a wrong operator, a wrong envelope or a dropped level.
  */
-const CHAOTIC = { FM: /^mod\./ };
+// The Drone's Cross and Feedback are the same kind of loop: its oscillators modulating each other,
+// and its own output modulating all of them.
+const CHAOTIC = { FM: /^mod\./, Drone: /^(cross|feedback)$/ };
 
 /**
  * The same draw with every modulation LOOP taken out: two cells are left open, both of them
@@ -657,7 +678,10 @@ function compareEnvelope(id, what, mine, theirs) {
   }
   const overall = Math.abs(Math.sqrt(totalA) - Math.sqrt(totalB)) / Math.max(1e-12, Math.sqrt(Math.max(totalA, totalB)));
   assert.ok(worst < 0.35, `${id} ${what}: block ${worstAt} is ${(worst * 100).toFixed(1)}% louder on one engine than the other`);
-  assert.ok(overall < 0.1, `${id} ${what}: the whole run is ${(overall * 100).toFixed(1)}% louder on one engine than the other`);
+  // The same for the whole run: a run that is near-silence throughout (a Drone still swelling in
+  // over a long attack) has no level to be wrong about either.
+  const loudest = Math.sqrt(Math.max(totalA, totalB) / Math.max(1, blocks * BLOCK * 2));
+  if (loudest >= 1e-3) assert.ok(overall < 0.1, `${id} ${what}: the whole run is ${(overall * 100).toFixed(1)}% louder on one engine than the other`);
 }
 
 /** How far apart the two runs are: the worst single sample, and the level each one came out at. */
@@ -827,7 +851,7 @@ for (const one of devices.filter((d) => !STOCK_NODES.has(d.id))) {
 // spread alone, tracking alone, and all three between.
 
 /** The synths character() reaches, and what it reaches in them (see each synth's header). */
-const CHARACTERFUL = ['Analog', 'FM', 'Wavetable', 'Additive', 'Acid', 'Formant', 'Pluck', 'Granular', 'Noise', 'Kick', 'Drum', 'Hat'];
+const CHARACTERFUL = ['Analog', 'FM', 'Wavetable', 'Additive', 'Acid', 'Formant', 'Pluck', 'Granular', 'Noise', 'Kick', 'Drum', 'Hat', 'Drone'];
 
 const CHARACTER_SETTINGS = [
   { seed: 12345, drift: 1, spread: 1, tracking: 1 },
@@ -910,6 +934,41 @@ for (const id of CHARACTERFUL) {
     }
   });
 }
+
+// ---- the Drone's loop, open -----------------------------------------------------------------------
+//
+// The main comparison closes the Drone's Cross and Feedback (see CHAOTIC) and compares their level
+// open. These open them at full, sample for sample, over a run short enough that the loop's own
+// amplification of a last-bit difference has not grown yet: the output fed back as modulation
+// through a delay short enough to come round many times, with the delay's feedback at its top and
+// the wash and Shimmer up, in every delay mode; and Cross at a depth that beats, in pairs and round
+// the ring.
+
+test("the Drone's loop at full Feedback sounds the same on both engines", { skip: compiler ? false : 'no clang++' }, () => {
+  const binary = buildHarness(devices);
+  const { device } = devices.find((d) => d.id === 'Drone');
+  const frames = BLOCK * 24;
+  const input = new Float32Array(frames * 2);
+  const notes = [
+    { frame: 0, note: 36, velocity: 1 },
+    { frame: BLOCK * 3 + 17, note: 43, velocity: 0.8 },
+    { frame: BLOCK * 20, note: 36, velocity: 0 },
+  ];
+  const at = (pin) => device.params.map((p) => (p.id in pin ? pin[p.id] : p.default));
+  const loop = { attack: 0.005, release: 0.05, feedback: 1, 'delay.time': 0.01, 'delay.feedback': 1, 'delay.mix': 0.8, 'delay.mod': 1, wash: 0.8, shimmer: 1, size: 0, cross: 0 };
+  const settings = [
+    ...DRONE_DELAY_MODES.map((name, mode) => [`${name}, everything fed back`, at({ ...loop, 'delay.mode': mode })]),
+    ['Cross in pairs', at({ attack: 0.005, stack: 5, cross: 0.2, ring: 0, feedback: 0 })],
+    ['Cross round the ring', at({ attack: 0.005, stack: 5, cross: 0.2, ring: 1, feedback: 0 })],
+    ['Cross and Feedback', at({ ...loop, stack: 3, cross: 0.15, ring: 1, feedback: 0.6 })],
+  ];
+  for (const [what, values] of settings) {
+    const { rmsA } = compare('Drone', what,
+      runNative(binary, { id: 'Drone', values, input, frames, notes }),
+      runBrowser(device, { values, input, frames, notes, channels: 2 }));
+    assert.ok(rmsA > 1e-3, `Drone ${what}: nothing came out`);
+  }
+});
 
 // ---- a chain in the Delay's feedback loop ---------------------------------------------------------
 //
@@ -1146,9 +1205,13 @@ const PATCHED = [
   { id: 'Acid', param: 'cutoff' },
   { id: 'Acid', param: 'resonance' },
   { id: 'Acid', param: 'character' },
+  // A Drone swells in over seconds at its defaults: these play it with a short attack.
+  { id: 'Drone', param: 'cutoff', pin: { attack: 0.005 } },
+  { id: 'Drone', param: 'level', pin: { attack: 0.005 } },
+  { id: 'Drone', param: 'shape', pin: { attack: 0.005 } },
 ];
 
-for (const { id, param } of PATCHED) {
+for (const { id, param, pin = {} } of PATCHED) {
   test(`${id} follows audio patched onto ${param} the same on both engines`, { skip: compiler ? false : 'no clang++' }, () => {
     const binary = buildHarness(devices);
     const { device } = devices.find((d) => d.id === id);
@@ -1156,7 +1219,7 @@ for (const { id, param } of PATCHED) {
     const index = device.params.findIndex((p) => p.id === param);
     const swept = sweptValues(device.params[index], frames);
     const file = writeFile(path.join(WORK, `${id}-swept.f32`), swept);
-    const values = defaultValues(device);
+    const values = device.params.map((p) => (p.id in pin ? pin[p.id] : p.default));
     const synth = device.kind === 'synth';
     const notes = synth ? [{ frame: 0, note: 48, velocity: 0.9 }, { frame: BLOCK * 12, note: 48, velocity: 0 }] : [];
     const channels = inChannelsOf(device);

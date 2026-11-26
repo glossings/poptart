@@ -114,8 +114,10 @@ function deviceStateText(device, positions = {}, files = {}) {
     // saved: a song saved mid-gesture would replay it when opened.
     if (p.saved === false) continue;
     const value = denormalize(p, positions[p.id] ?? normalize(p, p.default));
-    // Trimmed to what a control can mean, so a linear 0 does not come back as -1.8e-15.
-    params[p.id] = Number(value.toFixed(6));
+    // Trimmed to what a control can mean, so a linear 0 does not come back as -1.8e-15 - by
+    // significant digits under one, so a rate of a few thousandths of a hertz keeps its place.
+    const fixed = Number(value.toFixed(6));
+    params[p.id] = fixed !== 0 && Math.abs(value) < 1 ? Number(value.toPrecision(7)) : fixed;
     if (p.takes) {
       const ref = files[p.id]?.[Math.round(value)];
       if (ref) refs[p.id] = ref;
