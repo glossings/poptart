@@ -8,10 +8,13 @@
 // control is click-free. Peak and Focus multiply each partial's level by a raised cosine of its
 // distance from Peak (see the header of the browser file), and Lock and Clear latch and release
 // partials on a rising edge, for every voice.
+//
+// CHARACTER is own/dsp/character.h, applied as additive.mjs says: the bank is one oscillator.
 
 #include "own/pd-own.h"
 #include "own/dsp/adsr.h"
 #include "own/dsp/oscillator.h"
+#include "own/dsp/character.h"
 #include "pd-own-ids.h"
 
 #include <cmath>
@@ -92,9 +95,13 @@ struct Voice {
   bool fresh = false;
   double targetHz = 440;
   double currentHz = 440;
+  const Character* character = nullptr;
+  CharacterVoice<1> cv;
 
-  void init(double sr) {
+  void init(double sr, const Character* c, int slot) {
     sampleRate = sr;
+    character = c;
+    cv.bind(c, slot);
     env.init(sr);
     for (int k = 0; k < kPartials; ++k) {
       phase[k] = 0; gain[k] = 0; gainTo[k] = 0; gainStep[k] = 0; inc[k] = 0; incStep[k] = 0; damp[k] = 1;
@@ -117,8 +124,10 @@ struct Voice {
     releasing = false;
     targetHz = midiToHz(n);
     currentHz = glideFrom > 0 && p.glide > 0 ? glideFrom : targetHz;
+    const bool on = character->on;
+    if (on) cv.noteOn(n);
     for (int k = 0; k < kPartials; ++k) {
-      phase[k] = hashPhase(seed, k);
+      phase[k] = on ? cv.phase(k, targetHz, 0) : hashPhase(seed, k);
       damp[k] = 1;
     }
     fresh = true;
@@ -150,7 +159,13 @@ struct Voice {
     } else {
       currentHz = targetHz;
     }
-    const double hz = p.bend ? currentHz * std::pow(2.0, p.bend / 12.0) : currentHz;
+    const double played = p.bend ? currentHz * std::pow(2.0, p.bend / 12.0) : currentHz;
+    double tune = 1;
+    if (character->on) {
+      cv.skip(count, 69 + 12 * std::log2(played / 440));
+      tune = std::pow(2.0, cv.cents[0] / 1200);
+    }
+    const double hz = played * tune;
     const double heard = hz;
 
     double power = 0;
@@ -181,7 +196,8 @@ struct Voice {
     }
     fresh = false;
 
-    env.setStages(p.attack, p.decay, p.sustain, p.release, p.acurve, p.dcurve, p.rcurve);
+    const double ae = character->on ? cv.envScale[0] : 1;
+    env.setStages(p.attack * ae, p.decay * ae, p.sustain, p.release * ae, p.acurve, p.dcurve, p.rcurve);
     const double* sine = kSine.v;
     const double vel = velocity * kVoiceGain;
     for (int i = 0; i < count; ++i) {
@@ -216,6 +232,7 @@ struct Voice {
 struct Device : pd_own::Device<ids::kCount, 2> {
   Params params;
   Pool<Voice> voices;
+  Character character;
   int voiceCount = 8;
   long long clock = 0;
   unsigned int seed = 1;
@@ -233,9 +250,12 @@ struct Device : pd_own::Device<ids::kCount, 2> {
   void pd_init(double sr) {
     sampleRate = sr;
     params = Params();
+    character = Character();
+    character.init(sr);
     voices.reserve(kFirstVoices, [](Voice&) {});
     spectra.reserve(kFirstSpectrumSlots, [](Drawn&) {});
-    for (auto& v : voices) v.init(sr);
+    int slot = 0;
+    for (auto& v : voices) v.init(sr, &character, slot++);
     voiceCount = 8;
     clock = 0;
     seed = 1;
@@ -284,8 +304,15 @@ struct Device : pd_own::Device<ids::kCount, 2> {
   bool pd_work_wanted() { return voices.wanted() | spectra.wanted(); }
   void pd_work() {
     const double sr = sampleRate;
-    voices.build([sr](Voice& v) { v.init(sr); });
+    const Character* c = &character;
+    int slot = voices.size();
+    voices.build([sr, c, &slot](Voice& v) { v.init(sr, c, slot++); });
     spectra.build([](Drawn&) {});
+  }
+
+  /** character()'s voice half (additive.mjs's setCharacter). */
+  void pd_character(unsigned int seed, double drift, double spread, double tracking) {
+    character.set(seed, drift, spread, tracking);
   }
   void pd_work_done() { voices.install(); spectra.install(); }
   void pd_work_release() { voices.release(); spectra.release(); }

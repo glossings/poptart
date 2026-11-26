@@ -26,6 +26,12 @@
 // Every voice has TWO independent streams, which is what Width blends between: at zero both
 // sides play the first one (mono), at one each side has its own (fully decorrelated).
 //
+// CHARACTER (dsp/character.mjs) reaches the clocked colors' pitch and nothing else: each stream's
+// clock is an oscillator of its own, with its own wander and tolerance, and both share the
+// tracking - so with Width up the two sides of a pitched noise sit a few cents apart and drift
+// apart and together. It is worked out once a block. The other colors have no clock and are as
+// they were; nothing restarts or runs free, and the envelope has no tolerance.
+//
 // Translated line for line into native/devices/own/noise.cc for the desktop, and held to it by
 // native-device-parity.test.mjs. Everything is computed in double and written to the output
 // once per sample, as the C++ does.
@@ -34,6 +40,7 @@ import { defineDevice } from '../descriptor.mjs';
 import { at, isMoving } from '../dsp/control.mjs';
 import { Adsr } from '../dsp/adsr.mjs';
 import { midiToHz } from '../dsp/voice.mjs';
+import { Character, CharacterVoice } from '../dsp/character.mjs';
 
 /** The colors, in the order the control lists them. Index is what the DSP switches on. */
 export const NOISE_COLORS = Object.freeze([
@@ -360,8 +367,10 @@ class NoiseStream {
 }
 
 class NoiseVoice {
-  constructor(sampleRate, scales) {
+  constructor(sampleRate, scales, character, slot) {
     this.sampleRate = sampleRate;
+    this.character = character;
+    this.cv = new CharacterVoice(character, slot, 2);
     this.a = new NoiseStream(scales);
     this.b = new NoiseStream(scales);
     this.env = new Adsr(sampleRate);
@@ -409,14 +418,26 @@ class NoiseVoice {
     this.env.setStages(at(p['ampenv.attack'], offset), at(p['ampenv.decay'], offset), at(p['ampenv.sustain'], offset),
       at(p['ampenv.release'], offset), s.acurve, s.dcurve, s.rcurve);
     const pitchMoving = isMoving(p.pitch) || s.bendArray !== null;
-    let clock = toGrid(Math.min(0.5, Math.max(0.1 / sr, midiToHz(this.note + at(p.pitch, offset) + s.bendAt(offset)) / sr)));
+    // Character: each stream's clock its own offset, once a block; the same clock for both while off.
+    const on = this.character.on;
+    const cv = this.cv;
+    let ca = 0;
+    let cb = 0;
+    if (on) {
+      cv.skip(count, this.note + at(p.pitch, offset) + s.bendAt(offset));
+      ca = cv.cents[0] / 100;
+      cb = cv.cents[1] / 100;
+    }
+    let clock = toGrid(Math.min(0.5, Math.max(0.1 / sr, midiToHz(this.note + at(p.pitch, offset) + s.bendAt(offset) + ca) / sr)));
+    let clockB = on ? toGrid(Math.min(0.5, Math.max(0.1 / sr, midiToHz(this.note + at(p.pitch, offset) + s.bendAt(offset) + cb) / sr))) : clock;
     const dcR = 1 - (2 * Math.PI * DC_HZ) / sr;
     let lastTone = -1;
     let toneK = 1;
     for (let i = 0; i < count; i++) {
       const j = offset + i;
       if (pitchMoving && i > 0) {
-        clock = toGrid(Math.min(0.5, Math.max(0.1 / sr, midiToHz(this.note + at(p.pitch, j) + s.bendAt(j)) / sr)));
+        clock = toGrid(Math.min(0.5, Math.max(0.1 / sr, midiToHz(this.note + at(p.pitch, j) + s.bendAt(j) + ca) / sr)));
+        clockB = on ? toGrid(Math.min(0.5, Math.max(0.1 / sr, midiToHz(this.note + at(p.pitch, j) + s.bendAt(j) + cb) / sr))) : clock;
       }
       const character = Math.min(1, Math.max(0, at(p.character, j)));
       const span = Math.pow(1000, character);
@@ -424,7 +445,7 @@ class NoiseVoice {
       // The band color's width in Hz, as a share of the sample rate: 4 Hz to 4 kHz.
       const bandRate = toGrid(Math.min(0.5, (4 * span) / sr));
       const x = this.a.sample(color, clock, density, character, s.ring, s.brownK, bandRate);
-      const y = this.b.sample(color, clock, density, character, s.ring, s.brownK, bandRate);
+      const y = this.b.sample(color, clockB, density, character, s.ring, s.brownK, bandRate);
       // Width: the two streams as mid and side, at a constant loudness.
       const width = Math.min(1, Math.max(0, at(p.width, j)));
       const norm = 1 / Math.sqrt(1 + width * width);
@@ -458,7 +479,8 @@ export class NoiseSynth {
     this.sampleRate = sampleRate;
     const scales = pinkScales(sampleRate);
     this.scales = scales;
-    this.voices = Array.from({ length: 16 }, () => new NoiseVoice(sampleRate, scales)); // as the Wavetable's
+    this.character = new Character(sampleRate);
+    this.voices = Array.from({ length: 16 }, (_, i) => new NoiseVoice(sampleRate, scales, this.character, i)); // as the Wavetable's
     this.voiceCount = 8;
     this.clock = 0;
     this.seed = 1;
@@ -498,8 +520,11 @@ export class NoiseSynth {
     if (Number.isFinite(count)) this.voiceCount = Math.max(1, Math.round(count));
     // The voices are made as the count asks for them - there is no most - so a count past what is made
     // grows the list, once, at the new high mark.
-    while (this.voices.length < this.voiceCount) this.voices.push(new NoiseVoice(this.sampleRate, this.scales));
+    while (this.voices.length < this.voiceCount) this.voices.push(new NoiseVoice(this.sampleRate, this.scales, this.character, this.voices.length));
   }
+
+  /** character()'s voice half: the engine's seed for this device, and the three amounts. */
+  setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
 
   /** The track's bend in semitones, which moves the clocked colors' pitch. */
   setBend(bend) {
@@ -556,6 +581,7 @@ export class NoiseSynth {
     voice.age = this.clock++;
     this.seed = (this.seed * 1664525 + 1013904223) >>> 0;
     voice.noteOn(note, velocity, this.seed);
+    if (this.character.on) voice.cv.noteOn(note + at(this.state.values.pitch, 0) + this.state.bendAt(0));
     voice.holds = holds;
   }
 

@@ -1384,6 +1384,24 @@ test('a deck on a clock of its own tells its tracks\' devices its tempo, and kee
   assert.equal(tempos('deckB').at(-1), 132);
 });
 
+test('character() tells every synth how analog its voices are, seeded by track and slot, and synths built later too', async () => {
+  const { characterSeed } = await import('./src/dsp/character.mjs');
+  const { engine } = makeEngine();
+  engine.createTrack('a');
+  engine.loadInstrument('a', 'Analog');
+  engine.loadEffect('a', 'Delay', 1);
+  const told = (id, slot = 0) => engine.tracks.get(id).slots.get(slot).built.node.messages.filter((m) => m.kind === 'character');
+  assert.deepEqual(told('a'), [], 'nothing is said while character() is off');
+  engine.setCharacter({ drift: 1, spread: 0.5, tracking: 9, wow: 1 });
+  assert.deepEqual(told('a'), [{ kind: 'character', seed: characterSeed('a', 0), drift: 1, spread: 0.5, tracking: 4 }]);
+  assert.deepEqual(told('a', 1), [], 'an effect is not told');
+  engine.createTrack('b');
+  engine.loadInstrument('b', 'FM');
+  assert.deepEqual(told('b'), [{ kind: 'character', seed: characterSeed('b', 0), drift: 1, spread: 0.5, tracking: 4 }]);
+  engine.setCharacter({});
+  assert.deepEqual(told('a').at(-1), { kind: 'character', seed: characterSeed('a', 0), drift: 0, spread: 0, tracking: 0 }, 'and off again');
+});
+
 test('an effect named as the instrument empties the slot the last evaluation filled, and says so each time', () => {
   const { engine, warnings } = makeEngine();
   engine.loadInstrument('t', 'Granular');

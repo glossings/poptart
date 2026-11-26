@@ -38,6 +38,12 @@
 // One hit sounds at a time: a new note restarts the sweep, and whatever was still ringing is
 // faded out over a few milliseconds rather than cut. Note offs are ignored - a hit plays out.
 //
+// CHARACTER (dsp/character.mjs) reaches the Kick as one circuit's tolerances, spread alone: the
+// whole pitch sits a few cents off, the fixed curve and its f0 together and a drawn curve as the
+// bend moves it, and Decay runs a little long or short. Both hits share one slot, since the
+// second voice is only the old hit fading. No drift, no tracking, and the sine starts where it
+// always does.
+//
 // Translated line for line into native/devices/own/kick.cc for the desktop, and held to it by
 // native-device-parity.test.mjs. Everything is computed in double and written to the output once
 // per sample, as the C++ does.
@@ -45,6 +51,7 @@
 import { defineDevice } from '../descriptor.mjs';
 import { at } from '../dsp/control.mjs';
 import { midiToHz } from '../dsp/voice.mjs';
+import { Character, CharacterVoice } from '../dsp/character.mjs';
 
 /** The most Sweep reaches, in semitones above the note. */
 export const KICK_SWEEP_MAX_ST = 48;
@@ -341,6 +348,9 @@ class KickVoice {
     this.sstep = 1;
     this.floorHz = 0;
     this.hx1 = 0; this.hx2 = 0; this.hy1 = 0; this.hy2 = 0;
+    // Character's tolerances for this hit: semitones on the pitch, and Decay's scale.
+    this.tune = 0;
+    this.decayScale = 1;
   }
 
   /**
@@ -414,16 +424,16 @@ class KickVoice {
       const bend = s.bendAt(j);
       let hz;
       if (this.pitchTable !== null) {
-        hz = kickPitchHz(kickDrawnPitchAt(this.pitchTable, kickDrawX(n / sr, this.span), this.noteY)) * Math.pow(2, bend / 12);
+        hz = kickPitchHz(kickDrawnPitchAt(this.pitchTable, kickDrawX(n / sr, this.span), this.noteY)) * Math.pow(2, (bend + this.tune) / 12);
       } else {
         const st = Math.min(KICK_SWEEP_MAX_ST, Math.max(0, at(p.sweep, j))) * this.sweepScale;
-        hz = kickSweptHz(midiToHz(KICK_TAIL_NOTE + bend), st, this.sweep.next(n));
+        hz = kickSweptHz(midiToHz(KICK_TAIL_NOTE + bend + this.tune), st, this.sweep.next(n));
       }
       hz = Math.min(0.49 * sr, hz);
 
       // The level envelope: an exponential with a knee reaching zero at Decay, or the drawn one
       // stretched over Decay.
-      const decay = Math.max(1e-3, at(p.decay, j));
+      const decay = Math.max(1e-3, at(p.decay, j)) * this.decayScale;
       let level;
       if (this.ampTable !== null) {
         const x = n / (decay * sr);
@@ -543,6 +553,9 @@ export class KickSynth {
     this.sampleRate = sampleRate;
     // Two: the hit playing, and the one it replaced while that fades.
     this.voices = [new KickVoice(sampleRate), new KickVoice(sampleRate)];
+    // One set of tolerances, slot 0, for both: they are one circuit.
+    this.character = new Character(sampleRate);
+    this.cv = new CharacterVoice(this.character, 0, 1);
     this.clock = 0;
     this.seed = 1;
     this.events = [];
@@ -566,6 +579,9 @@ export class KickSynth {
       if (typeof v === 'number' ? Number.isFinite(v) : v.length > 0) s.values[p.id] = v;
     }
   }
+
+  /** character()'s voice half: the engine's seed for this device, and the three amounts. */
+  setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
 
   /** The track's bend in semitones, which moves the whole hit's pitch. */
   setBend(bend) {
@@ -646,6 +662,11 @@ export class KickSynth {
     const values = this.state.values;
     voice.noteOn(note, velocity, this.seed, at(values.clicklength, 0), this._drawn('pitchenv'), this._drawn('ampenv'),
       this._sample(), at(values.sweep, 0), at(values.length, 0));
+    if (this.character.on) {
+      this.cv.noteOn(note);
+      voice.tune = this.cv.spreadCents[0] / 100;
+      voice.decayScale = this.cv.envScale[0];
+    }
     voice.age = this.clock++;
     this.lastNote = note;
   }

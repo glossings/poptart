@@ -5,10 +5,14 @@
 // arithmetic in the same order, in double; the parity test holds the two together. Every sound
 // control is read once, a sample into the hit, and kept while it rings; Level is read per sample
 // (see own/pd-own.h). A Click Sample reaches it through pd_sample, summed to one channel by the host.
+//
+// CHARACTER is own/dsp/character.h, applied as drum.mjs says: spread alone, per voice, on the
+// body's modes together and on Decay.
 
 #include "own/pd-own.h"
 #include "own/dsp/adsr.h"
 #include "own/dsp/filters.h"
+#include "own/dsp/character.h"
 #include "pd-own-ids.h"
 
 namespace pd_Drum {
@@ -156,9 +160,15 @@ struct Voice {
   double topRatio = 0;
   double fm = 0, fmRatio = 1, cutoff = kCutoffTop, resonance = 0, sweep = 0, sweepG = 0, sweepEnv = 0, fmPhase = 0;
   bool filtered = false;
+  const Character* character = nullptr;
+  CharacterVoice<1> cv;
+  double detune = 0;
 
-  void init(double sr) {
+  void init(double sr, const Character* ch, int slot) {
     sampleRate = sr;
+    character = ch;
+    cv.bind(ch, slot);
+    detune = 0;
     filter.init(sr);
     ladder.init(sr);
     note = -1; velocity = 1; age = 0; active = false;
@@ -197,8 +207,12 @@ struct Voice {
     click = 1;
     rng.seed(seed);
     const double sr = sampleRate;
+    const bool on = character->on;
+    if (on) cv.noteOn(n);
+    detune = on ? cv.spreadCents[0] / 100 : 0;
+    const double es = on ? cv.envScale[0] : 1;
     norm = drumModes(c.ctl(ids::material, j), c.ctl(ids::edge, j), ratios, levels);
-    const double decay = std::fmax(kMinSec, c.ctl(ids::decay, j));
+    const double decay = std::fmax(kMinSec, c.ctl(ids::decay, j)) * es;
     const double d = decay * sr;
     const double tilt = 1 - std::fmin(1.0, std::fmax(0.0, c.ctl(ids::ring, j)));
     for (int k = 0; k < kModes; ++k) gains[k] = std::exp((-kLn1000 * std::pow(ratios[k], tilt)) / d);
@@ -264,7 +278,7 @@ struct Voice {
   /** Renders `count` samples with what the hit was struck with; Level per sample. */
   void process(float* outL, float* outR, int count, double bend, const Base& c) {
     const double sr = sampleRate;
-    const double hz = midiToHz(note + pitch + bend);
+    const double hz = midiToHz(note + pitch + bend + detune);
     const double clickG = std::exp(-kLn1000 / (kClickSec * sr));
     const double clickGain = (sample ? 1.0 : kClickGain) * velocity * clickLevel;
 
@@ -362,6 +376,7 @@ struct Voice {
 
 struct Device : Base {
   Pool<Voice> voices;
+  Character character;
   /** The loaded clicks, by Click Sample's option slot. */
   Pool<Sample> samples;
   int voiceCount = 8;
@@ -374,8 +389,11 @@ struct Device : Base {
 
   void pd_init(double sr) {
     sampleRate = sr;
+    character = Character();
+    character.init(sr);
     voices.reserve(kFirstVoices, [](Voice&) {});
-    for (auto& v : voices) v.init(sr);
+    int slot = 0;
+    for (auto& v : voices) v.init(sr, &character, slot++);
     samples.reserve(kFirstSampleSlots, [](Sample&) {});
     voiceCount = 8;
     clock = 0;
@@ -413,10 +431,17 @@ struct Device : Base {
   bool pd_work_wanted() { return voices.wanted() | samples.wanted(); }
   void pd_work() {
     const double sr = sampleRate;
-    voices.build([sr](Voice& v) { v.init(sr); });
+    const Character* ch = &character;
+    int slot = voices.size();
+    voices.build([sr, ch, &slot](Voice& v) { v.init(sr, ch, slot++); });
     samples.build([](Sample&) {});
   }
   void pd_work_done() { voices.install(); samples.install(); }
+
+  /** character()'s voice half (drum.mjs's setCharacter). */
+  void pd_character(unsigned int seed, double drift, double spread, double tracking) {
+    character.set(seed, drift, spread, tracking);
+  }
   void pd_work_release() { voices.release(); samples.release(); }
 
   /** The click file Click Sample is on at sample `j`, or none. */

@@ -1887,6 +1887,11 @@ class WavetableOscillator {
     this.ratios = new Float64Array(MAX_UNISON);   // per-copy frequency multiplier
     this.gainsL = new Float64Array(MAX_UNISON);
     this.gainsR = new Float64Array(MAX_UNISON);
+    // Each copy's own offset from character() (dsp/character.mjs), as a frequency ratio, set by
+    // the voice; read only while `characterOn` is set, so an oscillator nobody sets it on (the
+    // pack renderer's) plays exactly as it did.
+    this.characterRatios = new Float64Array(MAX_UNISON).fill(1);
+    this.characterOn = false;
 
     /** The note in Hz with the octave setting folded in. Set per block by the voice. */
     this.frequency = 440;
@@ -1957,6 +1962,7 @@ class WavetableOscillator {
   prepare() {
     const n = Math.max(1, Math.min(MAX_UNISON, Math.round(this.unison)));
     fillUnison(n, this.detuneCents, this.panSpread, this.ratios, this.gainsL, this.gainsR);
+    if (this.characterOn) for (let i = 0; i < n; i++) this.ratios[i] *= this.characterRatios[i];
     return n;
   }
 
@@ -2352,6 +2358,342 @@ class Adsr {
   }
 }
 
+// ---- src/dsp/character.mjs ---------------------------------------
+// The voice half of character(): what makes every synth's voices behave like analog voices.
+//
+// One switch for the whole of poptart, three amounts here, and nothing on the synths' panels:
+//
+//   DRIFT     each oscillator wanders out of tune on its own, slowly: about one cent rms at one,
+//             most of it below half a hertz, with a spectrum close to 1/f - three one-pole
+//             lowpassed noises a quarter of the way apart from 0.03 Hz to 0.48 Hz, equal in power,
+//             summed, and the sum lowpassed again at 2 Hz so nothing in it is fast enough to hear
+//             as a wobble. Every oscillator of every voice has its own, which is what reads as alive;
+//             the same wander on every voice would fuse into one and read as an effect.
+//   SPREAD    each voice slot is a set of components with their own tolerances, fixed for the
+//             slot: its oscillators sit up to 1.5 cents either way of the note, its filters up to
+//             25 cents either way of their cutoff, its envelopes up to 3% longer or shorter. Each
+//             is drawn evenly across its range at one and scaled by the amount.
+//   TRACKING  the keyboard scaling of an oscillator that is not quite exponential, the same on
+//             every voice: in tune at middle C, flat above it and sharp below, on one smooth curve
+//             - three cents flat three octaves up, two sharp three octaves down, at one.
+//
+// And one thing with no amount of its own, FREE-RUNNING PHASE: while drift or spread is on, an
+// oscillator does not restart its cycle when a key goes down, because an analog oscillator was
+// never stopped. Where it is when the note starts has nothing to do with the note, so it is drawn
+// rather than run: a phase per oscillator per note from the voice's own stream. Under 150 Hz a
+// note still starts where the synth starts it, because a kick or a sub has to hit the same way
+// every time.
+//
+// The amounts are numbers, zero off and one the analog preset, up to four. With all three at zero
+// a synth does exactly what it did before any of this existed, to the bit: every synth reads
+// `character.on` before touching anything here, and nothing below runs.
+//
+// DETERMINISTIC, AND THE SAME ON BOTH ENGINES. Nothing here reads a clock or Math.random. Every
+// number is a 32-bit integer hash of (the device's seed, the voice slot, a lane, a step) - the
+// lane says which oscillator and what for, the step counts the voice's control steps, or its notes
+// for a phase - written with Math.imul so own/dsp/character.h computes the same integers on
+// unsigned ints. The device's seed is the engine's: a hash of the track and the slot (characterSeed),
+// so two tracks playing the same synth do not drift together and a song drifts the same way every
+// time it plays.
+//
+// CHEAP. Everything moves at control rate: a new value every CHARACTER_PERIOD samples, counted by
+// the voice itself rather than by the host's block (64 on the desktop's server, 128 in a browser,
+// cut at every note either way), and ramped in a straight line between, so the two engines walk
+// the same path. A step is three hashes and three one-poles per oscillator; a sample is one add.
+//
+// APPLYING IT TO A SYNTH is a few lines, the same in every synth (analog.mjs is the reference, and
+// analog.cc beside it):
+//
+//   1. The synth owns one Character and answers the engine:
+//        this.character = new Character(sampleRate);
+//        setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
+//   2. Each voice owns one CharacterVoice, made with its slot (its index in the voice list) and how
+//      many oscillators it has:
+//        this.cv = new CharacterVoice(synth.character, slot, 2);
+//   3. At note on, when character.on: `cv.noteOn(note)` first, then an oscillator's starting phase
+//      is `cv.phase(o, hz, whatTheSynthWouldUse)`.
+//   4. Per sample, when character.on: `cv.tick(note)` and add `cv.cents[o] / 100` to oscillator
+//      o's pitch in semitones. A synth that works out its pitch once a call calls `cv.skip(n, note)`
+//      for the call instead and reads cents the same way.
+//   5. Where the voice has them: a filter's cutoff times `cv.cutoffRatio[f]`, an envelope's stage
+//      times times `cv.envScale[e]` (both 1 until the first note on).
+//   Drums, which have no drift and no free phase, read `cv.spreadCents[o]` and `cv.envScale[e]`
+//   after `cv.noteOn(note)`, and never tick.
+//
+// Translated line for line in osc-engine/native/devices/own/dsp/character.h.
+
+/** Samples between two control steps. */
+const CHARACTER_PERIOD = 64;
+/** The most any amount goes to. */
+const CHARACTER_MAX = 4;
+/** Drift at one: an oscillator's wander, rms, in cents. */
+const CHARACTER_DRIFT_CENTS = 1;
+/** The corners of the three noises the wander is summed from, in Hz. */
+const CHARACTER_DRIFT_HZ = Object.freeze([0.03, 0.12, 0.48]);
+/** Where the summed wander is smoothed. */
+const CHARACTER_DRIFT_SMOOTH_HZ = 2;
+/** Spread at one: how far either way a slot's oscillators, filters and envelopes sit. */
+const CHARACTER_SPREAD_TUNE_CENTS = 1.5;
+const CHARACTER_SPREAD_CUTOFF_CENTS = 25;
+const CHARACTER_SPREAD_ENV = 0.03;
+/** Tracking at one: cents three octaves above middle C, and three below. */
+const CHARACTER_TRACK_HIGH_CENTS = -3;
+const CHARACTER_TRACK_LOW_CENTS = 2;
+/** The note tracking is in tune at, and how far its curve's ends are. */
+const CHARACTER_TRACK_NOTE = 60;
+const CHARACTER_TRACK_SPAN = 36;
+/** Under this an oscillator starts where the synth starts it, character or not. */
+const CHARACTER_FREE_HZ = 150;
+/** How many filters and envelopes a slot can have tolerances for (eight: one per FM operator). */
+const CHARACTER_FILTERS = 4;
+const CHARACTER_ENVELOPES = 8;
+
+// The lanes of a slot's stream: which oscillator, and what for.
+const CHARACTER_LANE_DRIFT = 16;     // + 3 per oscillator + the noise
+const CHARACTER_LANE_TUNE = 1 << 20; // + the oscillator
+const CHARACTER_LANE_CUTOFF = 2 << 20;
+const CHARACTER_LANE_ENV = 3 << 20;
+const CHARACTER_LANE_PHASE = 4 << 20;
+/** The first steps of a drift lane are its starting point; the walk takes the ones after. */
+const CHARACTER_FIRST_STEP = 4;
+
+const characterClamp = (x) => (Number.isFinite(x) ? Math.min(CHARACTER_MAX, Math.max(0, x)) : 0);
+
+/** A 32-bit finalizer: every bit of the input moves about half of the output's. */
+function characterMix(h) {
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x7feb352d);
+  h ^= h >>> 15;
+  h = Math.imul(h, 0x846ca68b);
+  h ^= h >>> 16;
+  return h >>> 0;
+}
+
+/** The slot's stream: an unsigned 32-bit number for (seed, slot, lane, step). */
+function characterHash(seed, slot, lane, step) {
+  let h = characterMix((seed ^ Math.imul(slot + 1, 0x9e3779b9)) >>> 0);
+  h = characterMix((h ^ Math.imul(lane + 1, 0x85ebca6b)) >>> 0);
+  return characterMix((h ^ step) >>> 0);
+}
+
+/** The same, as a number evenly across -1..1. */
+function characterBipolar(seed, slot, lane, step) {
+  return characterHash(seed, slot, lane, step) / 2147483648 - 1;
+}
+
+/**
+ * A device's seed from where it sits: FNV-1a over the track's id, a colon and the slot. The
+ * engines both call this, so a song's devices are seeded the same on either.
+ */
+function characterSeed(trackId, slot) {
+  const text = `${trackId}:${slot}`;
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i) & 0xffff;
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+/** Tracking at one, in cents, for a note: 0 at middle C, a smooth curve through both ends. */
+function characterTrackCents(note) {
+  const x = (note - CHARACTER_TRACK_NOTE) / CHARACTER_TRACK_SPAN;
+  // a x + b x^2 through (1, high) and (-1, low).
+  const a = (CHARACTER_TRACK_HIGH_CENTS - CHARACTER_TRACK_LOW_CENTS) / 2;
+  const b = (CHARACTER_TRACK_HIGH_CENTS + CHARACTER_TRACK_LOW_CENTS) / 2;
+  return a * x + b * x * x;
+}
+
+/** One synth's settings: what the engine said, and what every voice works from. */
+class Character {
+  constructor(sampleRate) {
+    this.sampleRate = sampleRate;
+    this.seed = 0;
+    this.drift = 0;
+    this.spread = 0;
+    this.tracking = 0;
+    /** Anything at all: a synth reads this and nothing else while it is false. */
+    this.on = false;
+    /** Whether oscillators run free (drift or spread on). */
+    this.free = false;
+    /** Bumped when the seed changes, which is a different set of components in every slot. */
+    this.version = 0;
+    // The three one-poles of the wander, run once a step: each one's coefficient, and the gain
+    // that brings its output to a variance of one from a noise evenly across -1..1.
+    const steps = sampleRate / CHARACTER_PERIOD;
+    this.poleK = new Float64Array(3);
+    this.poleGain = new Float64Array(3);
+    for (let k = 0; k < 3; k++) {
+      const a = 1 - Math.exp((-2 * Math.PI * CHARACTER_DRIFT_HZ[k]) / steps);
+      this.poleK[k] = a;
+      this.poleGain[k] = Math.sqrt((3 * (2 - a)) / a);
+    }
+    this.smoothK = 1 - Math.exp((-2 * Math.PI * CHARACTER_DRIFT_SMOOTH_HZ) / steps);
+    // The smoothing takes a little of each noise's power, f / (f + corner) of it: this puts the
+    // sum back to a variance of one.
+    let kept = 0;
+    for (let k = 0; k < 3; k++) kept += CHARACTER_DRIFT_SMOOTH_HZ / (CHARACTER_DRIFT_SMOOTH_HZ + CHARACTER_DRIFT_HZ[k]);
+    this.driftNorm = 1 / Math.sqrt(kept);
+  }
+
+  /** The engine's word: the device's seed and the three amounts. */
+  set(seed, drift, spread, tracking) {
+    const s = (Number.isFinite(seed) ? seed : 0) >>> 0;
+    if (s !== this.seed) {
+      this.seed = s;
+      this.version++;
+    }
+    this.drift = characterClamp(drift);
+    this.spread = characterClamp(spread);
+    this.tracking = characterClamp(tracking);
+    this.free = this.drift > 0 || this.spread > 0;
+    this.on = this.free || this.tracking > 0;
+  }
+}
+
+/** One voice slot's components: its oscillators' wander and tolerances, its filters', its envelopes'. */
+class CharacterVoice {
+  constructor(character, slot, oscillators) {
+    this.character = character;
+    this.slot = slot >>> 0;
+    this.count = Math.max(1, oscillators | 0);
+    /** Each oscillator's offset right now, in cents: drift, spread and tracking together. */
+    this.cents = new Float64Array(this.count);
+    this.inc = new Float64Array(this.count);
+    this.poles = new Float64Array(this.count * 3);
+    this.smooth = new Float64Array(this.count);
+    /** Each oscillator's fixed tolerance, in cents (spread alone, for the drums). */
+    this.spreadCents = new Float64Array(this.count);
+    /** Each filter's cutoff, as a ratio to what the synth would set. */
+    this.cutoffRatio = new Float64Array(CHARACTER_FILTERS).fill(1);
+    /** Each envelope's stage times, as a ratio to what the synth would set. */
+    this.envScale = new Float64Array(CHARACTER_ENVELOPES).fill(1);
+    this.left = 0;
+    this.step = CHARACTER_FIRST_STEP;
+    this.notes = 0;
+    this.version = -1;
+    this.spreadAt = -1;
+  }
+
+  /** The slot's components and the wander's starting point, from the device's seed. */
+  _seed() {
+    const c = this.character;
+    const seed = c.seed;
+    const slot = this.slot;
+    this.version = c.version;
+    this.step = CHARACTER_FIRST_STEP;
+    this.spreadAt = -1;
+    for (let o = 0; o < this.count; o++) {
+      let sum = 0;
+      for (let k = 0; k < 3; k++) {
+        // Where the noise would be had it been running all along: three even draws summed and
+        // brought to a variance of one, which is near enough to the one-pole's own spread.
+        const lane = CHARACTER_LANE_DRIFT + o * 3 + k;
+        this.poles[o * 3 + k] = (characterBipolar(seed, slot, lane, 0) + characterBipolar(seed, slot, lane, 1)
+          + characterBipolar(seed, slot, lane, 2));
+        sum += this.poles[o * 3 + k];
+      }
+      this.smooth[o] = sum;
+    }
+  }
+
+  /** The fixed offsets at the current amount of spread, worked out again only when it moves. */
+  _spread() {
+    const c = this.character;
+    const seed = c.seed;
+    const slot = this.slot;
+    const s = c.spread;
+    if (s === this.spreadAt) return;
+    this.spreadAt = s;
+    for (let o = 0; o < this.count; o++) {
+      this.spreadCents[o] = s * CHARACTER_SPREAD_TUNE_CENTS * characterBipolar(seed, slot, CHARACTER_LANE_TUNE + o, 0);
+    }
+    for (let f = 0; f < CHARACTER_FILTERS; f++) {
+      const cents = s * CHARACTER_SPREAD_CUTOFF_CENTS * characterBipolar(seed, slot, CHARACTER_LANE_CUTOFF + f, 0);
+      this.cutoffRatio[f] = Math.pow(2, cents / 1200);
+    }
+    for (let e = 0; e < CHARACTER_ENVELOPES; e++) {
+      this.envScale[e] = 1 + s * CHARACTER_SPREAD_ENV * characterBipolar(seed, slot, CHARACTER_LANE_ENV + e, 0);
+    }
+  }
+
+  /** Where every oscillator is going next: the wander a step on, the tolerance, the tracking. */
+  _target(o, note, track) {
+    const c = this.character;
+    const poles = this.poles;
+    let wander = 0;
+    if (c.drift > 0) {
+      const base = o * 3;
+      for (let k = 0; k < 3; k++) {
+        const x = characterBipolar(c.seed, this.slot, CHARACTER_LANE_DRIFT + base + k, this.step) * c.poleGain[k];
+        poles[base + k] += (x - poles[base + k]) * c.poleK[k];
+        wander += poles[base + k];
+      }
+      this.smooth[o] += (wander - this.smooth[o]) * c.smoothK;
+      // Three noises of variance one, summed and smoothed: driftNorm brings that to one cent.
+      wander = this.smooth[o] * c.driftNorm * c.drift * CHARACTER_DRIFT_CENTS;
+    }
+    return wander + this.spreadCents[o] + track;
+  }
+
+  _advance(note) {
+    const c = this.character;
+    if (this.version !== c.version) this._seed();
+    this._spread();
+    const track = c.tracking > 0 ? c.tracking * characterTrackCents(note) : 0;
+    for (let o = 0; o < this.count; o++) {
+      this.inc[o] = (this._target(o, note, track) - this.cents[o]) / CHARACTER_PERIOD;
+    }
+    this.step = (this.step + 1) >>> 0;
+    this.left = CHARACTER_PERIOD;
+  }
+
+  /**
+   * A note starts on this slot. Every offset goes straight to where it is for the new note, with
+   * no ramp from the last one, and the note is counted for the free phases.
+   */
+  noteOn(note) {
+    this._advance(note);
+    for (let o = 0; o < this.count; o++) {
+      this.cents[o] += this.inc[o] * CHARACTER_PERIOD;
+      this.inc[o] = 0;
+    }
+    this.notes = (this.notes + 1) >>> 0;
+  }
+
+  /**
+   * Oscillator o's phase, 0..1, at the start of a note at `hz`: free-running while drift or spread
+   * is on and the note is at CHARACTER_FREE_HZ or above, `fallback` (what the synth would start
+   * it at) otherwise.
+   */
+  phase(o, hz, fallback) {
+    const c = this.character;
+    if (!c.free || !(hz >= CHARACTER_FREE_HZ)) return fallback;
+    return characterHash(c.seed, this.slot, CHARACTER_LANE_PHASE + o, this.notes) / 4294967296;
+  }
+
+  /** One sample on, playing `note` (semitones, as the synth plays it). */
+  tick(note) {
+    if (this.left <= 0) this._advance(note);
+    this.left--;
+    const cents = this.cents;
+    const inc = this.inc;
+    for (let o = 0; o < this.count; o++) cents[o] += inc[o];
+  }
+
+  /** `n` samples on at once, for a synth that sets its pitch once a call. */
+  skip(n, note) {
+    let rest = n;
+    while (rest > 0) {
+      if (this.left <= 0) this._advance(note);
+      const take = Math.min(rest, this.left);
+      for (let o = 0; o < this.count; o++) this.cents[o] += this.inc[o] * take;
+      this.left -= take;
+      rest -= take;
+    }
+  }
+}
+
 // ---- src/dsp/voice.mjs -------------------------------------------
 // One voice of the wavetable synth, and the parameter struct every voice reads.
 //
@@ -2384,6 +2726,14 @@ class Adsr {
 // osc 2 bending osc 1 is heard the same sample, osc 1 bending osc 2 a sample late, which is the
 // one-sample feedback delay every FM synth has somewhere.
 
+
+/**
+ * Character's oscillators in a voice: osc 1's unison copies, then osc 2's, then the sub - each
+ * copy wanders on its own (see the Wavetable's header).
+ */
+const WAVETABLE_CHARACTER_OSC2 = MAX_UNISON;
+const WAVETABLE_CHARACTER_SUB = MAX_UNISON * 2;
+const WAVETABLE_CHARACTER_OSCILLATORS = MAX_UNISON * 2 + 1;
 
 /** Concert pitch, and the MIDI note it sits on. Middle C is 60 here, as everywhere in poptart. */
 const A4_HZ = 440;
@@ -2471,8 +2821,10 @@ class Noise {
 }
 
 class WavetableVoice {
-  constructor(sampleRate) {
+  constructor(sampleRate, character, slot) {
     this.sampleRate = sampleRate;
+    this.character = character;
+    this.cv = new CharacterVoice(character, slot, WAVETABLE_CHARACTER_OSCILLATORS);
     this.osc1 = new WavetableOscillator(sampleRate);
     this.osc2 = new WavetableOscillator(sampleRate);
     this.sub = new WavetableOscillator(sampleRate);
@@ -2525,6 +2877,22 @@ class WavetableVoice {
     this.osc2.start(seed ^ 0x9e3779b9);
     this.sub.start(seed ^ 0x85ebca6b);
     this.noise.seed(seed ^ 0xc2b2ae35);
+
+    // Character: every note restarts the oscillators, so every note is a fresh start for it too.
+    // Each copy runs free from 150 Hz up (at its oscillator's octave); below, it starts where
+    // the unison spread above put it.
+    if (this.character.on) {
+      const cv = this.cv;
+      cv.noteOn(note);
+      const hz1 = this.targetHz * Math.pow(2, params.osc1Octave);
+      const hz2 = this.targetHz * Math.pow(2, params.osc2Octave);
+      const hzSub = this.targetHz * Math.pow(2, params.subOctave);
+      for (let v = 0; v < MAX_UNISON; v++) {
+        this.osc1.phases[v] = cv.phase(v, hz1, this.osc1.phases[v]);
+        this.osc2.phases[v] = cv.phase(WAVETABLE_CHARACTER_OSC2 + v, hz2, this.osc2.phases[v]);
+      }
+      this.sub.phases[0] = cv.phase(WAVETABLE_CHARACTER_SUB, hzSub, this.sub.phases[0]);
+    }
 
     // A voice taken while it is still sounding keeps its envelope level: clearing it is a click
     // on the steal, and a steal is the one place clicks hide.
@@ -2607,6 +2975,21 @@ class WavetableVoice {
     const osc1 = this.osc1;
     const osc2 = this.osc2;
     const sub = this.sub;
+    // Character: every copy's offset for this call, as a ratio on its frequency.
+    const on = this.character.on;
+    const cv = this.cv;
+    if (on) {
+      cv.skip(count, 69 + 12 * Math.log2(this.currentHz / 440) + p.bend);
+      const cents = cv.cents;
+      for (let v = 0; v < MAX_UNISON; v++) {
+        osc1.characterRatios[v] = Math.pow(2, cents[v] / 1200);
+        osc2.characterRatios[v] = Math.pow(2, cents[WAVETABLE_CHARACTER_OSC2 + v] / 1200);
+      }
+      sub.characterRatios[0] = Math.pow(2, cents[WAVETABLE_CHARACTER_SUB] / 1200);
+    }
+    osc1.characterOn = on;
+    osc2.characterOn = on;
+    sub.characterOn = on;
     this._aimOscillator(osc1, baseHz, p, a, 1);
     this._aimOscillator(osc2, baseHz, p, a, 2);
     sub.frequency = baseHz * Math.pow(2, p.subOctave);
@@ -2661,8 +3044,9 @@ class WavetableVoice {
       }
     }
 
+    const ae = on ? cv.envScale[0] : 1;
     this.ampEnv.setStages(
-      p.ampAttack, p.ampDecay, p.ampSustain, p.ampRelease,
+      p.ampAttack * ae, p.ampDecay * ae, p.ampSustain, p.ampRelease * ae,
       p.envAttackCurve, p.envDecayCurve, p.envReleaseCurve, p.envScale,
     );
 
@@ -2858,6 +3242,13 @@ function tableFramesOf({ channels, frameLength }) {
 // There is no filter. One filter per synth would be a worse copy of the Filter effect, which
 // sits on the chain after any instrument, takes an `env()` on its cutoff as its envelope, and
 // draws its response - and it costs nothing to put one there.
+//
+// CHARACTER (dsp/character.mjs) treats every unison copy as an oscillator of its own: each of
+// osc 1's copies, each of osc 2's and the sub wanders and sits off tune on its own, all of them
+// take the keyboard's tracking error, and the amplitude envelope's stage times have the slot's
+// tolerance. With it on every copy runs free from
+// 150 Hz up, and below that a note starts each copy where the unison spread starts it (Phase
+// Rand), so a bass note hits the same way every time. There is no filter.
 
 
 /** The tables the synth offers by name. Index 0 is what a fresh patch plays. */
@@ -3109,7 +3500,8 @@ class WavetableSynth {
     // A copy, so a table loaded into this instance never reaches another synth's list.
     this.tables = [...(tables ?? sharedBuiltInTables())];
     this.subTable = subTableOf(this.tables);
-    this.voices = Array.from({ length: 16 }, () => new WavetableVoice(sampleRate)); // the old most, so a count up to it is there at once (and the desktop starts with the same)
+    this.character = new Character(sampleRate);
+    this.voices = Array.from({ length: 16 }, (_, i) => new WavetableVoice(sampleRate, this.character, i)); // the old most, so a count up to it is there at once (and the desktop starts with the same)
     this.params = new VoiceParams();
     this.voiceCount = 8;
     this.clock = 0;          // bumped per note, so "oldest" has a meaning
@@ -3146,8 +3538,11 @@ class WavetableSynth {
     if (Number.isFinite(count)) this.voiceCount = Math.max(1, Math.round(count));
     // The voices are made as the count asks for them - there is no most - so a count past what is made
     // grows the list, once, at the new high mark.
-    while (this.voices.length < this.voiceCount) this.voices.push(new WavetableVoice(this.sampleRate));
+    while (this.voices.length < this.voiceCount) this.voices.push(new WavetableVoice(this.sampleRate, this.character, this.voices.length));
   }
+
+  /** character()'s voice half: the engine's seed for this device, and the three amounts. */
+  setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
 
   /** The table an index names; a slot nothing has been loaded into plays the first table. */
   tableFor(index) {
@@ -3416,6 +3811,13 @@ function subarray(buf, at, n) {
 // envelope. The matrix is a figure on the panel - sixty-four cells is a picture, not a rack of
 // knobs - and its cells are ordinary parameters underneath, so `.param("Mod 2 to 1", …)` and an
 // `env()` on it work like any other control.
+//
+// CHARACTER (dsp/character.mjs) treats each of the eight operators as an oscillator of its own:
+// each wanders and sits off tune on its own, and each operator's envelope has its own tolerance
+// on its stage times. An operator on the note takes the keyboard's tracking error; a fixed one
+// does not follow the keyboard, so it takes the wander and the tolerance and no tracking. With it
+// on the operators run free from 150 Hz up, and below that a note starts every operator at the
+// beginning of its cycle, so a bass note hits the same way every time. There is no filter.
 
 
 const OPS = 8;
@@ -3638,8 +4040,10 @@ class FmParams {
 }
 
 class FmVoice {
-  constructor(sampleRate) {
+  constructor(sampleRate, character, slot) {
     this.sampleRate = sampleRate;
+    this.character = character;
+    this.cv = new CharacterVoice(character, slot, OPS);
     this.phase = new Float64Array(OPS);
     this.last = new Float64Array(OPS);
     // Scratch for the controls that are being moved: a voice follows the ramp into its own copy
@@ -3667,6 +4071,12 @@ class FmVoice {
     this.currentHz = glideFrom != null && p.glide > 0 ? glideFrom : this.targetHz;
     this.phase.fill(0);
     this.last.fill(0);
+    if (this.character.on) {
+      // Every note restarts the operators, so every note is a fresh start for character too.
+      this.cv.noteOn(note);
+      const hz = this.targetHz;
+      for (let o = 0; o < OPS; o++) this.phase[o] = this.cv.phase(o, hz, 0);
+    }
     for (const e of this.envs) e.gateOn(true);
   }
 
@@ -3695,12 +4105,32 @@ class FmVoice {
       this.currentHz = this.targetHz;
     }
     const inc = this.inc;
+    // Character: each operator's offset for this call, and its envelope's tolerance. A fixed
+    // operator does not follow the keyboard, so the tracking share comes back off it.
+    const on = this.character.on;
+    const cv = this.cv;
+    let track = 0;
+    if (on) {
+      const playing = 69 + 12 * Math.log2(this.currentHz / 440) + p.bend;
+      cv.skip(count, playing);
+      const amount = this.character.tracking;
+      track = amount > 0 ? amount * characterTrackCents(playing) : 0;
+    }
     for (let o = 0; o < OPS; o++) {
       // A fixed operator holds its frequency; the rest follow the note, bent - by the block's
       // bend while it is still, per sample below while it moves.
       const base = p.fixed[o] ? 100 : this.currentHz * (p.bendRatioA === null && p.bend ? Math.pow(2, p.bend / 12) : 1);
-      inc[o] = (base * p.ratio[o] * Math.pow(2, p.detune[o] / 1200)) / this.sampleRate;
-      this.envs[o].setStages(p.attack[o], p.decay[o], p.sustain[o], p.release[o], -4, -4, -4);
+      // Off, the arithmetic is written exactly as it was without character (see fm.cc, where the
+      // compiler would otherwise be free to arrange it differently).
+      if (on) {
+        const oc = p.fixed[o] ? cv.cents[o] - track : cv.cents[o];
+        inc[o] = (base * p.ratio[o] * Math.pow(2, (p.detune[o] + oc) / 1200)) / this.sampleRate;
+        const es = cv.envScale[o];
+        this.envs[o].setStages(p.attack[o] * es, p.decay[o] * es, p.sustain[o], p.release[o] * es, -4, -4, -4);
+      } else {
+        inc[o] = (base * p.ratio[o] * Math.pow(2, p.detune[o] / 1200)) / this.sampleRate;
+        this.envs[o].setStages(p.attack[o], p.decay[o], p.sustain[o], p.release[o], -4, -4, -4);
+      }
     }
     const vel = this.velocity;
     const bendRatioA = p.bendRatioA;
@@ -3753,7 +4183,8 @@ class FmSynth {
   constructor(sampleRate) {
     this.sampleRate = sampleRate;
     this.params = new FmParams();
-    this.voices = Array.from({ length: 12 }, () => new FmVoice(sampleRate)); // as the Wavetable's
+    this.character = new Character(sampleRate);
+    this.voices = Array.from({ length: 12 }, (_, i) => new FmVoice(sampleRate, this.character, i)); // as the Wavetable's
     this.voiceCount = 8;
     this.clock = 0;
     this.events = [];
@@ -3787,8 +4218,11 @@ class FmSynth {
     if (Number.isFinite(voices)) this.voiceCount = Math.max(1, Math.round(voices));
     // The voices are made as the count asks for them - there is no most - so a count past what is made
     // grows the list, once, at the new high mark.
-    while (this.voices.length < this.voiceCount) this.voices.push(new FmVoice(this.sampleRate));
+    while (this.voices.length < this.voiceCount) this.voices.push(new FmVoice(this.sampleRate, this.character, this.voices.length));
   }
+
+  /** character()'s voice half: the engine's seed for this device, and the three amounts. */
+  setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
 
   queueNoteOn(note, velocity, offset = 0, slide = false) { this.events.push({ at: Math.max(0, offset | 0), kind: 1, note, velocity, slide }); }
   queueNoteOff(note, offset = 0) { this.events.push({ at: Math.max(0, offset | 0), kind: 0, note }); }
@@ -3893,6 +4327,12 @@ class FmSynth {
 // allows. Hold the position and a sound freezes; sweep it and the sample is scrubbed through.
 // The desktop's sampler has a grain mode of its own; this is the browser's, with a window to
 // play it from.
+//
+// CHARACTER (dsp/character.mjs) reaches the pitch and nothing else: each voice's transposition, as
+// one oscillator with its own wander, tolerance and tracking, read as each grain starts - so a
+// held cloud drifts as its new grains come in, and every voice slot plays a little out of tune
+// with the others. The grains' own pitches, the envelope and the reads have no tolerance, and
+// there is no cycle to run free.
 
 
 /** How far the Voices knob reaches, which is no most (see the Wavetable's VOICES_KNOB). It stopped at 8 before. */
@@ -4028,8 +4468,10 @@ class VoiceGrain {
 }
 
 class GrainVoice {
-  constructor(sampleRate) {
+  constructor(sampleRate, character, slot) {
     this.sampleRate = sampleRate;
+    this.character = character;
+    this.cv = new CharacterVoice(character, slot, 1);
     this.env = new Adsr(sampleRate);
     this.grains = Array.from({ length: MAX_GRAINS }, () => new VoiceGrain());
     this.note = -1;
@@ -4071,11 +4513,16 @@ class GrainVoice {
     // recorded speed only when the two agree.
     const fileRate = sample ? sample.sampleRate / sr : 1;
     const ratioBase = Math.pow(2, (this.note - 60 + p.pitch + (p.bend ?? 0)) / 12) * fileRate;
+    // Character: the transposition's offset, moved per sample and read as a grain starts.
+    const on = this.character.on;
+    const cv = this.cv;
+    const played = this.note + p.pitch + (p.bend ?? 0);
     const window = p.window;
     // A drawn window is a table rather than a formula (see drawnWindow).
     const table = drawn ?? null;
     for (let i = 0; i < count; i++) {
       const env = this.env.next() * this.velocity;
+      if (on) cv.tick(played);
       if (len > 0 && --this.until <= 0) {
         this.until = Math.max(1, Math.round((sr / p.density) * (0.8 + 0.4 * this.random())));
         const g = this.grains.find((x) => !x.on);
@@ -4083,7 +4530,8 @@ class GrainVoice {
           const spray = (this.random() * 2 - 1) * p.spray * len;
           const center = (p.position * len + this.scanned + spray + len * 4) % len;
           g.len = Math.max(32, Math.round(p.size * 0.001 * sr));
-          g.rate = ratioBase * Math.pow(2, (p.random * (this.random() * 2 - 1)) / 12);
+          const tune = on ? Math.pow(2, cv.cents[0] / 1200) : 1;
+          g.rate = ratioBase * tune * Math.pow(2, (p.random * (this.random() * 2 - 1)) / 12);
           if (this.random() < p.reverse) g.rate = -g.rate;
           g.pos = center;
           g.from = center;
@@ -4132,7 +4580,8 @@ class GranularSynth {
       sample: 0, position: 0.2, spray: 0.05, scan: 0, size: 120, density: 30, pitch: 0, random: 0,
       window: 0, spread: 0.5, reverse: 0, attack: 0.02, decay: 0.1, sustain: 1, release: 0.3, level: 0.7, levelA: null,
     };
-    this.voices = Array.from({ length: 8 }, () => new GrainVoice(sampleRate)); // as the Wavetable's
+    this.character = new Character(sampleRate);
+    this.voices = Array.from({ length: 8 }, (_, i) => new GrainVoice(sampleRate, this.character, i)); // as the Wavetable's
     this.voiceCount = 4;
     this.clock = 0;
     this.seed = 7;
@@ -4155,8 +4604,11 @@ class GranularSynth {
     if (Number.isFinite(count)) this.voiceCount = Math.max(1, Math.round(count));
     // The voices are made as the count asks for them - there is no most - so a count past what is made
     // grows the list, once, at the new high mark.
-    while (this.voices.length < this.voiceCount) this.voices.push(new GrainVoice(this.sampleRate));
+    while (this.voices.length < this.voiceCount) this.voices.push(new GrainVoice(this.sampleRate, this.character, this.voices.length));
   }
+
+  /** character()'s voice half: the engine's seed for this device, and the three amounts. */
+  setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
 
   /** Keeps a drawn window in a window slot, for the grains to be played through. */
   loadShape(paramId, index, table) {
@@ -4251,6 +4703,7 @@ class GranularSynth {
           const voice = this.allocate(e.note);
           voice.age = this.clock++;
           voice.noteOn(e.note, e.velocity, (this.seed = (this.seed * 1664525 + 1013904223) >>> 0));
+          if (this.character.on) voice.cv.noteOn(e.note + this.p.pitch + (this.p.bend ?? 0));
         } else {
           for (const v of this.voices) if (v.active && v.note === e.note && !v.releasing) v.noteOff();
         }
@@ -4320,6 +4773,12 @@ const dbToGain = (db) => Math.pow(10, db / 20);
 //
 // Every voice has TWO independent streams, which is what Width blends between: at zero both
 // sides play the first one (mono), at one each side has its own (fully decorrelated).
+//
+// CHARACTER (dsp/character.mjs) reaches the clocked colors' pitch and nothing else: each stream's
+// clock is an oscillator of its own, with its own wander and tolerance, and both share the
+// tracking - so with Width up the two sides of a pitched noise sit a few cents apart and drift
+// apart and together. It is worked out once a block. The other colors have no clock and are as
+// they were; nothing restarts or runs free, and the envelope has no tolerance.
 //
 // Translated line for line into native/devices/own/noise.cc for the desktop, and held to it by
 // native-device-parity.test.mjs. Everything is computed in double and written to the output
@@ -4651,8 +5110,10 @@ class NoiseStream {
 }
 
 class NoiseVoice {
-  constructor(sampleRate, scales) {
+  constructor(sampleRate, scales, character, slot) {
     this.sampleRate = sampleRate;
+    this.character = character;
+    this.cv = new CharacterVoice(character, slot, 2);
     this.a = new NoiseStream(scales);
     this.b = new NoiseStream(scales);
     this.env = new Adsr(sampleRate);
@@ -4700,14 +5161,26 @@ class NoiseVoice {
     this.env.setStages(at(p['ampenv.attack'], offset), at(p['ampenv.decay'], offset), at(p['ampenv.sustain'], offset),
       at(p['ampenv.release'], offset), s.acurve, s.dcurve, s.rcurve);
     const pitchMoving = isMoving(p.pitch) || s.bendArray !== null;
-    let clock = toGrid(Math.min(0.5, Math.max(0.1 / sr, midiToHz(this.note + at(p.pitch, offset) + s.bendAt(offset)) / sr)));
+    // Character: each stream's clock its own offset, once a block; the same clock for both while off.
+    const on = this.character.on;
+    const cv = this.cv;
+    let ca = 0;
+    let cb = 0;
+    if (on) {
+      cv.skip(count, this.note + at(p.pitch, offset) + s.bendAt(offset));
+      ca = cv.cents[0] / 100;
+      cb = cv.cents[1] / 100;
+    }
+    let clock = toGrid(Math.min(0.5, Math.max(0.1 / sr, midiToHz(this.note + at(p.pitch, offset) + s.bendAt(offset) + ca) / sr)));
+    let clockB = on ? toGrid(Math.min(0.5, Math.max(0.1 / sr, midiToHz(this.note + at(p.pitch, offset) + s.bendAt(offset) + cb) / sr))) : clock;
     const dcR = 1 - (2 * Math.PI * DC_HZ) / sr;
     let lastTone = -1;
     let toneK = 1;
     for (let i = 0; i < count; i++) {
       const j = offset + i;
       if (pitchMoving && i > 0) {
-        clock = toGrid(Math.min(0.5, Math.max(0.1 / sr, midiToHz(this.note + at(p.pitch, j) + s.bendAt(j)) / sr)));
+        clock = toGrid(Math.min(0.5, Math.max(0.1 / sr, midiToHz(this.note + at(p.pitch, j) + s.bendAt(j) + ca) / sr)));
+        clockB = on ? toGrid(Math.min(0.5, Math.max(0.1 / sr, midiToHz(this.note + at(p.pitch, j) + s.bendAt(j) + cb) / sr))) : clock;
       }
       const character = Math.min(1, Math.max(0, at(p.character, j)));
       const span = Math.pow(1000, character);
@@ -4715,7 +5188,7 @@ class NoiseVoice {
       // The band color's width in Hz, as a share of the sample rate: 4 Hz to 4 kHz.
       const bandRate = toGrid(Math.min(0.5, (4 * span) / sr));
       const x = this.a.sample(color, clock, density, character, s.ring, s.brownK, bandRate);
-      const y = this.b.sample(color, clock, density, character, s.ring, s.brownK, bandRate);
+      const y = this.b.sample(color, clockB, density, character, s.ring, s.brownK, bandRate);
       // Width: the two streams as mid and side, at a constant loudness.
       const width = Math.min(1, Math.max(0, at(p.width, j)));
       const norm = 1 / Math.sqrt(1 + width * width);
@@ -4749,7 +5222,8 @@ class NoiseSynth {
     this.sampleRate = sampleRate;
     const scales = pinkScales(sampleRate);
     this.scales = scales;
-    this.voices = Array.from({ length: 16 }, () => new NoiseVoice(sampleRate, scales)); // as the Wavetable's
+    this.character = new Character(sampleRate);
+    this.voices = Array.from({ length: 16 }, (_, i) => new NoiseVoice(sampleRate, scales, this.character, i)); // as the Wavetable's
     this.voiceCount = 8;
     this.clock = 0;
     this.seed = 1;
@@ -4789,8 +5263,11 @@ class NoiseSynth {
     if (Number.isFinite(count)) this.voiceCount = Math.max(1, Math.round(count));
     // The voices are made as the count asks for them - there is no most - so a count past what is made
     // grows the list, once, at the new high mark.
-    while (this.voices.length < this.voiceCount) this.voices.push(new NoiseVoice(this.sampleRate, this.scales));
+    while (this.voices.length < this.voiceCount) this.voices.push(new NoiseVoice(this.sampleRate, this.scales, this.character, this.voices.length));
   }
+
+  /** character()'s voice half: the engine's seed for this device, and the three amounts. */
+  setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
 
   /** The track's bend in semitones, which moves the clocked colors' pitch. */
   setBend(bend) {
@@ -4847,6 +5324,7 @@ class NoiseSynth {
     voice.age = this.clock++;
     this.seed = (this.seed * 1664525 + 1013904223) >>> 0;
     voice.noteOn(note, velocity, this.seed);
+    if (this.character.on) voice.cv.noteOn(note + at(this.state.values.pitch, 0) + this.state.bendAt(0));
     voice.holds = holds;
   }
 
@@ -5087,6 +5565,12 @@ class Oversampler {
 // as they are. Each voice has its own DC blocker, started at the waveform's own average so a note
 // does not thump in.
 //
+// CHARACTER (dsp/character.mjs) reaches the core oscillator: its wander, tolerance and tracking,
+// and the amp envelope's times. The formant is the voice's resonance: it takes the slot's cutoff
+// tolerance and does not wander, and with Track it follows the note as played, not the
+// oscillator's offset. With character on the core oscillator runs free from 150 Hz up; below that
+// a note starts it at the end of its cycle, as without, so its first period starts on the note.
+//
 // Translated line for line into native/devices/own/formant.cc for the desktop, and held to it by
 // native-device-parity.test.mjs.
 
@@ -5225,8 +5709,10 @@ function airCurveIntegral(v) {
 const FORMANT_SLOPE_EPSILON = 1e-6;
 
 class FormantVoice {
-  constructor(sampleRate) {
+  constructor(sampleRate, character, slot) {
     this.sampleRate = sampleRate;
+    this.character = character;
+    this.cv = new CharacterVoice(character, slot, 1);
     this.env = new Adsr(sampleRate);
     this.note = -1;
     this.velocity = 1;
@@ -5271,13 +5757,17 @@ class FormantVoice {
     this.releasing = false;
     this.targetHz = midiToHz(note);
     this.currentHz = glideFrom >= 0 && s.glide > 0 ? glideFrom : this.targetHz;
+    const on = this.character.on;
+    if (on) this.cv.noteOn(note);
     if (fresh) {
       this.reset();
       // A full phase, so the first period starts on the note's own sample.
-      this.phase = 1;
+      this.phase = on ? this.cv.phase(0, this.targetHz, 1) : 1;
       const p = s.values;
-      const pitch = this.currentHz * Math.pow(2, s.bendAt(offset) / 12);
-      const formant = formantHz(at(p.formant, offset), at(p.track, offset), pitch, this.sampleRate);
+      const played = this.currentHz * Math.pow(2, s.bendAt(offset) / 12);
+      const pitch = played * (on ? Math.pow(2, this.cv.cents[0] / 1200) : 1);
+      const cut = on ? this.cv.cutoffRatio[0] : 1;
+      const formant = formantHz(at(p.formant, offset) * cut, at(p.track, offset), played, this.sampleRate);
       this.air = at(p.air, offset);
       // The curve starts where the impulse rests.
       this.v = -airDrive(this.air);
@@ -5410,23 +5900,33 @@ class FormantVoice {
   process(buf, count, offset, s) {
     const sr = this.sampleRate;
     const p = s.values;
-    this.env.setStages(at(p['ampenv.attack'], offset), at(p['ampenv.decay'], offset), at(p['ampenv.sustain'], offset),
-      at(p['ampenv.release'], offset), s.acurve, s.dcurve, s.rcurve);
+    // Character: the slot's tolerances, all ones while it is off.
+    const on = this.character.on;
+    const cv = this.cv;
+    const ae = on ? cv.envScale[0] : 1;
+    const cut = on ? cv.cutoffRatio[0] : 1;
+    this.env.setStages(at(p['ampenv.attack'], offset) * ae, at(p['ampenv.decay'], offset) * ae, at(p['ampenv.sustain'], offset),
+      at(p['ampenv.release'], offset) * ae, s.acurve, s.dcurve, s.rcurve);
     const square = s.mode === FORMANT_SQUARE;
     const fast = sr * FORMANT_OVER;
     const glideK = s.glide > 0 ? 1 - Math.exp(-1 / (sr * s.glide)) : 1;
     const dcR = 1 - (2 * Math.PI * FORMANT_DC_HZ) / fast;
     const airK = 1 - Math.exp(-1 / (FORMANT_AIR_SEC * sr));
     const pitchMoving = s.bendArray !== null || this.currentHz !== this.targetHz;
-    let pitch = this.currentHz * Math.pow(2, s.bendAt(offset) / 12);
+    let played = this.currentHz * Math.pow(2, s.bendAt(offset) / 12);
     for (let i = 0; i < count; i++) {
       const j = offset + i;
       if (this.currentHz !== this.targetHz) {
         this.currentHz += (this.targetHz - this.currentHz) * glideK;
         if (Math.abs(this.currentHz - this.targetHz) < 0.01) this.currentHz = this.targetHz;
       }
-      if (pitchMoving) pitch = this.currentHz * Math.pow(2, s.bendAt(j) / 12);
-      const formant = formantHz(at(p.formant, j), at(p.track, j), pitch, sr);
+      if (pitchMoving) played = this.currentHz * Math.pow(2, s.bendAt(j) / 12);
+      let pitch = played;
+      if (on) {
+        cv.tick(69 + 12 * Math.log2(played / 440));
+        pitch = played * Math.pow(2, cv.cents[0] / 1200);
+      }
+      const formant = formantHz(at(p.formant, j) * cut, at(p.track, j), played, sr);
       const inc = pitch / fast;
       const gain = this.env.next() * this.velocity * at(p.level, j);
       let rise = 0;
@@ -5473,7 +5973,8 @@ class FormantVoice {
 class FormantSynth {
   constructor(sampleRate) {
     this.sampleRate = sampleRate;
-    this.voices = Array.from({ length: 16 }, () => new FormantVoice(sampleRate)); // as the Wavetable's
+    this.character = new Character(sampleRate);
+    this.voices = Array.from({ length: 16 }, (_, i) => new FormantVoice(sampleRate, this.character, i)); // as the Wavetable's
     this.voiceCount = 8;
     this.clock = 0;
     this.events = [];
@@ -5516,8 +6017,11 @@ class FormantSynth {
     const count = first('voices', 8);
     if (Number.isFinite(count)) this.voiceCount = Math.max(1, Math.round(count));
     // The voices are made as the count asks for them - there is no most.
-    while (this.voices.length < this.voiceCount) this.voices.push(new FormantVoice(this.sampleRate));
+    while (this.voices.length < this.voiceCount) this.voices.push(new FormantVoice(this.sampleRate, this.character, this.voices.length));
   }
+
+  /** character()'s voice half: the engine's seed for this device, and the three amounts. */
+  setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
 
   /** The track's bend in semitones. */
   setBend(bend) {
@@ -5687,6 +6191,13 @@ class FormantSynth {
 // ratios are worked out once a block for every voice; Stretch is the only thing that sets them
 // today. Tilt and Damp follow the ratio (a slope per octave of frequency), Odd and Spectrum the
 // partial's number.
+//
+// CHARACTER (dsp/character.mjs) treats the bank as one oscillator: its wander, tolerance and
+// tracking move every partial together, so they stay where Stretch puts them, and the amp
+// envelope's times take the slot's tolerance. With it on a note starts its partials at phases
+// drawn from the voice's stream from 150 Hz up, and below that every partial at the start of its
+// cycle, so a low note hits the same way every time. Damp is a rate, not an envelope, and is left
+// as it is.
 //
 // A partial is read from one shared sine table, linearly between its points, on a phase kept in
 // double precision: the same arithmetic in the desktop's C++ comes out the same to the last few
@@ -5895,8 +6406,10 @@ class AdditiveParams {
 }
 
 class AdditiveVoice {
-  constructor(sampleRate) {
+  constructor(sampleRate, character, slot) {
     this.sampleRate = sampleRate;
+    this.character = character;
+    this.cv = new CharacterVoice(character, slot, 1);
     const n = ADDITIVE_PARTIALS;
     this.phase = new Float64Array(n);
     this.gain = new Float64Array(n);   // each partial's level where the ramp stands
@@ -5924,8 +6437,10 @@ class AdditiveVoice {
     this.releasing = false;
     this.targetHz = midiToHz(note);
     this.currentHz = glideFrom != null && p.glide > 0 ? glideFrom : this.targetHz;
+    const on = this.character.on;
+    if (on) this.cv.noteOn(note);
     for (let k = 0; k < ADDITIVE_PARTIALS; k++) {
-      this.phase[k] = hashPhase(seed, k);
+      this.phase[k] = on ? this.cv.phase(k, this.targetHz, 0) : hashPhase(seed, k);
       this.damp[k] = 1;
     }
     // The first block of a note starts every partial where it should be, rather than ramping in
@@ -5961,7 +6476,15 @@ class AdditiveVoice {
       this.currentHz = this.targetHz;
     }
     // A still bend moves the note; a moving one rides the phase steps per sample.
-    const hz = p.bendRatioA === null && p.bend ? this.currentHz * Math.pow(2, p.bend / 12) : this.currentHz;
+    const played = p.bendRatioA === null && p.bend ? this.currentHz * Math.pow(2, p.bend / 12) : this.currentHz;
+    // Character: the whole bank's offset, one ratio, 1 while it is off.
+    let tune = 1;
+    if (this.character.on) {
+      const cv = this.cv;
+      cv.skip(count, 69 + 12 * Math.log2(played / 440));
+      tune = Math.pow(2, cv.cents[0] / 1200);
+    }
+    const hz = played * tune;
     const heard = hz * p.bendEnd;
 
     // Where each partial is going: its level brought to one loudness with the others, and out
@@ -5991,7 +6514,8 @@ class AdditiveVoice {
     }
     this.fresh = false;
 
-    this.env.setStages(p.attack, p.decay, p.sustain, p.release, p.acurve, p.dcurve, p.rcurve);
+    const ae = this.character.on ? this.cv.envScale[0] : 1;
+    this.env.setStages(p.attack * ae, p.decay * ae, p.sustain, p.release * ae, p.acurve, p.dcurve, p.rcurve);
     const phase = this.phase;
     const damp = this.damp;
     const dampMul = p.dampMul;
@@ -6032,7 +6556,8 @@ class AdditiveSynth {
   constructor(sampleRate) {
     this.sampleRate = sampleRate;
     this.params = new AdditiveParams();
-    this.voices = Array.from({ length: 16 }, () => new AdditiveVoice(sampleRate)); // as the Wavetable's
+    this.character = new Character(sampleRate);
+    this.voices = Array.from({ length: 16 }, (_, i) => new AdditiveVoice(sampleRate, this.character, i)); // as the Wavetable's
     this.voiceCount = 8;
     this.clock = 0;
     this.seed = 1;
@@ -6075,8 +6600,11 @@ class AdditiveSynth {
     if (Number.isFinite(count)) this.voiceCount = Math.max(1, Math.round(count));
     // The voices are made as the count asks for them - there is no most - so a count past what is
     // made grows the list, once, at the new high mark.
-    while (this.voices.length < this.voiceCount) this.voices.push(new AdditiveVoice(this.sampleRate));
+    while (this.voices.length < this.voiceCount) this.voices.push(new AdditiveVoice(this.sampleRate, this.character, this.voices.length));
   }
+
+  /** character()'s voice half: the engine's seed for this device, and the three amounts. */
+  setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
 
   /** Keeps a drawn spectrum in a Spectrum slot. */
   loadShape(paramId, index, table) {
@@ -7630,6 +8158,11 @@ class MultiFilter {
 // quite agree: a smoothed random walk a voice keeps from note to note, seeded, so a render plays
 // the same twice and on both engines.
 //
+// CHARACTER (dsp/character.mjs) adds to that, on top of the Drift knob: both oscillators' own
+// wander, tolerance and tracking, the filter's cutoff tolerance, and both envelopes' (amp, then
+// filter). With it on the oscillators run free from 150 Hz up, and below that a note starts both
+// at the beginning of their cycle, so a bass note hits the same way every time.
+//
 // ONE FILTER PER VOICE, which is the exception to the synths being filterless (see
 // dsp/voice.mjs): a chain filter is shared by every voice and follows one envelope, and an
 // envelope per note is the sound of this instrument. Cutoff moves with the note (Key Track, from
@@ -7965,8 +8498,10 @@ function analogTravel(line, shape, w, gain, from, to, dt, agoEnd) {
 }
 
 class AnalogVoice {
-  constructor(sampleRate) {
+  constructor(sampleRate, character, slot) {
     this.sampleRate = sampleRate;
+    this.character = character;
+    this.cv = new CharacterVoice(character, slot, 2);
     this.line = new BlepLine();
     this.filter = new MultiFilter(sampleRate);
     this.ampEnv = new Adsr(sampleRate);
@@ -7998,7 +8533,8 @@ class AnalogVoice {
    * from where it is, so a steal does not click.
    */
   noteOn(note, velocity, seed, glideFrom) {
-    if (!this.ampEnv.active) {
+    const wasIdle = !this.ampEnv.active;
+    if (wasIdle) {
       this.line.reset();
       this.filter.reset();
       this.random.seed(seed);
@@ -8011,6 +8547,14 @@ class AnalogVoice {
       this.drift1To = this.drift1;
       this.drift2To = this.drift2;
       this.driftLeft = 0;
+    }
+    if (this.character.on) {
+      this.cv.noteOn(note);
+      if (wasIdle) {
+        const hz = midiToHz(note);
+        this.phase1 = this.cv.phase(0, hz, 0);
+        this.phase2 = this.cv.phase(1, hz, 0);
+      }
     }
     this.note = note;
     this.velocity = velocity;
@@ -8056,8 +8600,14 @@ class AnalogVoice {
     const glideK = s.glideK;
     const driftK = s.driftK;
     const velocity = this.velocity;
-    this.ampEnv.setStages(s.attack, s.decay, s.sustain, s.release, s.acurve, s.dcurve, s.rcurve);
-    this.filterEnv.setStages(s.fattack, s.fdecay, s.fsustain, s.frelease, s.facurve, s.fdcurve, s.frcurve);
+    // Character: the slot's tolerances, all ones while it is off.
+    const on = this.character.on;
+    const cv = this.cv;
+    const ae = on ? cv.envScale[0] : 1;
+    const fe = on ? cv.envScale[1] : 1;
+    const cut = on ? cv.cutoffRatio[0] : 1;
+    this.ampEnv.setStages(s.attack * ae, s.decay * ae, s.sustain, s.release * ae, s.acurve, s.dcurve, s.rcurve);
+    this.filterEnv.setStages(s.fattack * fe, s.fdecay * fe, s.fsustain, s.frelease * fe, s.facurve, s.fdcurve, s.frcurve);
     let y = 0;
 
     for (let i = 0; i < count; i++) {
@@ -8077,9 +8627,16 @@ class AnalogVoice {
       this.drift1 += (this.drift1To - this.drift1) * driftK;
       this.drift2 += (this.drift2To - this.drift2) * driftK;
       const wander = (at(p.drift, j) * ANALOG_DRIFT_CENTS) / 100;
-      const dt1 = Math.min(ANALOG_TOP, midiToHz(note + wander * this.drift1) / sr);
+      let c1 = 0;
+      let c2 = 0;
+      if (on) {
+        cv.tick(note);
+        c1 = cv.cents[0] / 100;
+        c2 = cv.cents[1] / 100;
+      }
+      const dt1 = Math.min(ANALOG_TOP, midiToHz(note + wander * this.drift1 + c1) / sr);
       const tune2 = at(p['osc2.semi'], j) + at(p['osc2.detune'], j) / 100;
-      const dt2 = Math.min(ANALOG_TOP, midiToHz(note + tune2 + wander * this.drift2) / sr);
+      const dt2 = Math.min(ANALOG_TOP, midiToHz(note + tune2 + wander * this.drift2 + c2) / sr);
       const w1 = Math.min(1 - ANALOG_MIN_WIDTH, Math.max(ANALOG_MIN_WIDTH, at(p['osc1.width'], j)));
       const w2 = Math.min(1 - ANALOG_MIN_WIDTH, Math.max(ANALOG_MIN_WIDTH, at(p['osc2.width'], j)));
       const mix = analogClamp01(at(p.mix, j));
@@ -8116,7 +8673,7 @@ class AnalogVoice {
       const semis = at(p.keytrack, j) * (note - ANALOG_TRACK_NOTE) + amount * fenv;
       filter.drive = at(p.drive, j);
       filter.morph = at(p.morph, j);
-      filter.setCutoff(at(p.cutoff, j) * Math.pow(2, semis / 12), at(p.resonance, j), mode);
+      filter.setCutoff(at(p.cutoff, j) * cut * Math.pow(2, semis / 12), at(p.resonance, j), mode);
       y = filter.next(x, mode);
 
       const out = y * this.ampEnv.next() * velocity * at(p.level, j) * ANALOG_VOICE_GAIN;
@@ -8139,7 +8696,8 @@ const analogEndOf = (v) => (typeof v === 'number' ? v : v[v.length - 1]);
 class AnalogSynth {
   constructor(sampleRate) {
     this.sampleRate = sampleRate;
-    this.voices = Array.from({ length: 16 }, () => new AnalogVoice(sampleRate)); // as the Wavetable's
+    this.character = new Character(sampleRate);
+    this.voices = Array.from({ length: 16 }, (_, i) => new AnalogVoice(sampleRate, this.character, i)); // as the Wavetable's
     this.voiceCount = 8;
     this.clock = 0;
     this.seed = 1;
@@ -8174,8 +8732,11 @@ class AnalogSynth {
       if ((next === 1) !== (this.voiceCount === 1)) this.held.length = 0;
       this.voiceCount = next;
     }
-    while (this.voices.length < this.voiceCount) this.voices.push(new AnalogVoice(this.sampleRate));
+    while (this.voices.length < this.voiceCount) this.voices.push(new AnalogVoice(this.sampleRate, this.character, this.voices.length));
   }
+
+  /** character()'s voice half: the engine's seed for this device, and the three amounts. */
+  setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
 
   /** The track's bend in semitones: a number while it is still, a block of values while it moves. */
   setBend(bend) {
@@ -8390,6 +8951,12 @@ class AnalogSynth {
 //
 // One hit sounds at a time: a new note restarts the sweep, and whatever was still ringing is
 // faded out over a few milliseconds rather than cut. Note offs are ignored - a hit plays out.
+//
+// CHARACTER (dsp/character.mjs) reaches the Kick as one circuit's tolerances, spread alone: the
+// whole pitch sits a few cents off, the fixed curve and its f0 together and a drawn curve as the
+// bend moves it, and Decay runs a little long or short. Both hits share one slot, since the
+// second voice is only the old hit fading. No drift, no tracking, and the sine starts where it
+// always does.
 //
 // Translated line for line into native/devices/own/kick.cc for the desktop, and held to it by
 // native-device-parity.test.mjs. Everything is computed in double and written to the output once
@@ -8691,6 +9258,9 @@ class KickVoice {
     this.sstep = 1;
     this.floorHz = 0;
     this.hx1 = 0; this.hx2 = 0; this.hy1 = 0; this.hy2 = 0;
+    // Character's tolerances for this hit: semitones on the pitch, and Decay's scale.
+    this.tune = 0;
+    this.decayScale = 1;
   }
 
   /**
@@ -8764,16 +9334,16 @@ class KickVoice {
       const bend = s.bendAt(j);
       let hz;
       if (this.pitchTable !== null) {
-        hz = kickPitchHz(kickDrawnPitchAt(this.pitchTable, kickDrawX(n / sr, this.span), this.noteY)) * Math.pow(2, bend / 12);
+        hz = kickPitchHz(kickDrawnPitchAt(this.pitchTable, kickDrawX(n / sr, this.span), this.noteY)) * Math.pow(2, (bend + this.tune) / 12);
       } else {
         const st = Math.min(KICK_SWEEP_MAX_ST, Math.max(0, at(p.sweep, j))) * this.sweepScale;
-        hz = kickSweptHz(midiToHz(KICK_TAIL_NOTE + bend), st, this.sweep.next(n));
+        hz = kickSweptHz(midiToHz(KICK_TAIL_NOTE + bend + this.tune), st, this.sweep.next(n));
       }
       hz = Math.min(0.49 * sr, hz);
 
       // The level envelope: an exponential with a knee reaching zero at Decay, or the drawn one
       // stretched over Decay.
-      const decay = Math.max(1e-3, at(p.decay, j));
+      const decay = Math.max(1e-3, at(p.decay, j)) * this.decayScale;
       let level;
       if (this.ampTable !== null) {
         const x = n / (decay * sr);
@@ -8893,6 +9463,9 @@ class KickSynth {
     this.sampleRate = sampleRate;
     // Two: the hit playing, and the one it replaced while that fades.
     this.voices = [new KickVoice(sampleRate), new KickVoice(sampleRate)];
+    // One set of tolerances, slot 0, for both: they are one circuit.
+    this.character = new Character(sampleRate);
+    this.cv = new CharacterVoice(this.character, 0, 1);
     this.clock = 0;
     this.seed = 1;
     this.events = [];
@@ -8916,6 +9489,9 @@ class KickSynth {
       if (typeof v === 'number' ? Number.isFinite(v) : v.length > 0) s.values[p.id] = v;
     }
   }
+
+  /** character()'s voice half: the engine's seed for this device, and the three amounts. */
+  setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
 
   /** The track's bend in semitones, which moves the whole hit's pitch. */
   setBend(bend) {
@@ -8996,6 +9572,11 @@ class KickSynth {
     const values = this.state.values;
     voice.noteOn(note, velocity, this.seed, at(values.clicklength, 0), this._drawn('pitchenv'), this._drawn('ampenv'),
       this._sample(), at(values.sweep, 0), at(values.length, 0));
+    if (this.character.on) {
+      this.cv.noteOn(note);
+      voice.tune = this.cv.spreadCents[0] / 100;
+      voice.decayScale = this.cv.envScale[0];
+    }
     voice.age = this.clock++;
     this.lastNote = note;
   }
@@ -9192,6 +9773,11 @@ class MetalSource {
 //
 // One hit sounds at a time: a new one fades whatever was still ringing over a few milliseconds,
 // which is how a closed hat cuts an open one. Note offs are ignored - a hit plays out.
+//
+// CHARACTER (dsp/character.mjs) reaches the Hat as one circuit's tolerances, spread alone and the
+// same for every hit: the squares sit a few cents off together, and Decay runs a little long or
+// short, the body's ring with it. It is fixed, on top of each hit's own small differences. No
+// drift, no tracking, and the squares run on as they always do.
 //
 // Translated line for line into native/devices/own/hat.cc for the desktop, and held to it by
 // native-device-parity.test.mjs. Everything is computed in double and written to the output once
@@ -9615,6 +10201,11 @@ class HatSynth {
     this.source = new HatSource(sampleRate);
     // Two: the hit playing, and the one it replaced while that fades.
     this.voices = [new HatVoice(sampleRate), new HatVoice(sampleRate)];
+    // One set of tolerances, slot 0, for both: they are one circuit, with one set of squares.
+    this.character = new Character(sampleRate);
+    this.cv = new CharacterVoice(this.character, 0, 1);
+    // Character's tolerance on the squares, in semitones.
+    this.tune = 0;
     this.clock = 0;
     this.seed = 1;
     this.note = HAT_ROOT_NOTE;
@@ -9632,6 +10223,9 @@ class HatSynth {
       if (typeof v === 'number' ? Number.isFinite(v) : v.length > 0) this.values[p.id] = v;
     }
   }
+
+  /** character()'s voice half: the engine's seed for this device, and the three amounts. */
+  setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
 
   /** The track's bend in semitones, which retunes the squares. */
   setBend(bend) {
@@ -9674,7 +10268,11 @@ class HatSynth {
     this.seed = nextSeed(this.seed);
     const decayDraw = draw(this.seed);
     const toneShift = ACCENT_TONE * (Math.min(1, Math.max(0, velocity)) - 1) + JITTER_TONE * toneDraw;
-    voice.noteOn(velocity, toneShift, 1 + JITTER_DECAY * decayDraw);
+    const on = this.character.on;
+    if (on) this.cv.noteOn(note);
+    this.tune = on ? this.cv.spreadCents[0] / 100 : 0;
+    const es = on ? this.cv.envScale[0] : 1;
+    voice.noteOn(velocity, toneShift, (1 + JITTER_DECAY * decayDraw) * es);
     voice.age = this.clock++;
     this.note = note;
   }
@@ -9687,7 +10285,7 @@ class HatSynth {
       if (!a.active && !b.active) return;
       const j = offset + i;
       const bend = this.bendArray ? this.bendArray[j] : this.bend;
-      const ratio = Math.pow(2, (this.note + bend - HAT_ROOT_NOTE) / 12);
+      const ratio = Math.pow(2, (this.note + bend + this.tune - HAT_ROOT_NOTE) / 12);
       const source = Math.min(HAT_SOURCES.length - 1, Math.max(0, Math.round(at(p.source, j))));
       const noise = Math.min(1, Math.max(0, at(p.noise, j)));
       const lofi = Math.min(1, Math.max(0, at(p.lofi, j)));
@@ -9799,6 +10397,12 @@ class HatSynth {
 // is sampled at each strike. They are read a sample into the hit, because a change timed with the
 // note can land a sample after the note does when both are rounded to the sample grid. Level and
 // the track's bend follow as the hit plays.
+//
+// CHARACTER (dsp/character.mjs) reaches the Drum as each voice's tolerances, spread alone, since
+// its hits ring on voices of their own as a set of drum circuits would: the body's modes sit a few
+// cents off together, and Decay runs a little long or short, the Drop's fall with it as a share of
+// Decay. The noise, the click and the filter are left as they are. No drift, no tracking, and the
+// modes start at zero phase as they always do.
 //
 // Translated line for line into native/devices/own/drum.cc for the desktop, and held to it by
 // native-device-parity.test.mjs. Everything is computed in double and written to the output once
@@ -10062,8 +10666,12 @@ class DrumNoise {
 }
 
 class DrumVoice {
-  constructor(sampleRate) {
+  constructor(sampleRate, character, slot) {
     this.sampleRate = sampleRate;
+    this.character = character;
+    this.cv = new CharacterVoice(character, slot, 1);
+    // Character's tolerance on the body's pitch for this hit, in semitones.
+    this.detune = 0;
     this.phase = new Float64Array(DRUM_MODES);
     this.env = new Float64Array(DRUM_MODES);
     this.ratios = new Float64Array(DRUM_MODES);
@@ -10143,8 +10751,12 @@ class DrumVoice {
     this.click = 1;
     this.rng.seed(seed);
     const sr = this.sampleRate;
+    const on = this.character.on;
+    if (on) this.cv.noteOn(note);
+    this.detune = on ? this.cv.spreadCents[0] / 100 : 0;
+    const es = on ? this.cv.envScale[0] : 1;
     this.norm = drumModes(at(p.material, j), at(p.edge, j), this.ratios, this.levels);
-    const decay = Math.max(MIN_SEC, at(p.decay, j));
+    const decay = Math.max(MIN_SEC, at(p.decay, j)) * es;
     const d = decay * sr;
     const tilt = 1 - Math.min(1, Math.max(0, at(p.ring, j)));
     for (let k = 0; k < DRUM_MODES; k++) this.gains[k] = Math.exp((-LN1000 * Math.pow(this.ratios[k], tilt)) / d);
@@ -10220,7 +10832,7 @@ class DrumVoice {
     const levels = this.levels;
     const gains = this.gains;
     const bendMoving = s.bendArray !== null;
-    let hz = midiToHz(this.note + this.pitch + s.bendAt(offset));
+    let hz = midiToHz(this.note + this.pitch + s.bendAt(offset) + this.detune);
     const clickG = Math.exp(-LN1000 / (CLICK_SEC * sr));
     const velocity = this.velocity;
     const norm = this.norm;
@@ -10230,7 +10842,7 @@ class DrumVoice {
 
     for (let i = 0; i < count; i++) {
       const j = offset + i;
-      if (bendMoving && i > 0) hz = midiToHz(this.note + this.pitch + s.bendAt(j));
+      if (bendMoving && i > 0) hz = midiToHz(this.note + this.pitch + s.bendAt(j) + this.detune);
 
       // The body: every mode at the lowest one's frequency times its ratio, raised by the drop.
       const semis = this.drop * this.dropEnv;
@@ -10336,7 +10948,8 @@ class DrumVoice {
 class DrumSynth {
   constructor(sampleRate) {
     this.sampleRate = sampleRate;
-    this.voices = Array.from({ length: 16 }, () => new DrumVoice(sampleRate));
+    this.character = new Character(sampleRate);
+    this.voices = Array.from({ length: 16 }, (_, i) => new DrumVoice(sampleRate, this.character, i));
     this.voiceCount = 8;
     this.clock = 0;
     this.seed = 1;
@@ -10361,8 +10974,11 @@ class DrumSynth {
     }
     const count = at(s.values.voices, 0);
     if (Number.isFinite(count)) this.voiceCount = Math.max(1, Math.round(count));
-    while (this.voices.length < this.voiceCount) this.voices.push(new DrumVoice(this.sampleRate));
+    while (this.voices.length < this.voiceCount) this.voices.push(new DrumVoice(this.sampleRate, this.character, this.voices.length));
   }
+
+  /** character()'s voice half: the engine's seed for this device, and the three amounts. */
+  setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
 
   /** The track's bend in semitones, which moves every body. */
   setBend(bend) {
@@ -10481,6 +11097,11 @@ class DrumSynth {
 // Every filter in the loop delays it, and that delay is taken off the line at the fundamental, so
 // the note is in tune at any setting. A voice is free once its burst is over and the string has
 // fallen silent.
+//
+// CHARACTER (dsp/character.mjs) treats each string as an oscillator: the wander, tolerance and
+// tracking move each one's tuning on its own. Tone takes the slot's cutoff tolerance, and Decay
+// and Release, the string's decay times, take its envelope tolerance. There is no free phase: a
+// burst of noise has none.
 //
 // Translated line for line into native/devices/own/pluck.cc for the desktop, and held to it by
 // native-device-parity.test.mjs. Everything is computed in double.
@@ -10673,8 +11294,10 @@ class PluckString {
 }
 
 class PluckVoice {
-  constructor(sampleRate) {
+  constructor(sampleRate, character, slot) {
     this.sampleRate = sampleRate;
+    this.character = character;
+    this.cv = new CharacterVoice(character, slot, 2);
     let size = 16;
     while (size < Math.ceil(sampleRate / LOWEST_HZ) + 8) size *= 2;
     this.left = new PluckString(size);
@@ -10710,6 +11333,7 @@ class PluckVoice {
   noteOn(note, velocity, seed, burstSamples) {
     // A string still ringing is plucked again where it is; a silent one starts clean.
     if (!this.sounding) this.reset();
+    if (this.character.on) this.cv.noteOn(note);
     this.note = note;
     this.velocity = velocity;
     this.releasing = false;
@@ -10742,10 +11366,22 @@ class PluckVoice {
     const detune = Math.max(0, at(p.detune, offset)) / 200;   // half the cents, in semitones
     const damping = at(p.damping, offset);
     const stretch = at(p.stretch, offset);
-    const seconds = this.releasing ? at(p.release, offset) : at(p.decay, offset);
-    tuneString(midiToHz(pitch - detune), sr, damping, stretch, seconds, this.left.tune);
-    tuneString(midiToHz(pitch + detune), sr, damping, stretch, seconds, this.right.tune);
-    const toneK = 1 - Math.exp((-2 * Math.PI * Math.min(sr * 0.45, Math.max(20, at(p.tone, offset)))) / sr);
+    // Character: each string's offset and the slot's tolerances, nothing while it is off.
+    const on = this.character.on;
+    const cv = this.cv;
+    let c1 = 0;
+    let c2 = 0;
+    if (on) {
+      cv.skip(count, pitch);
+      c1 = cv.cents[0] / 100;
+      c2 = cv.cents[1] / 100;
+    }
+    const ae = on ? cv.envScale[0] : 1;
+    const cut = on ? cv.cutoffRatio[0] : 1;
+    const seconds = (this.releasing ? at(p.release, offset) : at(p.decay, offset)) * ae;
+    tuneString(midiToHz(pitch - detune + c1), sr, damping, stretch, seconds, this.left.tune);
+    tuneString(midiToHz(pitch + detune + c2), sr, damping, stretch, seconds, this.right.tune);
+    const toneK = 1 - Math.exp((-2 * Math.PI * Math.min(sr * 0.45, Math.max(20, at(p.tone, offset) * cut))) / sr);
     const position = Math.min(0.5, Math.max(0, at(p.position, offset)));
     const comb = Math.round(position * this.left.tune.period);
     for (let i = 0; i < count; i++) {
@@ -10781,7 +11417,8 @@ class PluckVoice {
 class PluckSynth {
   constructor(sampleRate) {
     this.sampleRate = sampleRate;
-    this.voices = Array.from({ length: 16 }, () => new PluckVoice(sampleRate));
+    this.character = new Character(sampleRate);
+    this.voices = Array.from({ length: 16 }, (_, i) => new PluckVoice(sampleRate, this.character, i));
     this.voiceCount = 8;
     this.clock = 0;
     this.seed = 1;
@@ -10804,8 +11441,11 @@ class PluckSynth {
     }
     const count = at(s.values.voices, 0);
     if (Number.isFinite(count)) this.voiceCount = Math.max(1, Math.round(count));
-    while (this.voices.length < this.voiceCount) this.voices.push(new PluckVoice(this.sampleRate));
+    while (this.voices.length < this.voiceCount) this.voices.push(new PluckVoice(this.sampleRate, this.character, this.voices.length));
   }
+
+  /** character()'s voice half: the engine's seed for this device, and the three amounts. */
+  setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
 
   /** The track's bend in semitones. */
   setBend(bend) {
@@ -10971,6 +11611,14 @@ class PluckSynth {
 // THE COUPLING. A 44 Hz highpass before the filter; after the amplifier a 14 Hz allpass, a 24 Hz
 // highpass and a broad notch at 7.5 Hz, as the output stages put there - the shape of the low end
 // a note thumps with, and no DC. No saturation on the way out unless Drive asks for it.
+//
+// CHARACTER() (dsp/character.mjs, the engine's switch - not the Character control above) reaches
+// the one oscillator: its own wander, tolerance and tracking, worked out per sample from the pitch
+// as it slides. Then the ladder's cutoff tolerance, and the envelopes' times: the amp envelope's
+// rise and fall and the gate's fall, then the filter envelope's fall, plain and accented. The
+// accent sweep is a circuit, not an envelope, and keeps its times. With it on, a voice waking from
+// silence starts its oscillator anywhere in the cycle from 150 Hz up, and at the start of the
+// cycle below that, as it always did; a voice already sounding never restarts its cycle.
 //
 // Translated line for line into native/devices/own/acid.cc for the desktop, and held to it by
 // native-device-parity.test.mjs. Everything is computed in double.
@@ -11394,6 +12042,7 @@ class AcidSynth {
 
     // The once-a-block constants.
     this.decayK = 1;
+    this.decayTime = 1;
     this.accentK = Math.exp(-ACID_DECAY_SPANS / (ACID_ACCENT_DECAY * sr));
     this.ampK = Math.exp(-1 / (ACID_AMP_DECAY * sr));
     this.attackStep = 1 / (ACID_AMP_ATTACK * sr);
@@ -11423,7 +12072,17 @@ class AcidSynth {
     this.accentLevel = 0;    // the note's velocity, when it is accented
     this.cap = 0;            // the accent sweep's capacitor, in volts of envelope
     this.sweep = 0;          // and what the circuit puts out, 0..1 of a full sweep
+
+    // character(): one voice, one oscillator.
+    this.character = new Character(sr);
+    this.cv = new CharacterVoice(this.character, 0, 1);
   }
+
+  /** character()'s voice half: the engine's seed for this device, and the three amounts. */
+  setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
+
+  /** The pitch the oscillator plays at, in semitones, for character()'s tracking. */
+  _played() { return this.pitch + acidEndOf(this.values.tuning) + this.bend; }
 
   /** The controls in real units: a number, or a block of values for one a signal is moving. */
   setParams(values) {
@@ -11471,11 +12130,18 @@ class AcidSynth {
       this.sliding = true;
       this.gate = true;
       this.hold = 0;
+      if (this.character.on) this.cv.noteOn(this._played());
       return;
     }
-    if (!this.awake) this._wake();
+    const fresh = !this.awake;
+    if (fresh) this._wake();
     this.sliding = false;
     this.pitch = note;
+    if (this.character.on) {
+      this.cv.noteOn(this._played());
+      if (fresh) this.phase = this.cv.phase(0, midiToHz(this._played()), 0);
+      this._times();
+    }
     // The gate opens again: both envelopes start over, the amp from where it is.
     this.amp *= this.gain;
     this.gain = 1;
@@ -11514,10 +12180,27 @@ class AcidSynth {
   _prepare() {
     const v = this.values;
     const sr = this.sampleRate;
-    this.decayK = Math.exp(-ACID_DECAY_SPANS / (Math.max(0.01, acidEndOf(v.decay)) * sr));
+    this.decayTime = Math.max(0.01, acidEndOf(v.decay));
+    this._times();
     // An RC lag: three time constants is most of the way.
     this.slideK = 1 - Math.exp(-3 / (Math.max(0.001, acidEndOf(v.slide)) * sr));
     this.capacitor = ACID_SWEEP_CAP * Math.max(0.01, acidEndOf(v.sweep));
+  }
+
+  /**
+   * The envelopes' rates from their times, each time as long as character()'s tolerance for this
+   * voice makes it (exactly the time while it is off): the amp envelope first, then the filter's.
+   */
+  _times() {
+    const sr = this.sampleRate;
+    const on = this.character.on;
+    const ae = on ? this.cv.envScale[0] : 1;
+    const fe = on ? this.cv.envScale[1] : 1;
+    this.decayK = Math.exp(-ACID_DECAY_SPANS / (this.decayTime * fe * sr));
+    this.accentK = Math.exp(-ACID_DECAY_SPANS / (ACID_ACCENT_DECAY * fe * sr));
+    this.ampK = Math.exp(-1 / (ACID_AMP_DECAY * ae * sr));
+    this.attackStep = 1 / (ACID_AMP_ATTACK * ae * sr);
+    this.gateDown = 1 / (ACID_GATE_FALL * ae * sr);
   }
 
   /** The envelopes and the accent sweep, one sample on. They run whether the voice sounds or not. */
@@ -11562,6 +12245,10 @@ class AcidSynth {
     const sr = this.sampleRate;
     const line = this.line;
     const ladder = this.ladder;
+    // character(): the oscillator's offset and the ladder's tolerance, nothing while it is off.
+    const on = this.character.on;
+    const cv = this.cv;
+    const cut = on ? cv.cutoffRatio[0] : 1;
     let y = 0;
     for (let i = 0; i < count; i++) {
       const j = offset + i;
@@ -11575,7 +12262,13 @@ class AcidSynth {
         if (Math.abs(this.target - this.pitch) < 1e-6) this.pitch = this.target;
       }
       const bend = this.bendArray ? this.bendArray[j] : this.bend;
-      const dt = Math.min(ACID_TOP, midiToHz(this.pitch + at(p.tuning, j) + bend) / sr);
+      const played = this.pitch + at(p.tuning, j) + bend;
+      let cents = 0;
+      if (on) {
+        cv.tick(played);
+        cents = cv.cents[0] / 100;
+      }
+      const dt = Math.min(ACID_TOP, midiToHz(played + cents) / sr);
 
       // The saw, and the square its shaper makes of it.
       const w = Math.min(1, Math.max(0, at(p.waveform, j)));
@@ -11605,7 +12298,7 @@ class AcidSynth {
       const r = acidSkew(resonance);
       const character = Math.min(1, Math.max(0, at(p.character, j)));
       const k = acidFeedback(character) * r;
-      const hz = at(p.cutoff, j) * Math.pow(2, octaves);
+      const hz = at(p.cutoff, j) * cut * Math.pow(2, octaves);
       ladder.set(hz, k, character, r);
       const makeup = acidMakeup(r, character, k, hz);
       const filtered = ladder.process(x) * makeup;
@@ -11903,6 +12596,11 @@ class SynthProcessor extends AudioWorkletProcessor {
     }
     if (this.reporter.receive(message)) return;
     if (message.kind === 'tempo' && typeof this.synth.setTempo === 'function') { this.synth.setTempo(message.bpm, message.anchorSec); return; }
+    // character()'s voice half (dsp/character.mjs): this device's seed and the three amounts.
+    if (message.kind === 'character' && typeof this.synth.setCharacter === 'function') {
+      this.synth.setCharacter(message.seed, message.drift, message.spread, message.tracking);
+      return;
+    }
     if (message.kind === 'sample' && typeof this.synth.loadSample === 'function') {
       this.synth.loadSample(message.param, message.index, message);
       return;

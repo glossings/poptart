@@ -137,6 +137,14 @@ struct PdAny {
    */
   virtual void transport(double bpm, double seconds) { (void)bpm; (void)seconds; }
   /**
+   * The voice half of character(): the device's seed (the engine's hash of its track and slot)
+   * and the drift, spread and tracking amounts, zero for off (see own/dsp/character.h). Said every
+   * block, as the flags below are; a synth that is not analog in any sense ignores it.
+   */
+  virtual void character(unsigned int seed, double drift, double spread, double tracking) {
+    (void)seed; (void)drift; (void)spread; (void)tracking;
+  }
+  /**
    * How many channels the host writes into `in()`: two, or four for a device that takes a
    * sidechain as a PAIR beside its own.
    *
@@ -266,6 +274,13 @@ template <class Device, class = void>
 struct PdTakesTransport : std::false_type {};
 template <class Device>
 struct PdTakesTransport<Device, decltype(std::declval<Device&>().pd_transport(0.0, 0.0))>
+    : std::true_type {};
+
+/** Whether a device's voices take character() (own/dsp/character.h). */
+template <class Device, class = void>
+struct PdTakesCharacter : std::false_type {};
+template <class Device>
+struct PdTakesCharacter<Device, decltype(std::declval<Device&>().pd_character(0u, 0.0, 0.0, 0.0))>
     : std::true_type {};
 
 /** Whether a device says how many input channels it takes, rather than taking the two. */
@@ -436,6 +451,10 @@ struct PdAdapter : PdAny {
   void transport(double bpm, double seconds) override {
     if constexpr (PdTakesTransport<Device>::value) d.pd_transport(bpm, seconds);
     else { (void)bpm; (void)seconds; }
+  }
+  void character(unsigned int seed, double drift, double spread, double tracking) override {
+    if constexpr (PdTakesCharacter<Device>::value) d.pd_character(seed, drift, spread, tracking);
+    else { (void)seed; (void)drift; (void)spread; (void)tracking; }
   }
   int inChannels() override {
     if constexpr (PdSaysInChannels<Device>::value) return d.pd_in_channels();

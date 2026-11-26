@@ -34,6 +34,7 @@ import { FILTERBANK, FilterbankProcessor } from '../devices/filterbank.mjs';
 import { RESONATOR, ResonatorProcessor } from '../devices/resonator.mjs';
 import { SPRING, SpringProcessor } from '../devices/spring.mjs';
 import { CROSSOVER, CrossoverProcessor } from '../devices/crossover.mjs';
+import { CHARACTER_DEVICE, CharacterProcessor } from '../devices/character.mjs';
 import { RecorderTap } from '../devices/recorder.mjs';
 import { compileExpr, exprConsts, exprHasFollower, exprInputCount, renderExpr } from '../dsp/expr.mjs';
 import { finiteBlock } from '../dsp/finite.mjs';
@@ -99,7 +100,7 @@ const EFFECTS = [
   [DUCKER, DuckerProcessor], [OVERDRIVE, OverdriveProcessor], [MULTIBAND, MultibandProcessor],
   [STUTTER, StutterProcessor], [GRAINECHO, GrainEchoProcessor], [FREQSHIFT, FreqShiftProcessor],
   [VOCALSHIFT, VocalShiftProcessor], [LPG, LpgProcessor], [FILTERBANK, FilterbankProcessor], [RESONATOR, ResonatorProcessor], [CROSSOVER, CrossoverProcessor],
-  [LOOPER, LooperProcessor], [SPRING, SpringProcessor],
+  [LOOPER, LooperProcessor], [SPRING, SpringProcessor], [CHARACTER_DEVICE, CharacterProcessor],
 ];
 
 for (const [descriptor, Impl] of EFFECTS) {

@@ -6,11 +6,15 @@
 // state, the same arithmetic in the same order, in double; the parity test holds the two
 // together. The continuous controls are read per sample (see own/pd-own.h); Decay, Slide and
 // Sweep once a call, where it ends.
+//
+// CHARACTER() is own/dsp/character.h, applied as acid.mjs says: the oscillator, the ladder's
+// cutoff and the envelopes' times. It is not the Character control.
 
 #include "own/pd-own.h"
 #include "own/dsp/adsr.h"
 #include "own/dsp/blep.h"
 #include "own/dsp/analog.h"
+#include "own/dsp/character.h"
 #include "pd-own-ids.h"
 
 #include <cmath>
@@ -286,7 +290,7 @@ struct Device : Base {
   Allpass outputAp;
   Notch notch;
 
-  double decayK = 1, accentK = 1, ampK = 1;
+  double decayK = 1, decayTime = 1, accentK = 1, ampK = 1;
   double attackStep = 0, gateUp = 0, gateDown = 0;
   int holdFor = 0, tailFor = 0;
   double slideK = 1, capacitor = kSweepCap, dtMs = 0;
@@ -305,6 +309,10 @@ struct Device : Base {
   double accentLevel = 0;
   double cap = 0, sweep = 0;
 
+  // character(): one voice, one oscillator.
+  Character character;
+  CharacterVoice<1> cv;
+
   struct Event { int at; int kind; double note; double velocity; bool slide; };
   Event events[64];
   int eventCount = 0;
@@ -319,6 +327,7 @@ struct Device : Base {
     outputHp.init(kOutputHp, sr);
     notch.init(kNotch, kNotchQ, sr);
     decayK = 1;
+    decayTime = 1;
     accentK = std::exp(-kDecaySpans / (kAccentDecay * sr));
     ampK = std::exp(-1 / (kAmpDecay * sr));
     attackStep = 1 / (kAmpAttack * sr);
@@ -334,6 +343,14 @@ struct Device : Base {
     gate = false; gain = 0; hold = 0; tail = 0; awake = false; attacking = false;
     amp = 0; env = 0; accented = false; accentLevel = 0; cap = 0; sweep = 0;
     eventCount = 0;
+    character = Character();
+    character.init(sr);
+    cv.bind(&character, 0);
+  }
+
+  /** character()'s voice half (acid.mjs's setCharacter). */
+  void pd_character(unsigned int seed, double drift, double spread, double tracking) {
+    character.set(seed, drift, spread, tracking);
   }
 
   void pd_note_on(float n, float velocity) { pd_note_on_at(n, velocity, 0); }
@@ -369,11 +386,18 @@ struct Device : Base {
       sliding = true;
       gate = true;
       hold = 0;
+      if (character.on) cv.noteOn(played());
       return;
     }
-    if (!awake) wake();
+    const bool fresh = !awake;
+    if (fresh) wake();
     sliding = false;
     pitch = n;
+    if (character.on) {
+      cv.noteOn(played());
+      if (fresh) phase = cv.phase(0, midiToHz(played()), 0);
+      times();
+    }
     amp *= gain;
     gain = 1;
     gate = true;
@@ -409,9 +433,28 @@ struct Device : Base {
     return isMoving(id) && frames > 0 ? static_cast<double>(pb[id][frames - 1]) : static_cast<double>(p[id]);
   }
 
+  /** The pitch the oscillator plays at, for character()'s tracking (acid.mjs's _played). */
+  double played() const { return pitch + last(ids::tuning, lastFrames) + bend; }
+  int lastFrames = 0;
+
+  /** The envelopes' rates from their times, with character()'s tolerance (acid.mjs's _times). */
+  void times() {
+    const double sr = sampleRate;
+    const bool on = character.on;
+    const double ae = on ? cv.envScale[0] : 1;
+    const double fe = on ? cv.envScale[1] : 1;
+    decayK = std::exp(-kDecaySpans / (decayTime * fe * sr));
+    accentK = std::exp(-kDecaySpans / (kAccentDecay * fe * sr));
+    ampK = std::exp(-1 / (kAmpDecay * ae * sr));
+    attackStep = 1 / (kAmpAttack * ae * sr);
+    gateDown = 1 / (kGateFall * ae * sr);
+  }
+
   void prepare(int frames) {
     const double sr = sampleRate;
-    decayK = std::exp(-kDecaySpans / (std::fmax(0.01, last(ids::decay, frames)) * sr));
+    lastFrames = frames;
+    decayTime = std::fmax(0.01, last(ids::decay, frames));
+    times();
     slideK = 1 - std::exp(-3 / (std::fmax(0.001, last(ids::slide, frames)) * sr));
     capacitor = kSweepCap * std::fmax(0.01, last(ids::sweep, frames));
   }
@@ -449,6 +492,8 @@ struct Device : Base {
 
   void render(float* outl, float* outr, int count, int offset) {
     const double sr = sampleRate;
+    const bool on = character.on;
+    const double cut = on ? cv.cutoffRatio[0] : 1;
     double y = 0;
     for (int i = 0; i < count; ++i) {
       const int j = offset + i;
@@ -460,7 +505,13 @@ struct Device : Base {
         pitch += (target - pitch) * slideK;
         if (std::fabs(target - pitch) < 1e-6) pitch = target;
       }
-      const double dt = std::fmin(kTop, midiToHz(pitch + ctl(ids::tuning, j) + bend) / sr);
+      const double nt = pitch + ctl(ids::tuning, j) + bend;
+      double cents = 0;
+      if (on) {
+        cv.tick(nt);
+        cents = cv.cents[0] / 100;
+      }
+      const double dt = std::fmin(kTop, midiToHz(nt + cents) / sr);
 
       const double w = std::fmin(1.0, std::fmax(0.0, ctl(ids::waveform, j)));
       const double offsetV = kShaperOffset * (1 + 2 * std::fmin(1.0, std::fmax(-1.0, ctl(ids::shape, j))));
@@ -487,7 +538,7 @@ struct Device : Base {
       const double r = skew(resonance);
       const double character = std::fmin(1.0, std::fmax(0.0, ctl(ids::character, j)));
       const double k = feedbackFor(character) * r;
-      const double hz = cutoff * std::pow(2.0, octaves);
+      const double hz = cutoff * cut * std::pow(2.0, octaves);
       ladder.set(hz, k, character, r);
       const double makeup = makeupFor(r, character, k, hz);
       const double filtered = ladder.process(x) * makeup;

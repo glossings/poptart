@@ -7,6 +7,8 @@
 // the parity test holds the two together. The continuous controls are read per sample (see
 // own/pd-own.h); the switches and the envelopes once a call, where it ends.
 //
+// CHARACTER is own/dsp/character.h, applied as analog.mjs says.
+//
 // THE FILTER is a circuit model from own/dsp/analog.h, the same ones the Filter device's analog
 // modes run, one per voice, with its own saturation and oversampling.
 
@@ -15,6 +17,7 @@
 #include "own/dsp/blep.h"
 #include "own/dsp/analog.h"
 #include "own/dsp/filters.h"
+#include "own/dsp/character.h"
 #include "pd-own-ids.h"
 
 #include <cmath>
@@ -141,9 +144,13 @@ struct Voice {
   double phase1 = 0, phase2 = 0, sub = 1;
   double drift1 = 0, drift2 = 0, drift1To = 0, drift2To = 0;
   int driftLeft = 0;
+  const Character* character = nullptr;
+  CharacterVoice<2> cv;
 
-  void init(double sr) {
+  void init(double sr, const Character* c, int slot) {
     sampleRate = sr;
+    character = c;
+    cv.bind(c, slot);
     line.reset();
     filter.init(sr);
     ampEnv.init(sr);
@@ -159,7 +166,8 @@ struct Voice {
 
   /** Starts a note, sliding from `glideFrom` (a note) when it is not negative infinity. */
   void noteOn(double n, double vel, unsigned int seed, bool glides, double glideFrom) {
-    if (!ampEnv.active()) {
+    const bool wasIdle = !ampEnv.active();
+    if (wasIdle) {
       line.reset();
       filter.reset();
       random.seed(seed);
@@ -172,6 +180,14 @@ struct Voice {
       drift1To = drift1;
       drift2To = drift2;
       driftLeft = 0;
+    }
+    if (character->on) {
+      cv.noteOn(n);
+      if (wasIdle) {
+        const double hz = midiToHz(n);
+        phase1 = cv.phase(0, hz, 0);
+        phase2 = cv.phase(1, hz, 0);
+      }
     }
     note = n;
     velocity = vel;
@@ -212,8 +228,12 @@ struct Voice {
     const double glideK = s.glideK;
     const double driftK = s.driftK;
     const double vel = velocity;
-    ampEnv.setStages(s.attack, s.decay, s.sustain, s.release, s.acurve, s.dcurve, s.rcurve);
-    filterEnv.setStages(s.fattack, s.fdecay, s.fsustain, s.frelease, s.facurve, s.fdcurve, s.frcurve);
+    const bool on = character->on;
+    const double ae = on ? cv.envScale[0] : 1;
+    const double fe = on ? cv.envScale[1] : 1;
+    const double cut = on ? cv.cutoffRatio[0] : 1;
+    ampEnv.setStages(s.attack * ae, s.decay * ae, s.sustain, s.release * ae, s.acurve, s.dcurve, s.rcurve);
+    filterEnv.setStages(s.fattack * fe, s.fdecay * fe, s.fsustain, s.frelease * fe, s.facurve, s.fdcurve, s.frcurve);
     double y = 0;
 
     {
@@ -233,9 +253,16 @@ struct Voice {
         drift1 += (drift1To - drift1) * driftK;
         drift2 += (drift2To - drift2) * driftK;
         const double wander = (c.ctl(ids::drift, j) * kDriftCents) / 100;
-        const double dt1 = std::fmin(kTop, midiToHz(nt + wander * drift1) / sr);
+        double c1 = 0;
+        double c2 = 0;
+        if (on) {
+          cv.tick(nt);
+          c1 = cv.cents[0] / 100;
+          c2 = cv.cents[1] / 100;
+        }
+        const double dt1 = std::fmin(kTop, midiToHz(nt + wander * drift1 + c1) / sr);
         const double tune2 = c.ctl(ids::osc2_semi, j) + c.ctl(ids::osc2_detune, j) / 100;
-        const double dt2 = std::fmin(kTop, midiToHz(nt + tune2 + wander * drift2) / sr);
+        const double dt2 = std::fmin(kTop, midiToHz(nt + tune2 + wander * drift2 + c2) / sr);
         const double w1 = std::fmin(1 - kMinWidth, std::fmax(kMinWidth, c.ctl(ids::osc1_width, j)));
         const double w2 = std::fmin(1 - kMinWidth, std::fmax(kMinWidth, c.ctl(ids::osc2_width, j)));
         const double mix = clamp01(c.ctl(ids::mix, j));
@@ -270,7 +297,7 @@ struct Voice {
         const double semis = c.ctl(ids::keytrack, j) * (nt - kTrackNote) + amount * fenv;
         filter.setDrive(c.ctl(ids::drive, j));
         filter.setMorph(c.ctl(ids::morph, j));
-        filter.setCutoff(c.ctl(ids::cutoff, j) * std::pow(2.0, semis / 12), c.ctl(ids::resonance, j), mode);
+        filter.setCutoff(c.ctl(ids::cutoff, j) * cut * std::pow(2.0, semis / 12), c.ctl(ids::resonance, j), mode);
         y = filter.next(x, mode);
 
         const double out = y * ampEnv.next() * vel * c.ctl(ids::level, j) * kVoiceGain;
@@ -291,6 +318,7 @@ struct Voice {
 struct Device : Base {
   Pool<Voice> voices;
   Shared shared;
+  Character character;
   int voiceCount = 8;
   long long clock = 0;
   unsigned int seed = 1;
@@ -302,8 +330,11 @@ struct Device : Base {
 
   void pd_init(double sr) {
     sampleRate = sr;
+    character = Character();
+    character.init(sr);
     voices.reserve(kFirstVoices, [](Voice&) {});
-    for (auto& v : voices) v.init(sr);
+    int slot = 0;
+    for (auto& v : voices) v.init(sr, &character, slot++);
     shared = Shared();
     shared.driftK = 1 - std::exp(-1 / (kDriftSmoothSec * sr));
     shared.driftStep = static_cast<int>(jsRound(kDriftStepSec * sr));
@@ -344,7 +375,14 @@ struct Device : Base {
   bool pd_work_wanted() { return voices.wanted(); }
   void pd_work() {
     const double sr = sampleRate;
-    voices.build([sr](Voice& v) { v.init(sr); });
+    const Character* c = &character;
+    int slot = voices.size();
+    voices.build([sr, c, &slot](Voice& v) { v.init(sr, c, slot++); });
+  }
+
+  /** character()'s voice half (analog.mjs's setCharacter). */
+  void pd_character(unsigned int seed, double drift, double spread, double tracking) {
+    character.set(seed, drift, spread, tracking);
   }
   void pd_work_done() { voices.install(); }
   void pd_work_release() { voices.release(); }

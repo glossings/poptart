@@ -114,6 +114,11 @@ export class WavetableOscillator {
     this.ratios = new Float64Array(MAX_UNISON);   // per-copy frequency multiplier
     this.gainsL = new Float64Array(MAX_UNISON);
     this.gainsR = new Float64Array(MAX_UNISON);
+    // Each copy's own offset from character() (dsp/character.mjs), as a frequency ratio, set by
+    // the voice; read only while `characterOn` is set, so an oscillator nobody sets it on (the
+    // pack renderer's) plays exactly as it did.
+    this.characterRatios = new Float64Array(MAX_UNISON).fill(1);
+    this.characterOn = false;
 
     /** The note in Hz with the octave setting folded in. Set per block by the voice. */
     this.frequency = 440;
@@ -184,6 +189,7 @@ export class WavetableOscillator {
   prepare() {
     const n = Math.max(1, Math.min(MAX_UNISON, Math.round(this.unison)));
     fillUnison(n, this.detuneCents, this.panSpread, this.ratios, this.gainsL, this.gainsR);
+    if (this.characterOn) for (let i = 0; i < n; i++) this.ratios[i] *= this.characterRatios[i];
     return n;
   }
 

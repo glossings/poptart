@@ -9331,6 +9331,635 @@ class CrossoverProcessor {
   }
 }
 
+// ---- src/dsp/saturation.mjs --------------------------------------
+// Gain-compensated saturation: a soft curve that is mostly odd-order, with a trace of even order,
+// whose distortion grows with level - quiet passages stay clean, peaks round off.
+//
+// The curve is tanh(k (x + e x^2)) / k: unity gain for small signals, k setting how soon it bends
+// and e how lopsided it is. One `drive` (0..1) sets both. At drive 0.1, a sine at -18 dBFS RMS comes
+// out with its third harmonic about 55 dB down and its second about 65 dB down.
+//
+// GAIN COMPENSATION. A curve that bends takes level off what it bends, so turning drive up would
+// also turn the sound down. The stage's gain is computed once per setting, at the operating level
+// (Gaussian noise at -18 dBFS RMS, which is what pink noise and most mixes look like to a
+// memoryless curve), and divided out - so at that level the stage is level-neutral, louder
+// material is compressed a little, and nothing ever follows the program.
+//
+// Run at twice the sample rate (oversample.mjs), so the harmonics it makes above the original
+// Nyquist rate are filtered off rather than folded back. The even term's offset is taken off by a
+// DC blocker at 1 Hz. Drive 0 is a bypass: no oversampling filter, no latency.
+//
+// Translated line for line into native/devices/own/dsp/saturation.h.
+
+
+/** The RMS level the stage is level-neutral at: -18 dBFS. */
+const SATURATION_LEVEL = Math.pow(10, -18 / 20);
+/** How hard the curve bends per unit of drive. */
+const SATURATION_K = 8.2;
+/** How lopsided it is per unit of drive. */
+const SATURATION_E = 0.063;
+const SATURATION_DC_HZ = 1;
+
+/** The curve itself, for a bend `k` > 0 and a lopsidedness `e`. */
+function saturate(x, k, e) {
+  return Math.tanh(k * (x + e * x * x)) / k;
+}
+
+/**
+ * The curve's RMS gain on Gaussian noise at `level` RMS, its mean taken off (the DC blocker does
+ * that to the sound): the standard deviation out over the one in. Integrated over +-8 sigma.
+ */
+function saturationGain(k, e, level = SATURATION_LEVEL) {
+  const steps = 1600;
+  const dz = 16 / steps;
+  let m1 = 0;
+  let m2 = 0;
+  let w = 0;
+  for (let i = 0; i <= steps; i++) {
+    const z = -8 + i * dz;
+    const p = Math.exp(-0.5 * z * z);
+    const y = saturate(z * level, k, e);
+    m1 += p * y;
+    m2 += p * y * y;
+    w += p;
+  }
+  m1 /= w;
+  m2 /= w;
+  return Math.sqrt(Math.max(0, m2 - m1 * m1)) / level;
+}
+
+class Saturation {
+  constructor(sampleRate) {
+    this.os = [new Oversampler(128), new Oversampler(128)];
+    for (const o of this.os) o.setFactor(2);
+    this.dc = [new DcBlocker(sampleRate, SATURATION_DC_HZ), new DcBlocker(sampleRate, SATURATION_DC_HZ)];
+    this.drive = 0;
+    this.k = 0;
+    this.e = 0;
+    this.comp = 1;
+    this.curve = (x) => saturate(x, this.k, this.e) * this.comp;
+  }
+
+  reset() {
+    for (const o of this.os) o.reset();
+    for (const d of this.dc) d.reset();
+  }
+
+  setDrive(drive) {
+    const d = Math.max(0, drive);
+    if (d === this.drive) return;
+    if (this.drive === 0) this.reset(); // coming on: nothing left over from the last time
+    this.drive = d;
+    if (d === 0) return;
+    this.k = SATURATION_K * d;
+    this.e = SATURATION_E * d;
+    this.comp = 1 / saturationGain(this.k, this.e);
+  }
+
+  get active() {
+    return this.drive > 0;
+  }
+
+  /** `ch` (0 or 1) in place, `count` samples of a Float64Array. */
+  process(ch, buf, count) {
+    if (this.drive === 0) return;
+    this.os[ch].process(buf, buf, count, this.curve);
+    const dc = this.dc[ch];
+    for (let i = 0; i < count; i++) buf[i] = dc.next(buf[i]);
+  }
+}
+
+// ---- src/dsp/toneshape.mjs ---------------------------------------
+// The finish's tone: a high rolloff and a low bump.
+//
+//   tone   the corner of a second-order Butterworth lowpass, in Hz - gentle at the top of the
+//          range (18 kHz is about -0.8 dB at 12 kHz), a dull top lower down. 20000 or more is off.
+//   bump   a lift at 50 Hz, in dB, with a dip of half as much around 22 Hz below it - the low end
+//          a playback head gives a tape. 0 is off.
+//
+// Translated line for line into native/devices/own/dsp/toneshape.h.
+
+
+const TONE_PEAK = BIQUAD_TYPES.indexOf('peak');
+const TONE_LOWPASS = BIQUAD_TYPES.indexOf('lowpass');
+
+/** At and above this the tone is off. */
+const TONE_OFF_HZ = 20000;
+const BUMP_HZ = 50;
+const BUMP_Q = 1;
+const DIP_HZ = 22;
+const DIP_Q = 1.4;
+const DIP_SHARE = 0.5;
+
+class ToneShape {
+  constructor(sampleRate) {
+    this.sampleRate = sampleRate;
+    this.lp = [new Biquad(), new Biquad()];
+    this.bump = [new Biquad(), new Biquad()];
+    this.dip = [new Biquad(), new Biquad()];
+    this.tone = TONE_OFF_HZ;
+    this.bumpDb = 0;
+  }
+
+  reset() {
+    for (const f of [...this.lp, ...this.bump, ...this.dip]) f.reset();
+  }
+
+  set(toneHz, bumpDb) {
+    if (toneHz !== this.tone) {
+      if (this.tone >= TONE_OFF_HZ) for (const f of this.lp) f.reset();
+      this.tone = toneHz;
+      if (toneHz < TONE_OFF_HZ) for (const f of this.lp) f.set(TONE_LOWPASS, toneHz, 0, Math.SQRT1_2, this.sampleRate);
+    }
+    if (bumpDb !== this.bumpDb) {
+      if (this.bumpDb === 0) for (const f of [...this.bump, ...this.dip]) f.reset();
+      this.bumpDb = bumpDb;
+      if (bumpDb !== 0) {
+        for (const f of this.bump) f.set(TONE_PEAK, BUMP_HZ, bumpDb, BUMP_Q, this.sampleRate);
+        for (const f of this.dip) f.set(TONE_PEAK, DIP_HZ, -bumpDb * DIP_SHARE, DIP_Q, this.sampleRate);
+      }
+    }
+  }
+
+  get active() {
+    return this.tone < TONE_OFF_HZ || this.bumpDb !== 0;
+  }
+
+  process(ch, buf, count) {
+    if (this.bumpDb !== 0) {
+      const b = this.bump[ch];
+      const d = this.dip[ch];
+      for (let i = 0; i < count; i++) buf[i] = d.next(b.next(buf[i]));
+    }
+    if (this.tone < TONE_OFF_HZ) {
+      const f = this.lp[ch];
+      for (let i = 0; i < count; i++) buf[i] = f.next(buf[i]);
+    }
+  }
+}
+
+// ---- src/dsp/prng.mjs --------------------------------------------
+// A counter-based random number generator: the n-th number of a stream is a hash of its seed and
+// n, in 32-bit integer arithmetic, so the same stream comes out of every engine sample for sample
+// - nothing here reads the clock or Math.random. The hash is a two-round multiply-xorshift
+// integer mixer; the counter is spread over the seed by the golden-ratio constant first.
+//
+// Translated line for line into native/devices/own/dsp/prng.h (uint32_t arithmetic there, Math.imul
+// and >>> 0 here, which are the same thing).
+
+/** The mixer: 32 bits in, 32 well-scattered bits out. */
+function hash32(x) {
+  x = (x ^ (x >>> 16)) >>> 0;
+  x = Math.imul(x, 0x7feb352d) >>> 0;
+  x = (x ^ (x >>> 15)) >>> 0;
+  x = Math.imul(x, 0x846ca68b) >>> 0;
+  x = (x ^ (x >>> 16)) >>> 0;
+  return x;
+}
+
+class Prng {
+  constructor(seed) {
+    this.seed = seed >>> 0;
+    this.n = 0;
+  }
+
+  reset() {
+    this.n = 0;
+  }
+
+  /** The next 32 bits. */
+  nextU32() {
+    const v = hash32((this.seed + Math.imul(this.n, 0x9e3779b9)) >>> 0);
+    this.n = (this.n + 1) >>> 0;
+    return v;
+  }
+
+  /** The next number in [0, 1). */
+  next() {
+    return this.nextU32() / 4294967296;
+  }
+
+  /** The next number in [-1, 1). */
+  bipolar() {
+    return this.next() * 2 - 1;
+  }
+}
+
+// ---- src/dsp/wobble.mjs ------------------------------------------
+// Wow and flutter: the pitch of everything wandering, the way a tape transport's speed does.
+//
+//   wow      a slow, smoothed-random wander, as the RMS of the pitch deviation in percent
+//   flutter  a steady wobble at 4 Hz, as the RMS of the pitch deviation in percent
+//
+// Both move one delay that the whole stereo signal is read through, so they also shift its timing
+// a little - by at most a few milliseconds at the largest settings, well under a millisecond at
+// the presets. The read is a 16-point Kaiser-windowed sinc, from a table of 512 fractions with a
+// straight line between neighbors: flat to within 0.01 dB up to 18 kHz at 48 kHz, where a
+// four-point cubic loses a decibel or more above 12 kHz depending on where the read falls, which
+// is heard as the top end breathing with the wobble.
+//
+// The wow is random but repeatable: a sample-and-hold of a counter-based PRNG (prng.mjs) six
+// times a second, smoothed by two one-pole lowpasses at 1 Hz. Its depth is the delay that makes
+// that signal's slope (which is what the pitch follows) the asked-for RMS. The delay rests on
+// four of its standard deviations, so it does not run out of room.
+//
+// When a setting changes, the depth glides there over about half a second. Both at 0 is a bypass.
+//
+// Translated line for line into native/devices/own/dsp/wobble.h.
+
+
+const WOW_SEED = 0x776f7721;
+const WOW_STEP_HZ = 6;
+const WOW_CORNER_HZ = 1;
+/** 1 over the RMS of the smoothed wow signal, so it has an RMS of 1 (measured over an hour). */
+const WOW_NORM = 3.532421;
+/** The RMS slope of the normalized wow signal, per second (measured likewise). */
+const WOW_SLOPE = 4.676893;
+/** Where the wow's delay rests, in its own standard deviations. */
+const WOW_REST = 4;
+const FLUTTER_HZ = 4;
+/** Samples of delay under the wobble, so the read always has its points behind it. */
+const WOBBLE_BASE = 8;
+const FRAC_TAPS = 16;
+const FRAC_PHASES = 512;
+const FRAC_BETA = 6;
+
+/** The zeroth-order modified Bessel function, by its series - that shapes the Kaiser window of the read. */
+function bessel0(x) {
+  let sum = 1;
+  let term = 1;
+  for (let k = 1; k < 30; k++) {
+    const h = x / (2 * k);
+    term *= h * h;
+    sum += term;
+  }
+  return sum;
+}
+
+let fracTable = null;
+
+/**
+ * The read's coefficients: FRAC_PHASES + 1 rows of FRAC_TAPS, row r for a fraction of r over
+ * FRAC_PHASES, tap j for the sample at offset j - 7 from the one the read falls after. Each row
+ * sums to one.
+ */
+function fractionTable() {
+  if (fracTable) return fracTable;
+  const t = new Float64Array((FRAC_PHASES + 1) * FRAC_TAPS);
+  const norm = bessel0(FRAC_BETA);
+  for (let r = 0; r <= FRAC_PHASES; r++) {
+    const frac = r / FRAC_PHASES;
+    let sum = 0;
+    for (let j = 0; j < FRAC_TAPS; j++) {
+      const x = j - (FRAC_TAPS / 2 - 1) - frac;
+      const sinc = x === 0 ? 1 : Math.sin(Math.PI * x) / (Math.PI * x);
+      const u = (x + FRAC_TAPS / 2) / FRAC_TAPS * 2 - 1;
+      const w = bessel0(FRAC_BETA * Math.sqrt(Math.max(0, 1 - u * u))) / norm;
+      t[r * FRAC_TAPS + j] = sinc * w;
+      sum += sinc * w;
+    }
+    for (let j = 0; j < FRAC_TAPS; j++) t[r * FRAC_TAPS + j] /= sum;
+  }
+  fracTable = t;
+  return t;
+}
+/** The longest delay the line holds, in seconds. */
+const WOBBLE_MAX_SEC = 0.1;
+const WOBBLE_GLIDE_SEC = 0.5;
+const WOBBLE_TWO_PI = Math.PI * 2;
+
+class Wobble {
+  constructor(sampleRate) {
+    this.sampleRate = sampleRate;
+    let size = 4;
+    while (size < WOBBLE_MAX_SEC * sampleRate + 8) size *= 2;
+    this.mask = size - 1;
+    this.lines = [new Float64Array(size), new Float64Array(size)];
+    this.w = 0;
+    this.prng = new Prng(WOW_SEED);
+    this.a = 1 - Math.exp((-WOBBLE_TWO_PI * WOW_CORNER_HZ) / sampleRate);
+    this.g = 1 - Math.exp(-1 / (WOBBLE_GLIDE_SEC * sampleRate));
+    this.stepFrames = Math.round(sampleRate / WOW_STEP_HZ);
+    this.wowTarget = 0;
+    this.flutterTarget = 0;
+    this.table = fractionTable();
+    this.coef = new Float64Array(FRAC_TAPS);
+    this.reset();
+  }
+
+  reset() {
+    for (const l of this.lines) l.fill(0);
+    this.w = 0;
+    this.prng.reset();
+    this.countdown = 0;
+    this.hold = 0;
+    this.lp1 = 0;
+    this.lp2 = 0;
+    this.phase = 0;
+    this.wowDepth = 0;
+    this.flutterDepth = 0;
+  }
+
+  /** wow and flutter as RMS pitch deviation in percent. */
+  set(wowPct, flutterPct) {
+    const wow = Math.max(0, wowPct) / 100 / WOW_SLOPE;
+    const flutter = (Math.max(0, flutterPct) / 100) * Math.SQRT2 / (WOBBLE_TWO_PI * FLUTTER_HZ);
+    const wasActive = this.active;
+    this.wowTarget = wow;
+    this.flutterTarget = flutter;
+    if (!this.active) this.reset();
+    else if (!wasActive) this.reset(); // coming on: from a still delay, gliding up
+  }
+
+  get active() {
+    return this.wowTarget > 0 || this.flutterTarget > 0;
+  }
+
+  /** Both channels in place. */
+  process(left, right, count) {
+    if (!this.active) return;
+    const sr = this.sampleRate;
+    const mask = this.mask;
+    const L = this.lines[0];
+    const R = this.lines[1];
+    const maxD = mask - 4;
+    for (let i = 0; i < count; i++) {
+      if (--this.countdown <= 0) {
+        this.countdown = this.stepFrames;
+        this.hold = this.prng.bipolar();
+      }
+      this.lp1 += this.a * (this.hold - this.lp1);
+      this.lp2 += this.a * (this.lp1 - this.lp2);
+      const m = this.lp2 * WOW_NORM;
+      this.wowDepth += this.g * (this.wowTarget - this.wowDepth);
+      this.flutterDepth += this.g * (this.flutterTarget - this.flutterDepth);
+      this.phase += FLUTTER_HZ / sr;
+      if (this.phase >= 1) this.phase -= 1;
+      const sec = this.wowDepth * (WOW_REST + m) + this.flutterDepth * (1 + Math.sin(WOBBLE_TWO_PI * this.phase));
+      let d = WOBBLE_BASE + sec * sr;
+      if (d < WOBBLE_BASE) d = WOBBLE_BASE;
+      else if (d > maxD) d = maxD;
+      const w = this.w;
+      L[w] = left[i];
+      R[w] = right[i];
+      const pos = w - d;
+      const ip = Math.floor(pos);
+      const p = (pos - ip) * FRAC_PHASES;
+      const row = Math.floor(p);
+      const t = p - row;
+      const T = this.table;
+      const c = this.coef;
+      const r0 = row * FRAC_TAPS;
+      const r1 = r0 + FRAC_TAPS;
+      for (let j = 0; j < FRAC_TAPS; j++) c[j] = T[r0 + j] + (T[r1 + j] - T[r0 + j]) * t;
+      let yl = 0;
+      let yr = 0;
+      const from = ip - (FRAC_TAPS / 2 - 1);
+      for (let j = 0; j < FRAC_TAPS; j++) {
+        const k = (from + j) & mask;
+        yl += c[j] * L[k];
+        yr += c[j] * R[k];
+      }
+      left[i] = yl;
+      right[i] = yr;
+      this.w = (w + 1) & mask;
+    }
+  }
+}
+
+// ---- src/dsp/hiss.mjs --------------------------------------------
+// Hiss: pinkish noise at a level in dBFS RMS, one independent stream per channel.
+//
+// White noise from the counter-based PRNG (prng.mjs) through a three-pole pinking filter (a fall
+// of about 3 dB an octave across the audio band), scaled so its RMS is the level asked for. It
+// runs whether anything is playing or not - which is what hiss does - and belongs on the final
+// output only: noise added per track would sum, and grow with the track count.
+//
+// At and below -120 dBFS it is off.
+//
+// Translated line for line into native/devices/own/dsp/hiss.h.
+
+
+const HISS_SEED = 0x68697373;
+const HISS_OFF_DB = -120;
+/** The RMS of the pinking filter's output on this PRNG's white noise (measured over ten minutes). */
+const PINK_RMS = 1.719676;
+
+class HissPink {
+  constructor(seed) {
+    this.prng = new Prng(seed);
+    this.reset();
+  }
+
+  reset() {
+    this.prng.reset();
+    this.b0 = 0;
+    this.b1 = 0;
+    this.b2 = 0;
+  }
+
+  next() {
+    const x = this.prng.bipolar();
+    this.b0 = 0.99765 * this.b0 + x * 0.0990460;
+    this.b1 = 0.96300 * this.b1 + x * 0.2965164;
+    this.b2 = 0.57000 * this.b2 + x * 1.0526913;
+    return this.b0 + this.b1 + this.b2 + x * 0.1848;
+  }
+}
+
+class Hiss {
+  constructor() {
+    this.pink = [new HissPink(HISS_SEED), new HissPink((HISS_SEED + 1) >>> 0)];
+    this.db = HISS_OFF_DB;
+    this.gain = 0;
+  }
+
+  reset() {
+    for (const p of this.pink) p.reset();
+  }
+
+  set(db) {
+    if (db === this.db) return;
+    if (this.db <= HISS_OFF_DB) this.reset();
+    this.db = db;
+    this.gain = db <= HISS_OFF_DB ? 0 : Math.pow(10, db / 20) / PINK_RMS;
+  }
+
+  get active() {
+    return this.db > HISS_OFF_DB;
+  }
+
+  /** Added to `ch` in place. */
+  process(ch, buf, count) {
+    if (!this.active) return;
+    const p = this.pink[ch];
+    const g = this.gain;
+    for (let i = 0; i < count; i++) buf[i] += p.next() * g;
+  }
+}
+
+// ---- src/dsp/degrade.mjs -----------------------------------------
+// Bit depth and sample-rate reduction, the old sampler's half of the finish.
+//
+//   rate  a sample-and-hold at this many samples a second, from a phase accumulator, so any rate
+//         is exact on average whatever the engine runs at. Nothing filters what it folds back:
+//         that is the sound. At and above 48000 it is off.
+//   bits  rounding to a step of 2^(1 - bits), full scale being 1. Fractional bits are allowed.
+//         At and above 24 it is off.
+//
+// Translated line for line into native/devices/own/dsp/degrade.h.
+
+const BITS_OFF = 24;
+const RATE_OFF_HZ = 48000;
+
+class Degrade {
+  constructor(sampleRate) {
+    this.sampleRate = sampleRate;
+    this.bits = BITS_OFF;
+    this.rate = RATE_OFF_HZ;
+    this.step = 0;
+    this.reset();
+  }
+
+  reset() {
+    this.phase = 1;
+    this.held = [0, 0];
+  }
+
+  set(bits, rateHz) {
+    if (rateHz !== this.rate && this.rate >= RATE_OFF_HZ) this.reset();
+    this.bits = bits;
+    this.rate = rateHz;
+    this.step = bits < BITS_OFF ? Math.pow(2, 1 - bits) : 0;
+  }
+
+  get active() {
+    return this.bits < BITS_OFF || this.rate < RATE_OFF_HZ;
+  }
+
+  /** Both channels in place. */
+  process(left, right, count) {
+    if (this.rate < RATE_OFF_HZ) {
+      const inc = this.rate / this.sampleRate;
+      for (let i = 0; i < count; i++) {
+        this.phase += inc;
+        if (this.phase >= 1) {
+          this.phase -= Math.floor(this.phase);
+          this.held[0] = left[i];
+          this.held[1] = right[i];
+        }
+        left[i] = this.held[0];
+        right[i] = this.held[1];
+      }
+    }
+    if (this.step > 0) {
+      const s = this.step;
+      for (let i = 0; i < count; i++) {
+        left[i] = Math.floor(left[i] / s + 0.5) * s;
+        right[i] = Math.floor(right[i] / s + 0.5) * s;
+      }
+    }
+  }
+}
+
+// ---- src/devices/character.mjs -----------------------------------
+// The finish: what character() does to poptart's final output. drive, tone, bump, wow, flutter,
+// hiss, bits and rate, in that order:
+//
+//   saturation (2x oversampled, gain-matched at -18 dBFS) -> bump and rolloff -> wow and flutter
+//   -> hiss -> sample-rate reduction -> bit depth
+//
+// - the shape of a tape into an old sampler: what the tape does to the sound, then what sampling
+// does to the tape, hiss and all. Each stage is its own module under dsp/ (saturation.mjs,
+// toneshape.mjs, wobble.mjs, hiss.mjs, degrade.mjs), and each one at its off value is skipped, so
+// a stage nobody turned on costs nothing and touches nothing.
+//
+// It is the ENGINES' device, as the Crossover is: in no catalog, no chain and no device list. The
+// engine puts one on the main output pair while any of its controls is on, and takes it away when
+// none is - so a song without character() is not played through it at all. The controls are in
+// real units, the same as character()'s knobs (pattern-core's character.mjs), and their ranges
+// are those knobs' ranges.
+//
+// Translated line for line into native/devices/own/character.cc for the desktop, and held to it
+// by native-device-parity.test.mjs.
+
+
+const CHARACTER_DEVICE = defineDevice({
+  id: 'Character',
+  kind: 'fx',
+  version: 1,
+  license: 'AGPL-3.0-only',
+  processor: 'poptart-character',
+  description: 'The output finish character() puts on the main output.',
+  channels: { in: 2, out: 2 },
+  params: [
+    { id: 'drive', name: 'Drive', min: 0, max: 1, default: 0,
+      description: 'Gain-matched saturation, mostly odd-order, stronger on louder material.' },
+    { id: 'tone', name: 'Tone', min: 1000, max: 20000, default: 20000, unit: 'Hz', curve: 'exp',
+      description: 'The corner of the high rolloff. At the top, off.' },
+    { id: 'bump', name: 'Bump', min: 0, max: 12, default: 0, unit: 'dB',
+      description: 'A lift at 50 Hz with a smaller dip below it.' },
+    { id: 'wow', name: 'Wow', min: 0, max: 2, default: 0, unit: '%',
+      description: 'Slow random pitch wander, as the RMS deviation.' },
+    { id: 'flutter', name: 'Flutter', min: 0, max: 1, default: 0, unit: '%',
+      description: 'A 4 Hz pitch wobble, as the RMS deviation.' },
+    { id: 'hiss', name: 'Hiss', min: -120, max: -30, default: -120, unit: 'dB',
+      description: 'Pinkish noise, as its RMS level. At the bottom, off.' },
+    { id: 'bits', name: 'Bits', min: 2, max: 24, default: 24, unit: 'bit',
+      description: 'Bit depth. At the top, off.' },
+    { id: 'rate', name: 'Rate', min: 2000, max: 48000, default: 48000, unit: 'Hz', curve: 'exp',
+      description: 'The rate the signal is held at. At the top, off.' },
+  ],
+});
+
+class CharacterProcessor {
+  constructor(sampleRate) {
+    this.sampleRate = sampleRate;
+    this.saturation = new Saturation(sampleRate);
+    this.toneShape = new ToneShape(sampleRate);
+    this.wobble = new Wobble(sampleRate);
+    this.hiss = new Hiss();
+    this.degrade = new Degrade(sampleRate);
+    this.left = new Float64Array(128);
+    this.right = new Float64Array(128);
+  }
+
+  process(inputs, outputs, count, params) {
+    // The settings change when a song is evaluated, never within a block: read once a block.
+    this.saturation.setDrive(at(params.drive, 0));
+    this.toneShape.set(at(params.tone, 0), at(params.bump, 0));
+    this.wobble.set(at(params.wow, 0), at(params.flutter, 0));
+    this.hiss.set(at(params.hiss, 0));
+    this.degrade.set(at(params.bits, 0), at(params.rate, 0));
+    if (this.left.length < count) {
+      this.left = new Float64Array(count);
+      this.right = new Float64Array(count);
+    }
+    const L = this.left;
+    const R = this.right;
+    const inL = inputs[0];
+    const inR = inputs[1] ?? inputs[0];
+    for (let i = 0; i < count; i++) {
+      L[i] = inL ? inL[i] : 0;
+      R[i] = inR ? inR[i] : 0;
+    }
+    this.saturation.process(0, L, count);
+    this.saturation.process(1, R, count);
+    this.toneShape.process(0, L, count);
+    this.toneShape.process(1, R, count);
+    this.wobble.process(L, R, count);
+    this.hiss.process(0, L, count);
+    this.hiss.process(1, R, count);
+    this.degrade.process(L, R, count);
+    const outL = outputs[0];
+    const outR = outputs[1];
+    for (let i = 0; i < count; i++) {
+      if (outL) outL[i] = L[i];
+      if (outR) outR[i] = R[i];
+    }
+  }
+}
+
 // ---- src/devices/recorder.mjs ------------------------------------
 // The recorder tap: what a track's record panel meters, and what a bounce captures.
 //
@@ -11614,7 +12243,7 @@ const EFFECTS = [
   [DUCKER, DuckerProcessor], [OVERDRIVE, OverdriveProcessor], [MULTIBAND, MultibandProcessor],
   [STUTTER, StutterProcessor], [GRAINECHO, GrainEchoProcessor], [FREQSHIFT, FreqShiftProcessor],
   [VOCALSHIFT, VocalShiftProcessor], [LPG, LpgProcessor], [FILTERBANK, FilterbankProcessor], [RESONATOR, ResonatorProcessor], [CROSSOVER, CrossoverProcessor],
-  [LOOPER, LooperProcessor], [SPRING, SpringProcessor],
+  [LOOPER, LooperProcessor], [SPRING, SpringProcessor], [CHARACTER_DEVICE, CharacterProcessor],
 ];
 
 for (const [descriptor, Impl] of EFFECTS) {

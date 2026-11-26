@@ -9,9 +9,13 @@
 // level and the depth are read on every sample of every voice and arrive once a block, and taking
 // the new number at the block edge puts sidebands either side of everything sounding at the block
 // rate - a buzz riding the note for as long as a control is moving.
+//
+// CHARACTER is own/dsp/character.h, applied as fmsynth.mjs says: each operator an oscillator of
+// its own with its own envelope tolerance, and a fixed operator without the tracking.
 
 #include "own/pd-own.h"
 #include "own/dsp/adsr.h"
+#include "own/dsp/character.h"
 #include "pd-own-ids.h"
 
 namespace pd_FM {
@@ -144,9 +148,13 @@ struct FmVoice {
   bool releasing = false;
   double targetHz = 440;
   double currentHz = 440;
+  const Character* character = nullptr;
+  CharacterVoice<kOps> cv;
 
-  void init(double sr) {
+  void init(double sr, const Character* c, int slot) {
     sampleRate = sr;
+    character = c;
+    cv.bind(c, slot);
     for (auto& e : envs) e.init(sr);
     for (int o = 0; o < kOps; ++o) { phase[o] = 0; last[o] = 0; }
     note = -1;
@@ -169,6 +177,12 @@ struct FmVoice {
     targetHz = midiToHz(n);
     currentHz = glideFrom > 0 && p.glide > 0 ? glideFrom : targetHz;
     for (int o = 0; o < kOps; ++o) { phase[o] = 0; last[o] = 0; }
+    if (character->on) {
+      // Every note restarts the operators, so every note is a fresh start for character too.
+      cv.noteOn(n);
+      const double hz = targetHz;
+      for (int o = 0; o < kOps; ++o) phase[o] = cv.phase(o, hz, 0);
+    }
     for (auto& e : envs) e.gateOn(true);
   }
 
@@ -196,12 +210,31 @@ struct FmVoice {
     } else {
       currentHz = targetHz;
     }
+    // Character: each operator's offset for this call, and its envelope's tolerance. A fixed
+    // operator does not follow the keyboard, so the tracking share comes back off it.
+    const bool on = character->on;
+    double track = 0;
+    if (on) {
+      const double playing = 69 + 12 * std::log2(currentHz / 440) + p.bend;
+      cv.skip(count, playing);
+      const double amount = character->tracking;
+      track = amount > 0 ? amount * characterTrackCents(playing) : 0;
+    }
     for (int o = 0; o < kOps; ++o) {
       // A fixed operator holds its frequency; the rest follow the note, bent.
       const double base = p.fixed[o] ? 100.0
                                      : currentHz * (p.bend ? std::pow(2.0, p.bend / 12.0) : 1.0);
-      inc[o] = (base * p.ratio[o] * std::pow(2.0, p.detune[o] / 1200.0)) / sampleRate;
-      envs[o].setStages(p.attack[o], p.decay[o], p.sustain[o], p.release[o], -4, -4, -4);
+      // Off, the arithmetic is written exactly as it was without character, so the compiler
+      // cannot arrange it any differently: this synth's matrix is chaotic, and a last bit counts.
+      if (on) {
+        const double oc = p.fixed[o] ? cv.cents[o] - track : cv.cents[o];
+        inc[o] = (base * p.ratio[o] * std::pow(2.0, (p.detune[o] + oc) / 1200.0)) / sampleRate;
+        const double es = cv.envScale[o];
+        envs[o].setStages(p.attack[o] * es, p.decay[o] * es, p.sustain[o], p.release[o] * es, -4, -4, -4);
+      } else {
+        inc[o] = (base * p.ratio[o] * std::pow(2.0, p.detune[o] / 1200.0)) / sampleRate;
+        envs[o].setStages(p.attack[o], p.decay[o], p.sustain[o], p.release[o], -4, -4, -4);
+      }
     }
     const double vel = velocity;
     // A still control is read straight out of the block's values; one that is moving is followed
@@ -266,6 +299,7 @@ static_assert(ids::mod_8_8 == ids::mod_1_1 + 63, "the matrix is one block of six
 struct Device : pd_own::Device<ids::kCount, 2> {
   FmParams params;
   Pool<FmVoice> voices;
+  Character character;
   int voiceCount = 8;
   long long clock = 0;
   // Notes come with their offset into the block (pd-device.h's noteOnAt), because the matrix
@@ -278,8 +312,11 @@ struct Device : pd_own::Device<ids::kCount, 2> {
   void pd_init(double sr) {
     sampleRate = sr;
     params.init();
+    character = Character();
+    character.init(sr);
     voices.reserve(kFirstVoices, [](FmVoice&) {});
-    for (auto& v : voices) v.init(sr);
+    int slot = 0;
+    for (auto& v : voices) v.init(sr, &character, slot++);
     voiceCount = 8;
     clock = 0;
     eventCount = 0;
@@ -352,7 +389,14 @@ struct Device : pd_own::Device<ids::kCount, 2> {
   bool pd_work_wanted() { return voices.wanted(); }
   void pd_work() {
     const double sr = sampleRate;
-    voices.build([sr](FmVoice& v) { v.init(sr); });
+    const Character* c = &character;
+    int slot = voices.size();
+    voices.build([sr, c, &slot](FmVoice& v) { v.init(sr, c, slot++); });
+  }
+
+  /** character()'s voice half (fmsynth.mjs's setCharacter). */
+  void pd_character(unsigned int seed, double drift, double spread, double tracking) {
+    character.set(seed, drift, spread, tracking);
   }
   void pd_work_done() { voices.install(); }
   void pd_work_release() { voices.release(); }

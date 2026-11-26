@@ -32,6 +32,15 @@
 import { Adsr } from './adsr.mjs';
 import { MAX_UNISON, WavetableOscillator } from './oscillator.mjs';
 import { crossModOf, fmDepth, pmDepth } from './warp.mjs';
+import { CharacterVoice } from './character.mjs';
+
+/**
+ * Character's oscillators in a voice: osc 1's unison copies, then osc 2's, then the sub - each
+ * copy wanders on its own (see the Wavetable's header).
+ */
+const WAVETABLE_CHARACTER_OSC2 = MAX_UNISON;
+const WAVETABLE_CHARACTER_SUB = MAX_UNISON * 2;
+const WAVETABLE_CHARACTER_OSCILLATORS = MAX_UNISON * 2 + 1;
 
 /** Concert pitch, and the MIDI note it sits on. Middle C is 60 here, as everywhere in poptart. */
 const A4_HZ = 440;
@@ -119,8 +128,10 @@ class Noise {
 }
 
 export class WavetableVoice {
-  constructor(sampleRate) {
+  constructor(sampleRate, character, slot) {
     this.sampleRate = sampleRate;
+    this.character = character;
+    this.cv = new CharacterVoice(character, slot, WAVETABLE_CHARACTER_OSCILLATORS);
     this.osc1 = new WavetableOscillator(sampleRate);
     this.osc2 = new WavetableOscillator(sampleRate);
     this.sub = new WavetableOscillator(sampleRate);
@@ -173,6 +184,22 @@ export class WavetableVoice {
     this.osc2.start(seed ^ 0x9e3779b9);
     this.sub.start(seed ^ 0x85ebca6b);
     this.noise.seed(seed ^ 0xc2b2ae35);
+
+    // Character: every note restarts the oscillators, so every note is a fresh start for it too.
+    // Each copy runs free from 150 Hz up (at its oscillator's octave); below, it starts where
+    // the unison spread above put it.
+    if (this.character.on) {
+      const cv = this.cv;
+      cv.noteOn(note);
+      const hz1 = this.targetHz * Math.pow(2, params.osc1Octave);
+      const hz2 = this.targetHz * Math.pow(2, params.osc2Octave);
+      const hzSub = this.targetHz * Math.pow(2, params.subOctave);
+      for (let v = 0; v < MAX_UNISON; v++) {
+        this.osc1.phases[v] = cv.phase(v, hz1, this.osc1.phases[v]);
+        this.osc2.phases[v] = cv.phase(WAVETABLE_CHARACTER_OSC2 + v, hz2, this.osc2.phases[v]);
+      }
+      this.sub.phases[0] = cv.phase(WAVETABLE_CHARACTER_SUB, hzSub, this.sub.phases[0]);
+    }
 
     // A voice taken while it is still sounding keeps its envelope level: clearing it is a click
     // on the steal, and a steal is the one place clicks hide.
@@ -255,6 +282,21 @@ export class WavetableVoice {
     const osc1 = this.osc1;
     const osc2 = this.osc2;
     const sub = this.sub;
+    // Character: every copy's offset for this call, as a ratio on its frequency.
+    const on = this.character.on;
+    const cv = this.cv;
+    if (on) {
+      cv.skip(count, 69 + 12 * Math.log2(this.currentHz / 440) + p.bend);
+      const cents = cv.cents;
+      for (let v = 0; v < MAX_UNISON; v++) {
+        osc1.characterRatios[v] = Math.pow(2, cents[v] / 1200);
+        osc2.characterRatios[v] = Math.pow(2, cents[WAVETABLE_CHARACTER_OSC2 + v] / 1200);
+      }
+      sub.characterRatios[0] = Math.pow(2, cents[WAVETABLE_CHARACTER_SUB] / 1200);
+    }
+    osc1.characterOn = on;
+    osc2.characterOn = on;
+    sub.characterOn = on;
     this._aimOscillator(osc1, baseHz, p, a, 1);
     this._aimOscillator(osc2, baseHz, p, a, 2);
     sub.frequency = baseHz * Math.pow(2, p.subOctave);
@@ -309,8 +351,9 @@ export class WavetableVoice {
       }
     }
 
+    const ae = on ? cv.envScale[0] : 1;
     this.ampEnv.setStages(
-      p.ampAttack, p.ampDecay, p.ampSustain, p.ampRelease,
+      p.ampAttack * ae, p.ampDecay * ae, p.ampSustain, p.ampRelease * ae,
       p.envAttackCurve, p.envDecayCurve, p.envReleaseCurve, p.envScale,
     );
 

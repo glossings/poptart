@@ -5,9 +5,16 @@
 // allows. Hold the position and a sound freezes; sweep it and the sample is scrubbed through.
 // The desktop's sampler has a grain mode of its own; this is the browser's, with a window to
 // play it from.
+//
+// CHARACTER (dsp/character.mjs) reaches the pitch and nothing else: each voice's transposition, as
+// one oscillator with its own wander, tolerance and tracking, read as each grain starts - so a
+// held cloud drifts as its new grains come in, and every voice slot plays a little out of tune
+// with the others. The grains' own pitches, the envelope and the reads have no tolerance, and
+// there is no cycle to run free.
 
 import { defineDevice } from '../descriptor.mjs';
 import { Adsr } from '../dsp/adsr.mjs';
+import { Character, CharacterVoice } from '../dsp/character.mjs';
 
 /** How far the Voices knob reaches, which is no most (see the Wavetable's VOICES_KNOB). It stopped at 8 before. */
 export const GRAIN_VOICES_KNOB = 128;
@@ -142,8 +149,10 @@ class VoiceGrain {
 }
 
 class GrainVoice {
-  constructor(sampleRate) {
+  constructor(sampleRate, character, slot) {
     this.sampleRate = sampleRate;
+    this.character = character;
+    this.cv = new CharacterVoice(character, slot, 1);
     this.env = new Adsr(sampleRate);
     this.grains = Array.from({ length: MAX_GRAINS }, () => new VoiceGrain());
     this.note = -1;
@@ -185,11 +194,16 @@ class GrainVoice {
     // recorded speed only when the two agree.
     const fileRate = sample ? sample.sampleRate / sr : 1;
     const ratioBase = Math.pow(2, (this.note - 60 + p.pitch + (p.bend ?? 0)) / 12) * fileRate;
+    // Character: the transposition's offset, moved per sample and read as a grain starts.
+    const on = this.character.on;
+    const cv = this.cv;
+    const played = this.note + p.pitch + (p.bend ?? 0);
     const window = p.window;
     // A drawn window is a table rather than a formula (see drawnWindow).
     const table = drawn ?? null;
     for (let i = 0; i < count; i++) {
       const env = this.env.next() * this.velocity;
+      if (on) cv.tick(played);
       if (len > 0 && --this.until <= 0) {
         this.until = Math.max(1, Math.round((sr / p.density) * (0.8 + 0.4 * this.random())));
         const g = this.grains.find((x) => !x.on);
@@ -197,7 +211,8 @@ class GrainVoice {
           const spray = (this.random() * 2 - 1) * p.spray * len;
           const center = (p.position * len + this.scanned + spray + len * 4) % len;
           g.len = Math.max(32, Math.round(p.size * 0.001 * sr));
-          g.rate = ratioBase * Math.pow(2, (p.random * (this.random() * 2 - 1)) / 12);
+          const tune = on ? Math.pow(2, cv.cents[0] / 1200) : 1;
+          g.rate = ratioBase * tune * Math.pow(2, (p.random * (this.random() * 2 - 1)) / 12);
           if (this.random() < p.reverse) g.rate = -g.rate;
           g.pos = center;
           g.from = center;
@@ -246,7 +261,8 @@ export class GranularSynth {
       sample: 0, position: 0.2, spray: 0.05, scan: 0, size: 120, density: 30, pitch: 0, random: 0,
       window: 0, spread: 0.5, reverse: 0, attack: 0.02, decay: 0.1, sustain: 1, release: 0.3, level: 0.7, levelA: null,
     };
-    this.voices = Array.from({ length: 8 }, () => new GrainVoice(sampleRate)); // as the Wavetable's
+    this.character = new Character(sampleRate);
+    this.voices = Array.from({ length: 8 }, (_, i) => new GrainVoice(sampleRate, this.character, i)); // as the Wavetable's
     this.voiceCount = 4;
     this.clock = 0;
     this.seed = 7;
@@ -269,8 +285,11 @@ export class GranularSynth {
     if (Number.isFinite(count)) this.voiceCount = Math.max(1, Math.round(count));
     // The voices are made as the count asks for them - there is no most - so a count past what is made
     // grows the list, once, at the new high mark.
-    while (this.voices.length < this.voiceCount) this.voices.push(new GrainVoice(this.sampleRate));
+    while (this.voices.length < this.voiceCount) this.voices.push(new GrainVoice(this.sampleRate, this.character, this.voices.length));
   }
+
+  /** character()'s voice half: the engine's seed for this device, and the three amounts. */
+  setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
 
   /** Keeps a drawn window in a window slot, for the grains to be played through. */
   loadShape(paramId, index, table) {
@@ -365,6 +384,7 @@ export class GranularSynth {
           const voice = this.allocate(e.note);
           voice.age = this.clock++;
           voice.noteOn(e.note, e.velocity, (this.seed = (this.seed * 1664525 + 1013904223) >>> 0));
+          if (this.character.on) voice.cv.noteOn(e.note + this.p.pitch + (this.p.bend ?? 0));
         } else {
           for (const v of this.voices) if (v.active && v.note === e.note && !v.releasing) v.noteOff();
         }

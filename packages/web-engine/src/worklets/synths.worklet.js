@@ -66,6 +66,11 @@ class SynthProcessor extends AudioWorkletProcessor {
     }
     if (this.reporter.receive(message)) return;
     if (message.kind === 'tempo' && typeof this.synth.setTempo === 'function') { this.synth.setTempo(message.bpm, message.anchorSec); return; }
+    // character()'s voice half (dsp/character.mjs): this device's seed and the three amounts.
+    if (message.kind === 'character' && typeof this.synth.setCharacter === 'function') {
+      this.synth.setCharacter(message.seed, message.drift, message.spread, message.tracking);
+      return;
+    }
     if (message.kind === 'sample' && typeof this.synth.loadSample === 'function') {
       this.synth.loadSample(message.param, message.index, message);
       return;

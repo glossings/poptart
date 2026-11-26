@@ -41,6 +41,13 @@
 // today. Tilt and Damp follow the ratio (a slope per octave of frequency), Odd and Spectrum the
 // partial's number.
 //
+// CHARACTER (dsp/character.mjs) treats the bank as one oscillator: its wander, tolerance and
+// tracking move every partial together, so they stay where Stretch puts them, and the amp
+// envelope's times take the slot's tolerance. With it on a note starts its partials at phases
+// drawn from the voice's stream from 150 Hz up, and below that every partial at the start of its
+// cycle, so a low note hits the same way every time. Damp is a rate, not an envelope, and is left
+// as it is.
+//
 // A partial is read from one shared sine table, linearly between its points, on a phase kept in
 // double precision: the same arithmetic in the desktop's C++ comes out the same to the last few
 // bits, which is what the parity test holds the two to.
@@ -53,6 +60,7 @@ import { Adsr } from '../dsp/adsr.mjs';
 import { at } from '../dsp/control.mjs';
 import { hashPhase } from '../dsp/oscillator.mjs';
 import { midiToHz } from '../dsp/voice.mjs';
+import { Character, CharacterVoice } from '../dsp/character.mjs';
 
 /** The most partials a voice has. */
 export const ADDITIVE_PARTIALS = 64;
@@ -253,8 +261,10 @@ class AdditiveParams {
 }
 
 class AdditiveVoice {
-  constructor(sampleRate) {
+  constructor(sampleRate, character, slot) {
     this.sampleRate = sampleRate;
+    this.character = character;
+    this.cv = new CharacterVoice(character, slot, 1);
     const n = ADDITIVE_PARTIALS;
     this.phase = new Float64Array(n);
     this.gain = new Float64Array(n);   // each partial's level where the ramp stands
@@ -282,8 +292,10 @@ class AdditiveVoice {
     this.releasing = false;
     this.targetHz = midiToHz(note);
     this.currentHz = glideFrom != null && p.glide > 0 ? glideFrom : this.targetHz;
+    const on = this.character.on;
+    if (on) this.cv.noteOn(note);
     for (let k = 0; k < ADDITIVE_PARTIALS; k++) {
-      this.phase[k] = hashPhase(seed, k);
+      this.phase[k] = on ? this.cv.phase(k, this.targetHz, 0) : hashPhase(seed, k);
       this.damp[k] = 1;
     }
     // The first block of a note starts every partial where it should be, rather than ramping in
@@ -319,7 +331,15 @@ class AdditiveVoice {
       this.currentHz = this.targetHz;
     }
     // A still bend moves the note; a moving one rides the phase steps per sample.
-    const hz = p.bendRatioA === null && p.bend ? this.currentHz * Math.pow(2, p.bend / 12) : this.currentHz;
+    const played = p.bendRatioA === null && p.bend ? this.currentHz * Math.pow(2, p.bend / 12) : this.currentHz;
+    // Character: the whole bank's offset, one ratio, 1 while it is off.
+    let tune = 1;
+    if (this.character.on) {
+      const cv = this.cv;
+      cv.skip(count, 69 + 12 * Math.log2(played / 440));
+      tune = Math.pow(2, cv.cents[0] / 1200);
+    }
+    const hz = played * tune;
     const heard = hz * p.bendEnd;
 
     // Where each partial is going: its level brought to one loudness with the others, and out
@@ -349,7 +369,8 @@ class AdditiveVoice {
     }
     this.fresh = false;
 
-    this.env.setStages(p.attack, p.decay, p.sustain, p.release, p.acurve, p.dcurve, p.rcurve);
+    const ae = this.character.on ? this.cv.envScale[0] : 1;
+    this.env.setStages(p.attack * ae, p.decay * ae, p.sustain, p.release * ae, p.acurve, p.dcurve, p.rcurve);
     const phase = this.phase;
     const damp = this.damp;
     const dampMul = p.dampMul;
@@ -390,7 +411,8 @@ export class AdditiveSynth {
   constructor(sampleRate) {
     this.sampleRate = sampleRate;
     this.params = new AdditiveParams();
-    this.voices = Array.from({ length: 16 }, () => new AdditiveVoice(sampleRate)); // as the Wavetable's
+    this.character = new Character(sampleRate);
+    this.voices = Array.from({ length: 16 }, (_, i) => new AdditiveVoice(sampleRate, this.character, i)); // as the Wavetable's
     this.voiceCount = 8;
     this.clock = 0;
     this.seed = 1;
@@ -433,8 +455,11 @@ export class AdditiveSynth {
     if (Number.isFinite(count)) this.voiceCount = Math.max(1, Math.round(count));
     // The voices are made as the count asks for them - there is no most - so a count past what is
     // made grows the list, once, at the new high mark.
-    while (this.voices.length < this.voiceCount) this.voices.push(new AdditiveVoice(this.sampleRate));
+    while (this.voices.length < this.voiceCount) this.voices.push(new AdditiveVoice(this.sampleRate, this.character, this.voices.length));
   }
+
+  /** character()'s voice half: the engine's seed for this device, and the three amounts. */
+  setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
 
   /** Keeps a drawn spectrum in a Spectrum slot. */
   loadShape(paramId, index, table) {

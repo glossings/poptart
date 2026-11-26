@@ -3,9 +3,12 @@
 // Translated from web-engine/src/devices/pluck.mjs, which explains the loop. The one difference
 // is where the memory comes from: each voice's lines are fixed arrays sized for the lowest note at
 // 96 kHz, and sized down from there with the browser's arithmetic.
+//
+// CHARACTER is own/dsp/character.h, applied as pluck.mjs says.
 
 #include "own/pd-own.h"
 #include "own/dsp/adsr.h"
+#include "own/dsp/character.h"
 #include "pd-own-ids.h"
 
 namespace pd_Pluck {
@@ -149,9 +152,13 @@ struct Voice {
   unsigned int seed = 1;
   int hpos = 0;
   double tone1 = 0, tone2 = 0, follow = 0;
+  const Character* character = nullptr;
+  CharacterVoice<2> cv;
 
-  void init(double sr) {
+  void init(double sr, const Character* ch, int slot) {
     sampleRate = sr;
+    character = ch;
+    cv.bind(ch, slot);
     int size = 16;
     while (size < static_cast<int>(std::ceil(sr / kLowestHz)) + 8 && size < kLineCapacity) size *= 2;
     left.init(size);
@@ -177,6 +184,7 @@ struct Voice {
 
   void noteOn(double n, double vel, unsigned int s, int burstSamples) {
     if (!sounding) reset();
+    if (character->on) cv.noteOn(n);
     note = n;
     velocity = vel;
     releasing = false;
@@ -204,10 +212,20 @@ struct Voice {
     const double detune = std::fmax(0.0, c.ctl(ids::detune, 0)) / 200;
     const double damping = c.ctl(ids::damping, 0);
     const double stretch = c.ctl(ids::stretch, 0);
-    const double seconds = releasing ? c.ctl(ids::release, 0) : c.ctl(ids::decay, 0);
-    tuneString(midiToHz(pitch - detune), sr, damping, stretch, seconds, left.tune);
-    tuneString(midiToHz(pitch + detune), sr, damping, stretch, seconds, right.tune);
-    const double toneK = 1 - std::exp((-2 * kPi * std::fmin(sr * 0.45, std::fmax(20.0, c.ctl(ids::tone, 0)))) / sr);
+    const bool on = character->on;
+    double c1 = 0;
+    double c2 = 0;
+    if (on) {
+      cv.skip(count, pitch);
+      c1 = cv.cents[0] / 100;
+      c2 = cv.cents[1] / 100;
+    }
+    const double ae = on ? cv.envScale[0] : 1.0;
+    const double cut = on ? cv.cutoffRatio[0] : 1.0;
+    const double seconds = (releasing ? c.ctl(ids::release, 0) : c.ctl(ids::decay, 0)) * ae;
+    tuneString(midiToHz(pitch - detune + c1), sr, damping, stretch, seconds, left.tune);
+    tuneString(midiToHz(pitch + detune + c2), sr, damping, stretch, seconds, right.tune);
+    const double toneK = 1 - std::exp((-2 * kPi * std::fmin(sr * 0.45, std::fmax(20.0, c.ctl(ids::tone, 0) * cut))) / sr);
     const double position = clamp(c.ctl(ids::position, 0), 0.0, 0.5);
     const int comb = jsRoundInt(position * left.tune.period);
     for (int i = 0; i < count; ++i) {
@@ -239,6 +257,7 @@ struct Voice {
 struct Device : Base {
   Params params;
   Pool<Voice> voices;
+  Character character;
   int voiceCount = 8;
   long long clock = 0;
   unsigned int seed = 1;
@@ -248,8 +267,11 @@ struct Device : Base {
 
   void pd_init(double sr) {
     sampleRate = sr;
+    character = Character();
+    character.init(sr);
     voices.reserve(kFirstVoices, [](Voice&) {});
-    for (auto& v : voices) v.init(sr);
+    int slot = 0;
+    for (auto& v : voices) v.init(sr, &character, slot++);
     params = Params();
     voiceCount = 8;
     clock = 0;
@@ -286,7 +308,14 @@ struct Device : Base {
   bool pd_work_wanted() { return voices.wanted(); }
   void pd_work() {
     const double sr = sampleRate;
-    voices.build([sr](Voice& v) { v.init(sr); });
+    const Character* ch = &character;
+    int slot = voices.size();
+    voices.build([sr, ch, &slot](Voice& v) { v.init(sr, ch, slot++); });
+  }
+
+  /** character()'s voice half (pluck.mjs's setCharacter). */
+  void pd_character(unsigned int seed, double drift, double spread, double tracking) {
+    character.set(seed, drift, spread, tracking);
   }
   void pd_work_done() { voices.install(); }
   void pd_work_release() { voices.release(); }

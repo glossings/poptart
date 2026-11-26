@@ -412,6 +412,55 @@ _preset("buzz", "Wavetable", "eyJkZXZpY2UiOiJXYXZldGFibGUiLCJ2ZXJzaW9uIjoxLCJwYX
           name wins. Each sets every control but <code>Level</code> and <code>Voices</code>.
         </p>
 
+        <h2 id="character">Character</h2>
+        <p>
+          <code>character()</code> gives the whole song one sound: the synths' voices drift and differ a
+          little, as a hardware synth's do, and the final output gets a finish. Like
+          <code>setbpm</code>, it is written once and applies to the whole buffer; the last one wins, and
+          deleting the line turns it off at the next evaluation. Without it, nothing changes.
+        </p>
+        <pre data-run><code>character('analog')
+
+keys: n("0 2 4 &lt;6 7&gt;").scale("C minor").synth("Wavetable")
+  .postgain(0.5)</code></pre>
+        <table>
+          <tr><th>Call</th><th>Does</th></tr>
+          <tr><td><code>character('analog')</code></td><td>the analog preset</td></tr>
+          <tr><td><code>character('analog', 0.5)</code></td><td>the preset at half strength: every knob halfway from off</td></tr>
+          <tr><td><code>character('analog', { wow: 0.4 })</code></td><td>the preset, with these knobs set over it</td></tr>
+          <tr><td><code>character({ drift: 0.3, hiss: -70 })</code></td><td>these knobs only, no preset</td></tr>
+          <tr><td><code>character('lofi')</code></td><td>the lofi preset</td></tr>
+        </table>
+        <p>
+          Double-click <code>character</code> to open its knobs and the preset menu. Turning a knob writes
+          it into the call.
+        </p>
+        <table>
+          <tr><th>Knob</th><th>Is</th><th>Off</th></tr>
+          <tr><td><code>drift</code></td><td>slow pitch wander of each oscillator; 1 is about a cent</td><td>0</td></tr>
+          <tr><td><code>spread</code></td><td>how far each voice's tuning, cutoff and envelope times differ; 1 is about 1.5 cents, 25 cents and 3%</td><td>0</td></tr>
+          <tr><td><code>tracking</code></td><td>high notes slightly flat and low notes slightly sharp; 1 is about -3 cents three octaves above c4</td><td>0</td></tr>
+          <tr><td><code>drive</code></td><td>saturation of the output, mostly odd harmonics, louder material more; the level stays the same at -18 dBFS</td><td>0</td></tr>
+          <tr><td><code>tone</code></td><td>the corner of a high rolloff, in Hz</td><td>20000</td></tr>
+          <tr><td><code>bump</code></td><td>a lift at 50 Hz with a smaller dip below it, in dB</td><td>0</td></tr>
+          <tr><td><code>wow</code></td><td>slow random pitch wander of the output, RMS, in percent</td><td>0</td></tr>
+          <tr><td><code>flutter</code></td><td>a 4 Hz pitch wobble of the output, RMS, in percent</td><td>0</td></tr>
+          <tr><td><code>hiss</code></td><td>pinkish noise, in dBFS; it keeps running when playback stops</td><td>-120</td></tr>
+          <tr><td><code>bits</code></td><td>bit depth of the output</td><td>24</td></tr>
+          <tr><td><code>rate</code></td><td>the rate the output is held at, in Hz</td><td>48000</td></tr>
+        </table>
+        <p>
+          The first three are in every synth's voices; the rest are on the main output, after every track,
+          so they reach plugins and samples too. The amount scales each knob from off toward the preset in
+          its own units: decibels, cents, and frequencies on a log scale. Wow and flutter move the timing
+          of everything by up to a few milliseconds at their largest. Other output pairs (<code>.o(2)</code>
+          and up) are left as they are.
+        </p>
+        <p>
+          In DJ mode the main deck's <code>character()</code> is the room's; the other deck's is ignored,
+          and the headphone cue hears the cued decks without the finish.
+        </p>
+
         <section data-build="desktop">
           <h2 id="plugins">Your plugins</h2>
           <p>

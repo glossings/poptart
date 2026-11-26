@@ -11,10 +11,18 @@
 // envelope. The matrix is a figure on the panel - sixty-four cells is a picture, not a rack of
 // knobs - and its cells are ordinary parameters underneath, so `.param("Mod 2 to 1", …)` and an
 // `env()` on it work like any other control.
+//
+// CHARACTER (dsp/character.mjs) treats each of the eight operators as an oscillator of its own:
+// each wanders and sits off tune on its own, and each operator's envelope has its own tolerance
+// on its stage times. An operator on the note takes the keyboard's tracking error; a fixed one
+// does not follow the keyboard, so it takes the wander and the tolerance and no tracking. With it
+// on the operators run free from 150 Hz up, and below that a note starts every operator at the
+// beginning of its cycle, so a bass note hits the same way every time. There is no filter.
 
 import { defineDevice } from '../descriptor.mjs';
 import { Adsr } from '../dsp/adsr.mjs';
 import { midiToHz } from '../dsp/voice.mjs';
+import { Character, CharacterVoice, characterTrackCents } from '../dsp/character.mjs';
 
 export const OPS = 8;
 /** How far the Voices knob reaches, which is no most (see the Wavetable's VOICES_KNOB). It stopped at 12 before. */
@@ -236,8 +244,10 @@ class FmParams {
 }
 
 class FmVoice {
-  constructor(sampleRate) {
+  constructor(sampleRate, character, slot) {
     this.sampleRate = sampleRate;
+    this.character = character;
+    this.cv = new CharacterVoice(character, slot, OPS);
     this.phase = new Float64Array(OPS);
     this.last = new Float64Array(OPS);
     // Scratch for the controls that are being moved: a voice follows the ramp into its own copy
@@ -265,6 +275,12 @@ class FmVoice {
     this.currentHz = glideFrom != null && p.glide > 0 ? glideFrom : this.targetHz;
     this.phase.fill(0);
     this.last.fill(0);
+    if (this.character.on) {
+      // Every note restarts the operators, so every note is a fresh start for character too.
+      this.cv.noteOn(note);
+      const hz = this.targetHz;
+      for (let o = 0; o < OPS; o++) this.phase[o] = this.cv.phase(o, hz, 0);
+    }
     for (const e of this.envs) e.gateOn(true);
   }
 
@@ -293,12 +309,32 @@ class FmVoice {
       this.currentHz = this.targetHz;
     }
     const inc = this.inc;
+    // Character: each operator's offset for this call, and its envelope's tolerance. A fixed
+    // operator does not follow the keyboard, so the tracking share comes back off it.
+    const on = this.character.on;
+    const cv = this.cv;
+    let track = 0;
+    if (on) {
+      const playing = 69 + 12 * Math.log2(this.currentHz / 440) + p.bend;
+      cv.skip(count, playing);
+      const amount = this.character.tracking;
+      track = amount > 0 ? amount * characterTrackCents(playing) : 0;
+    }
     for (let o = 0; o < OPS; o++) {
       // A fixed operator holds its frequency; the rest follow the note, bent - by the block's
       // bend while it is still, per sample below while it moves.
       const base = p.fixed[o] ? 100 : this.currentHz * (p.bendRatioA === null && p.bend ? Math.pow(2, p.bend / 12) : 1);
-      inc[o] = (base * p.ratio[o] * Math.pow(2, p.detune[o] / 1200)) / this.sampleRate;
-      this.envs[o].setStages(p.attack[o], p.decay[o], p.sustain[o], p.release[o], -4, -4, -4);
+      // Off, the arithmetic is written exactly as it was without character (see fm.cc, where the
+      // compiler would otherwise be free to arrange it differently).
+      if (on) {
+        const oc = p.fixed[o] ? cv.cents[o] - track : cv.cents[o];
+        inc[o] = (base * p.ratio[o] * Math.pow(2, (p.detune[o] + oc) / 1200)) / this.sampleRate;
+        const es = cv.envScale[o];
+        this.envs[o].setStages(p.attack[o] * es, p.decay[o] * es, p.sustain[o], p.release[o] * es, -4, -4, -4);
+      } else {
+        inc[o] = (base * p.ratio[o] * Math.pow(2, p.detune[o] / 1200)) / this.sampleRate;
+        this.envs[o].setStages(p.attack[o], p.decay[o], p.sustain[o], p.release[o], -4, -4, -4);
+      }
     }
     const vel = this.velocity;
     const bendRatioA = p.bendRatioA;
@@ -351,7 +387,8 @@ export class FmSynth {
   constructor(sampleRate) {
     this.sampleRate = sampleRate;
     this.params = new FmParams();
-    this.voices = Array.from({ length: 12 }, () => new FmVoice(sampleRate)); // as the Wavetable's
+    this.character = new Character(sampleRate);
+    this.voices = Array.from({ length: 12 }, (_, i) => new FmVoice(sampleRate, this.character, i)); // as the Wavetable's
     this.voiceCount = 8;
     this.clock = 0;
     this.events = [];
@@ -385,8 +422,11 @@ export class FmSynth {
     if (Number.isFinite(voices)) this.voiceCount = Math.max(1, Math.round(voices));
     // The voices are made as the count asks for them - there is no most - so a count past what is made
     // grows the list, once, at the new high mark.
-    while (this.voices.length < this.voiceCount) this.voices.push(new FmVoice(this.sampleRate));
+    while (this.voices.length < this.voiceCount) this.voices.push(new FmVoice(this.sampleRate, this.character, this.voices.length));
   }
+
+  /** character()'s voice half: the engine's seed for this device, and the three amounts. */
+  setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
 
   queueNoteOn(note, velocity, offset = 0, slide = false) { this.events.push({ at: Math.max(0, offset | 0), kind: 1, note, velocity, slide }); }
   queueNoteOff(note, offset = 0) { this.events.push({ at: Math.max(0, offset | 0), kind: 0, note }); }

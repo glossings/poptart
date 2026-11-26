@@ -261,6 +261,12 @@ const API_DOCS = {
     desc: 'Sets the swing groove for every track that has none of its own.',
     eg: 'setgroove("clave16")',
   },
+  character: {
+    kind: 'builder',
+    sig: 'character(preset?, amount or knobs?)',
+    desc: 'Gives the whole song a sound: "analog" or "lofi", an amount from 0 to 1, or knobs set in an object.',
+    eg: "character('analog', { wow: 0.4 })",
+  },
 
   // ----------------------------------------------------------------- music-theory helpers
   noteToMidi: { kind: 'builder', sig: 'noteToMidi(name)', desc: 'Converts a note name to a MIDI number, with c3 = 60.', eg: 'noteToMidi("f#3")' },
@@ -761,6 +767,19 @@ const DISPLAY_BOX = {
 };
 const CELL_MUTATE = 'The chance each cell switches every cycle, 0 to 1.';
 const OPTION_DOCS = {
+  character: {
+    drift: 'Slow pitch wander of each oscillator; 1 is the analog preset\'s, about a cent.',
+    spread: 'How far each voice\'s tuning, cutoff and envelope times differ; 1 is the analog preset\'s.',
+    tracking: 'Keyboard tracking error, high notes flat and low notes sharp; 1 is the analog preset\'s.',
+    drive: 'Saturation of the output, level-matched, from 0 to 1.',
+    tone: 'The corner of the output\'s high rolloff, in Hz; 20000 is off.',
+    bump: 'A lift at 50 Hz with a dip below it, in dB.',
+    wow: 'Slow random pitch wander of the output, as the RMS deviation in percent.',
+    flutter: 'A 4 Hz pitch wobble of the output, as the RMS deviation in percent.',
+    hiss: 'Noise on the output, in dBFS; -120 is off.',
+    bits: 'Bit depth of the output; 24 is off.',
+    rate: 'The rate the output is held at, in Hz; 48000 is off.',
+  },
   steps: { mutate: CELL_MUTATE, ...CELL_SIZE },
   matrix: { mutate: CELL_MUTATE, ...CELL_SIZE },
   shiftreg: { mutate: CELL_MUTATE, ...CELL_SIZE },

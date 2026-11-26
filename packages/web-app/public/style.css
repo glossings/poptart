@@ -2378,6 +2378,16 @@ li.CodeMirror-hint-active {
   font-size: 12px;
 }
 
+/* The character() window: a device window, wide enough for the eight output knobs in one row. */
+.character-panel {
+  width: 620px;
+}
+
+#characterPreset select {
+  padding: 3px 28px 3px 8px;
+  font-size: 12px;
+}
+
 /* The env() editor: the shape editor's chrome around a device window's envelope figure and its
    number boxes - the same picture and the same boxes, opened from the code instead of a device. */
 /* Five boxes of a device widget's width, their gaps and the gutter: one row, never two. */

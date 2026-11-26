@@ -14,7 +14,8 @@
 //   inputs:  [bend (kr), numMain, main0..., numSidechain, sidechain0...]
 //   outputs: numChannels audio channels
 //   unit commands: /open /close /set /map /mapa /unmap /noteOn (note vel [slide]) /noteOff /allNotesOff
-//                  /sample /shape /report /sidechain /noteRoute /running /transport /loopLatency
+//                  /sample /shape /report /sidechain /noteRoute /running /character /transport
+//                  /loopLatency
 //
 // which is what lets sc/poptart.scd treat a native device and a plugin as the same kind of thing
 // (see PoptartDeviceController in classes/PoptartDevice.sc): one `.set`, one `.map`, one
@@ -548,6 +549,13 @@ struct PoptartDevice : public SCUnit {
     void setKeyPatched(bool on) { mKeyPatched = on; }
     void setNoteRoute(bool on) { mNoteRoute = on; }
     void setRunning(bool on) { mRunning = on; }
+    /** character()'s voice half (cmdCharacter): said to the device every block, as the flags are. */
+    void setCharacter(unsigned int seed, float drift, float spread, float tracking) {
+        mCharacterSeed = seed;
+        mCharacterDrift = drift;
+        mCharacterSpread = spread;
+        mCharacterTracking = tracking;
+    }
     void setLoopLatency(float seconds) { mLoopSec = seconds; }
 
     /**
@@ -754,6 +762,8 @@ private:
             device->noteRoute(mNoteRoute);
             // And whether the track is playing (cmdRunning), the same way.
             device->running(mRunning);
+            // And how analog its voices are (cmdCharacter): all zero is the synth as it always was.
+            device->character(mCharacterSeed, mCharacterDrift, mCharacterSpread, mCharacterTracking);
             // How late a chain in the device's feedback loop comes back: the chain's own devices,
             // as the engine says, and this server's block, since the return is read a block late
             // (InFeedback in the track's effect def).
@@ -872,6 +882,8 @@ private:
     /** Whether a track's notes are routed to this slot (.midi(...)), for the ducker. */
     bool mNoteRoute = false;
     bool mRunning = true;
+    unsigned int mCharacterSeed = 0;
+    float mCharacterDrift = 0.f, mCharacterSpread = 0.f, mCharacterTracking = 0.f;
     /**
      * The delay of the devices in a chain run inside this device's feedback loop, in seconds, or
      * below zero for none (see PdAny::loop). The node outlives the device in it, so this does too.
@@ -1173,6 +1185,18 @@ void cmdRunning(Unit* unit, sc_msg_iter* args) {
 }
 
 /**
+ * character()'s voice half: the device's seed, then drift, spread and tracking (0 is off, 1 the
+ * analog preset). The seed arrives as a signed int and is the same 32 bits unsigned.
+ */
+void cmdCharacter(Unit* unit, sc_msg_iter* args) {
+    const unsigned int seed = (unsigned int)args->geti(0);
+    const float drift = args->getf(0.f);
+    const float spread = args->getf(0.f);
+    const float tracking = args->getf(0.f);
+    ((PoptartDevice*)unit)->setCharacter(seed, drift, spread, tracking);
+}
+
+/**
  * The tempo, and where the transport is: the beat position at this moment, in beats.
  *
  * Sent as the tempo changes and as the transport moves, exactly as it is sent to a plugin
@@ -1397,6 +1421,7 @@ PluginLoad(PoptartDeviceUGens) {
     DefineUnitCmd("PoptartDevice", "/sidechain", cmdSidechain);
     DefineUnitCmd("PoptartDevice", "/noteRoute", cmdNoteRoute);
     DefineUnitCmd("PoptartDevice", "/running", cmdRunning);
+    DefineUnitCmd("PoptartDevice", "/character", cmdCharacter);
     DefineUnitCmd("PoptartDevice", "/loopLatency", cmdLoopLatency);
     DefineUnitCmd("PoptartDevice", "/transport", cmdTransport);
     DefineUnitCmd("PoptartDevice", "/sample", cmdSample);

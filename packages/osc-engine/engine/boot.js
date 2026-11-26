@@ -9,7 +9,7 @@ const { Synth, Group, Bus } = require('../server/objects');
 // The engine's parts, each a port of one stretch of poptart.scd (see core.js's conventions).
 const SECTIONS = [
   'tracks', 'routing', 'loads', 'ids', 'params', 'expr', 'notes', 'sampler', 'songs',
-  'state', 'record', 'mixer', 'view-taps', 'scan', 'midi', 'osc-in', 'clock',
+  'state', 'record', 'mixer', 'character', 'finish', 'view-taps', 'scan', 'midi', 'osc-in', 'clock',
 ];
 
 function installSections(E, only = null) {

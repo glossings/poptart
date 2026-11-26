@@ -12,9 +12,10 @@
 
 import { parameterDescriptorsFor } from './src/worklets/shared.mjs';
 import { CROSSOVER } from './src/devices/crossover.mjs';
+import { CHARACTER_DEVICE } from './src/devices/character.mjs';
 
 /** The devices the engine builds for itself, which no catalog lists. */
-const INTERNAL = [CROSSOVER];
+const INTERNAL = [CROSSOVER, CHARACTER_DEVICE];
 
 export class FakeParam {
   constructor(value = 0, name = '') {

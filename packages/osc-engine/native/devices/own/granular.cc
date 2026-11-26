@@ -13,9 +13,12 @@
 // A DRAWN window reaches it through the host's /shape command (pd_shape), sampled by the engine
 // as the browser's engine samples one; and what it is doing - the grains in flight - goes back
 // to the device window through pd_report, in the order the browser's report() lists them.
+//
+// CHARACTER is own/dsp/character.h, applied as granular.mjs says: the transposition alone.
 
 #include "own/pd-own.h"
 #include "own/dsp/adsr.h"
+#include "own/dsp/character.h"
 #include "pd-own-ids.h"
 
 #include <cmath>
@@ -111,9 +114,13 @@ struct Voice {
   int until = 0;
   double scanned = 0;          // how far the scan has moved the position, in samples
   unsigned int seed = 1;
+  const Character* character = nullptr;
+  CharacterVoice<1> cv;
 
-  void init(double sr) {
+  void init(double sr, const Character* c, int slot) {
     sampleRate = sr;
+    character = c;
+    cv.bind(c, slot);
     env.init(sr);
   }
 
@@ -161,8 +168,11 @@ struct Voice {
     // recorded speed only when the two agree.
     const double fileRate = sample ? sample->sampleRate / sr : 1.0;
     const double ratioBase = std::pow(2.0, (note - 60 + p.pitch + p.bend) / 12.0) * fileRate;
+    const bool on = character->on;
+    const double played = note + p.pitch + p.bend;
     for (int i = 0; i < count; ++i) {
       const double env0 = env.next() * velocity;
+      if (on) cv.tick(played);
       if (len > 0 && --until <= 0) {
         until = static_cast<int>(std::fmax(1.0, jsRound((sr / p.density) * (0.8 + 0.4 * random()))));
         Grain* g = nullptr;
@@ -171,7 +181,8 @@ struct Voice {
           const double spray = (random() * 2 - 1) * p.spray * len;
           const double center = std::fmod(p.position * len + scanned + spray + len * 4.0, (double)len);
           g->len = static_cast<int>(std::fmax(32.0, jsRound(p.size * 0.001 * sr)));
-          g->rate = ratioBase * std::pow(2.0, (p.random * (random() * 2 - 1)) / 12.0);
+          const double tune = on ? std::pow(2.0, cv.cents[0] / 1200) : 1.0;
+          g->rate = ratioBase * tune * std::pow(2.0, (p.random * (random() * 2 - 1)) / 12.0);
           if (random() < p.reverse) g->rate = -g->rate;
           g->pos = center;
           g->from = center;
@@ -220,6 +231,7 @@ struct Device : pd_own::Device<ids::kCount, 2> {
   int voiceCount = 4;
   int clock = 0;
   unsigned int seed = 7;
+  Character character;
 
   struct Event { int kind; double note; double velocity; };
   Event events[64];
@@ -230,8 +242,16 @@ struct Device : pd_own::Device<ids::kCount, 2> {
     voices.reserve(kFirstVoices, [](Voice&) {});
     samples.reserve(kFirstSampleSlots, [](Sample&) {});
     windows.reserve(kFirstWindowSlots, [](Drawn&) {});
-    for (auto& v : voices) v.init(sr);
+    character = Character();
+    character.init(sr);
+    int slot = 0;
+    for (auto& v : voices) v.init(sr, &character, slot++);
     eventCount = 0;
+  }
+
+  /** character()'s voice half (granular.mjs's setCharacter). */
+  void pd_character(unsigned int seed, double drift, double spread, double tracking) {
+    character.set(seed, drift, spread, tracking);
   }
 
   /** A drawn window, by window slot. Copied: the host's memory is not ours. */
@@ -261,7 +281,9 @@ struct Device : pd_own::Device<ids::kCount, 2> {
   bool pd_work_wanted() { return voices.wanted() | samples.wanted() | windows.wanted(); }
   void pd_work() {
     const double sr = sampleRate;
-    voices.build([sr](Voice& v) { v.init(sr); });
+    const Character* c = &character;
+    int slot = voices.size();
+    voices.build([sr, c, &slot](Voice& v) { v.init(sr, c, slot++); });
     samples.build([](Sample&) {});
     windows.build([](Drawn&) {});
   }
@@ -358,6 +380,7 @@ struct Device : pd_own::Device<ids::kCount, 2> {
         voice->age = clock++;
         seed = seed * 1664525u + 1013904223u;
         voice->noteOn(events[i].note, events[i].velocity, seed);
+        if (character.on) voice->cv.noteOn(events[i].note + params.pitch + params.bend);
       } else {
         for (auto& v : voices) {
           if (v.active() && v.note == events[i].note && !v.releasing) v.noteOff();

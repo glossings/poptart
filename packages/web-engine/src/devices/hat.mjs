@@ -36,6 +36,11 @@
 // One hit sounds at a time: a new one fades whatever was still ringing over a few milliseconds,
 // which is how a closed hat cuts an open one. Note offs are ignored - a hit plays out.
 //
+// CHARACTER (dsp/character.mjs) reaches the Hat as one circuit's tolerances, spread alone and the
+// same for every hit: the squares sit a few cents off together, and Decay runs a little long or
+// short, the body's ring with it. It is fixed, on top of each hit's own small differences. No
+// drift, no tracking, and the squares run on as they always do.
+//
 // Translated line for line into native/devices/own/hat.cc for the desktop, and held to it by
 // native-device-parity.test.mjs. Everything is computed in double and written to the output once
 // per sample, as the C++ does.
@@ -45,6 +50,7 @@ import { at } from '../dsp/control.mjs';
 import { Svf } from '../dsp/filters.mjs';
 import { BLEP_HALF, BlepLine, HistoryLine } from '../dsp/blep.mjs';
 import { METAL_COUNT, METAL_HZ, MetalSource } from '../dsp/metal.mjs';
+import { Character, CharacterVoice } from '../dsp/character.mjs';
 
 /** The sources, in the order the control lists them. */
 export const HAT_SOURCES = Object.freeze(['metal', 'thin', 'dense', 'bell']);
@@ -463,6 +469,11 @@ export class HatSynth {
     this.source = new HatSource(sampleRate);
     // Two: the hit playing, and the one it replaced while that fades.
     this.voices = [new HatVoice(sampleRate), new HatVoice(sampleRate)];
+    // One set of tolerances, slot 0, for both: they are one circuit, with one set of squares.
+    this.character = new Character(sampleRate);
+    this.cv = new CharacterVoice(this.character, 0, 1);
+    // Character's tolerance on the squares, in semitones.
+    this.tune = 0;
     this.clock = 0;
     this.seed = 1;
     this.note = HAT_ROOT_NOTE;
@@ -480,6 +491,9 @@ export class HatSynth {
       if (typeof v === 'number' ? Number.isFinite(v) : v.length > 0) this.values[p.id] = v;
     }
   }
+
+  /** character()'s voice half: the engine's seed for this device, and the three amounts. */
+  setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
 
   /** The track's bend in semitones, which retunes the squares. */
   setBend(bend) {
@@ -522,7 +536,11 @@ export class HatSynth {
     this.seed = nextSeed(this.seed);
     const decayDraw = draw(this.seed);
     const toneShift = ACCENT_TONE * (Math.min(1, Math.max(0, velocity)) - 1) + JITTER_TONE * toneDraw;
-    voice.noteOn(velocity, toneShift, 1 + JITTER_DECAY * decayDraw);
+    const on = this.character.on;
+    if (on) this.cv.noteOn(note);
+    this.tune = on ? this.cv.spreadCents[0] / 100 : 0;
+    const es = on ? this.cv.envScale[0] : 1;
+    voice.noteOn(velocity, toneShift, (1 + JITTER_DECAY * decayDraw) * es);
     voice.age = this.clock++;
     this.note = note;
   }
@@ -535,7 +553,7 @@ export class HatSynth {
       if (!a.active && !b.active) return;
       const j = offset + i;
       const bend = this.bendArray ? this.bendArray[j] : this.bend;
-      const ratio = Math.pow(2, (this.note + bend - HAT_ROOT_NOTE) / 12);
+      const ratio = Math.pow(2, (this.note + bend + this.tune - HAT_ROOT_NOTE) / 12);
       const source = Math.min(HAT_SOURCES.length - 1, Math.max(0, Math.round(at(p.source, j))));
       const noise = Math.min(1, Math.max(0, at(p.noise, j)));
       const lofi = Math.min(1, Math.max(0, at(p.lofi, j)));

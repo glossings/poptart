@@ -297,6 +297,14 @@ class DeviceController {
     this.sendMsg('/running', i32(on ? 1 : 0));
   }
 
+  /**
+   * character()'s voice half: the device's seed (characterSeed of its track and slot) and the
+   * drift, spread and tracking amounts. The seed goes as the same 32 bits, signed.
+   */
+  character(seed, drift, spread, tracking) {
+    this.sendMsg('/character', i32(seed >>> 0 | 0), f32(drift), f32(spread), f32(tracking));
+  }
+
   noteRoute(routed = false) {
     this.sendMsg('/noteRoute', i32(routed ? 1 : 0));
   }

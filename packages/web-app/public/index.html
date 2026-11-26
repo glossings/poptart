@@ -845,6 +845,19 @@
       <div id="envModFields" class="device-widgets"></div>
     </div>
 
+    <!-- The character() window: the song's character, as a device window's knobs - the voice
+         knobs and the output knobs - with the preset menu in the head. Every knob turned is
+         written into the character() call it was opened from. -->
+    <div id="characterPanel" class="preset-panel device-panel character-panel hidden">
+      <div class="preset-panel-head">
+        <span>character</span>
+        <span id="characterPreset"></span>
+        <span class="spacer"></span>
+        <button id="characterClose" class="small">✕</button>
+      </div>
+      <div id="characterSections" class="device-sections"></div>
+    </div>
+
     <!-- The color picker: opened from a .color() call's swatch or name, on the track it colors. A
          wheel of hue and saturation with the lightness beside it, the recent picks, and a palette
          worked out from the song's other tracks. A pick is written into that .color() call. -->

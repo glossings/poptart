@@ -20,12 +20,18 @@
 // the note is in tune at any setting. A voice is free once its burst is over and the string has
 // fallen silent.
 //
+// CHARACTER (dsp/character.mjs) treats each string as an oscillator: the wander, tolerance and
+// tracking move each one's tuning on its own. Tone takes the slot's cutoff tolerance, and Decay
+// and Release, the string's decay times, take its envelope tolerance. There is no free phase: a
+// burst of noise has none.
+//
 // Translated line for line into native/devices/own/pluck.cc for the desktop, and held to it by
 // native-device-parity.test.mjs. Everything is computed in double.
 
 import { defineDevice } from '../descriptor.mjs';
 import { at } from '../dsp/control.mjs';
 import { midiToHz } from '../dsp/voice.mjs';
+import { Character, CharacterVoice } from '../dsp/character.mjs';
 
 /** How far the Voices knob reaches, which is no most (see the Wavetable's VOICES_KNOB). */
 export const PLUCK_VOICES_KNOB = 128;
@@ -214,8 +220,10 @@ class PluckString {
 }
 
 class PluckVoice {
-  constructor(sampleRate) {
+  constructor(sampleRate, character, slot) {
     this.sampleRate = sampleRate;
+    this.character = character;
+    this.cv = new CharacterVoice(character, slot, 2);
     let size = 16;
     while (size < Math.ceil(sampleRate / LOWEST_HZ) + 8) size *= 2;
     this.left = new PluckString(size);
@@ -251,6 +259,7 @@ class PluckVoice {
   noteOn(note, velocity, seed, burstSamples) {
     // A string still ringing is plucked again where it is; a silent one starts clean.
     if (!this.sounding) this.reset();
+    if (this.character.on) this.cv.noteOn(note);
     this.note = note;
     this.velocity = velocity;
     this.releasing = false;
@@ -283,10 +292,22 @@ class PluckVoice {
     const detune = Math.max(0, at(p.detune, offset)) / 200;   // half the cents, in semitones
     const damping = at(p.damping, offset);
     const stretch = at(p.stretch, offset);
-    const seconds = this.releasing ? at(p.release, offset) : at(p.decay, offset);
-    tuneString(midiToHz(pitch - detune), sr, damping, stretch, seconds, this.left.tune);
-    tuneString(midiToHz(pitch + detune), sr, damping, stretch, seconds, this.right.tune);
-    const toneK = 1 - Math.exp((-2 * Math.PI * Math.min(sr * 0.45, Math.max(20, at(p.tone, offset)))) / sr);
+    // Character: each string's offset and the slot's tolerances, nothing while it is off.
+    const on = this.character.on;
+    const cv = this.cv;
+    let c1 = 0;
+    let c2 = 0;
+    if (on) {
+      cv.skip(count, pitch);
+      c1 = cv.cents[0] / 100;
+      c2 = cv.cents[1] / 100;
+    }
+    const ae = on ? cv.envScale[0] : 1;
+    const cut = on ? cv.cutoffRatio[0] : 1;
+    const seconds = (this.releasing ? at(p.release, offset) : at(p.decay, offset)) * ae;
+    tuneString(midiToHz(pitch - detune + c1), sr, damping, stretch, seconds, this.left.tune);
+    tuneString(midiToHz(pitch + detune + c2), sr, damping, stretch, seconds, this.right.tune);
+    const toneK = 1 - Math.exp((-2 * Math.PI * Math.min(sr * 0.45, Math.max(20, at(p.tone, offset) * cut))) / sr);
     const position = Math.min(0.5, Math.max(0, at(p.position, offset)));
     const comb = Math.round(position * this.left.tune.period);
     for (let i = 0; i < count; i++) {
@@ -322,7 +343,8 @@ class PluckVoice {
 export class PluckSynth {
   constructor(sampleRate) {
     this.sampleRate = sampleRate;
-    this.voices = Array.from({ length: 16 }, () => new PluckVoice(sampleRate));
+    this.character = new Character(sampleRate);
+    this.voices = Array.from({ length: 16 }, (_, i) => new PluckVoice(sampleRate, this.character, i));
     this.voiceCount = 8;
     this.clock = 0;
     this.seed = 1;
@@ -345,8 +367,11 @@ export class PluckSynth {
     }
     const count = at(s.values.voices, 0);
     if (Number.isFinite(count)) this.voiceCount = Math.max(1, Math.round(count));
-    while (this.voices.length < this.voiceCount) this.voices.push(new PluckVoice(this.sampleRate));
+    while (this.voices.length < this.voiceCount) this.voices.push(new PluckVoice(this.sampleRate, this.character, this.voices.length));
   }
+
+  /** character()'s voice half: the engine's seed for this device, and the three amounts. */
+  setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
 
   /** The track's bend in semitones. */
   setBend(bend) {

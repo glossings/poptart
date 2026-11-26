@@ -616,6 +616,13 @@ function ioDefs(o) {
   defs.push(new SynthDef('poptart_master', {}, () => {
     SendPeakRMS.kr(mainSum(o), 20, 3, '/poptart/masterLevel');
   }));
+  // character()'s finish: the main pair read back, through the Character device, and replaced.
+  if (o.nativeDevices) {
+    defs.push(new SynthDef('poptart_finish', { out: 0 }, (c) => {
+      const x = In.ar(c.out, 2);
+      ReplaceOut.ar(c.out, PoptartDevice.ar([x[0], x[1]], 2, 0, null, 'nslot'));
+    }));
+  }
   if (o.cueOffset != null) {
     defs.push(new SynthDef('poptart_headphones', { level: 1, mix: 0 }, (c) => {
       const main = mainSum(o);

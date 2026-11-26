@@ -47,6 +47,7 @@ let samplerctlMod = null; // samplerctl.mjs - the envelope panel's sampler-contr
 let grooveMod = null; // groove.mjs - the groove table's format, its presets and its slot arithmetic
 let lfoRateMod = null; // lfo-rate.mjs - a patterned LFO rate's phase count, for the shape panel's playhead
 let envctlMod = null; // envctl.mjs - the env() editor's reads and code edits
+let characterMod = null; // character.mjs - character()'s knobs, presets, and its window's reads and code edits
 let unitsMod = null; // units.mjs - a device control's value written the way its .param() writes it
 // Resolves once pattern-core is loaded (or failed) - the startup prebake waits on it so a
 // top-level noteToMidi()/etc. call in the prebake never races the import.
@@ -69,9 +70,11 @@ const coreReady = Promise.all([
   import('/pattern-core/envctl.mjs'),
   import('/pattern-core/units.mjs'),
   import('/osc-engine/slice-grid-core.mjs'),
+  import('/pattern-core/character.mjs'),
 ])
-  .then(([m, l, s, pr, nt, mx, rc, ar, hm, ro, sl, gr, sc, gv, lr, ec, un, sg]) => {
+  .then(([m, l, s, pr, nt, mx, rc, ar, hm, ro, sl, gr, sc, gv, lr, ec, un, sg, ch]) => {
     envctlMod = ec;
+    characterMod = ch;
     unitsMod = un;
     sliceGridMod = sg;
     grooveMod = gv;
@@ -99,6 +102,7 @@ const coreReady = Promise.all([
     initSlicePanel();
     initEnvelopePanel();
     initEnvModPanel();
+    initCharacterPanel();
     initColorPanel();
     initGroovePanel();
     initWidgetHandles(); // double-click a call's name to open its editor (needs all of the above)
@@ -3816,6 +3820,14 @@ function poptartHint(editor) {
   m = before.match(/(?<![\w$])\.?(?:setscale|scale)\s*\(\s*["']([^"']*)$/);
   if (m) return scaleNameHints(cur, m[1]);
 
+  // Inside the preset string of character(" → its presets.
+  m = before.match(/(?<![\w$.])character\s*\(\s*["']([^"']*)$/);
+  if (m && characterMod) {
+    const typed = m[1].toLowerCase();
+    const list = characterMod.CHARACTER_PRESET_NAMES.filter((n) => n.startsWith(typed));
+    return { list, from: CodeMirror.Pos(cur.line, cur.ch - m[1].length), to: cur };
+  }
+
   // Inside the device string of midicc(" or midikeys(" → connected MIDI device names.
   m = before.match(/\b(?:midicc|midikeys)\s*\(\s*["']([^"']*)$/);
   if (m) return midiDeviceHints(cur, m[1]);
@@ -4165,7 +4177,7 @@ function attachWidgetHandles(editor) {
 // move, and parsing the buffer to discover the pointer is over `const` would be work for nothing.
 // The envelope panel's own words are asked separately, off the set the panel already keeps.
 const CALL_HANDLE_WORDS = new Set(['_arrange', 'auto', 'lfo', 'env', 'grainshape', 'pianoroll', 'preset',
-  'sp', 'slice', 'slices', 'record', 'synth', 'fx', 'color']);
+  'sp', 'slice', 'slices', 'record', 'synth', 'fx', 'color', 'character']);
 
 let handleMark = null; // the underline currently drawn, in whichever pane the pointer is over
 let handleMarkKey = null; // the name it was computed for, so a jiggle within it doesn't reparse
@@ -4206,6 +4218,7 @@ function isWidgetHandleAt(editor, code, idx) {
   if (arrangeMod && (findArrangeCallAt(code, idx)?.onName || findAutoCallAt(code, idx)?.onName)) return true;
   if (shapeMod && findLfoCallAt(code, idx)?.onName) return true;
   if (envctlMod?.findEnvCallAt(code, idx)?.onName) return true;
+  if (characterMod?.findCharacterCallAt(code, idx)?.onName) return true;
   if (pianorollMod && findPianorollCallAt(code, idx)?.onName) return true;
   if (findPresetCallAt(code, idx)?.onName) return true;
   if (findSpCallAt(code, idx)?.onName) return true;
@@ -4275,6 +4288,12 @@ function openWidgetAt(code, idx, ed = cm) {
   const envCall = envctlMod?.findEnvCallAt(code, idx);
   if (envCall?.onName) {
     openEnvModEditor(envCall, ed);
+    return true;
+  }
+  // character(...) - the song's character: its knobs and its preset, written back into the call.
+  const characterCall = characterMod?.findCharacterCallAt(code, idx);
+  if (characterCall?.onName) {
+    openCharacterEditor(characterCall, ed);
     return true;
   }
   // .color(...) - the color picker, on the track the call colors (see openColorPicker).
@@ -29685,6 +29704,290 @@ function initEnvModPanel() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The character() window - the song's character, as a device window's knobs and a preset menu.
+//
+// Double-clicking `character` opens it on that call: the voice knobs and the output knobs, each
+// group a section the way a device window lays its sections out, and the preset menu in the head.
+// A knob turned is written into the call as it moves - into its `{ ... }`, or as a new one after
+// the preset (see pattern-core's characterCallEdits) - and the deck re-evaluates a moment later,
+// which is what the env() editor does. A knob written as anything but a number is shown and never
+// turned, the way a driven device control is not.
+// ---------------------------------------------------------------------------------------------
+
+const characterPanel = document.getElementById('characterPanel');
+const characterSectionsEl = document.getElementById('characterSections');
+const characterPresetEl = document.getElementById('characterPreset');
+const CHARACTER_LIVE_MS = 120;
+const CHARACTER_EVAL_DEBOUNCE_MS = 150;
+const CHARACTER_GROUPS = [['voice', 'voice'], ['output', 'output']];
+
+// { at, read, draft, setters, liveTimer, liveWritten } - the call on screen; `at` a bookmark on its
+// name, `read` what the code says (readCharacterCall), `draft` what a gesture in progress moved.
+let characterState = null;
+let characterCM = cm; // the deck the call is in
+let characterWriting = false; // our own write is landing: the code is not changing under the window
+const characterEvalSoon = { timer: null, ed: null };
+
+/** A knob's label: its key in Title Case. */
+const characterLabel = (key) => key[0].toUpperCase() + key.slice(1);
+
+/** Where a value sits on its knob's travel, 0..1 - a frequency on a log scale. */
+function characterPosition(knob, value) {
+  const v = Math.min(knob.max, Math.max(knob.min, value));
+  if (knob.scale === 'log') return Math.log(v / knob.min) / Math.log(knob.max / knob.min);
+  return (v - knob.min) / (knob.max - knob.min);
+}
+
+/** The value at a position on a knob's travel, rounded to what the window prints. */
+function characterValueAt(knob, position) {
+  const t = Math.min(1, Math.max(0, position));
+  const v = knob.scale === 'log' ? knob.min * Math.pow(knob.max / knob.min, t) : knob.min + (knob.max - knob.min) * t;
+  const k = Math.pow(10, knob.decimals);
+  return Math.round(v * k) / k;
+}
+
+/** What a knob's readout prints: its value and unit, or "off" at its off value. */
+function characterText(knob, value) {
+  if (value === knob.off && knob.key !== 'bump') return 'off';
+  return `${value.toFixed(knob.decimals)}${knob.unit ? ` ${knob.unit}` : ''}`;
+}
+
+/** The widest a knob's readout can print, so the readouts hold still as they change. */
+function characterWidest(knob) {
+  return Math.max(3, characterText(knob, knob.min === knob.off ? knob.max : knob.min).length,
+    characterText(knob, knob.max === knob.off ? knob.min : knob.max).length);
+}
+
+/** The call the window is on, found again from its bookmark - null once it has gone. */
+function characterCall() {
+  const pos = characterState?.at.find();
+  if (!pos) return null;
+  const code = characterCM.getValue();
+  const idx = characterCM.indexFromPos(pos);
+  const call = characterMod.findCharacterCallAt(code, idx);
+  return call && call.start === idx ? { call, code } : null;
+}
+
+/** Re-reads the call from the code. False (and the window closed) once it is no longer there. */
+function characterRead() {
+  const found = characterCall();
+  if (!found) {
+    closeCharacterEditor();
+    return false;
+  }
+  characterState.read = characterMod.readCharacterCall(found.code, found.call);
+  return true;
+}
+
+/** Every knob as a number: the gesture in progress over what the code says. */
+function characterValues() {
+  return { ...characterState.read.values, ...(characterState.draft ?? {}) };
+}
+
+/** What a knob is written as when the window may not turn it, else null. */
+function characterFixedText(key) {
+  const { fields, opaque, args } = characterState.read;
+  if (opaque) return args.map((a) => a.text).join(', ');
+  const f = fields[key];
+  return f && !f.literal ? f.text : null;
+}
+
+// `ed` is the deck the call is in; opened from the other deck, the window moves across.
+function openCharacterEditor(call, ed = cm) {
+  if (characterState && characterCM === ed && characterCall()?.call.start === call.start) {
+    bringPanelToFront(characterPanel);
+    return;
+  }
+  if (characterState) closeCharacterEditor();
+  characterCM = ed;
+  characterState = {
+    at: ed.setBookmark(ed.posFromIndex(call.start), { insertLeft: true }),
+    read: null,
+    draft: null,
+    setters: {},
+    liveTimer: null,
+    liveWritten: false,
+  };
+  if (!characterRead()) return;
+  characterBuild();
+  characterPanel.classList.remove('hidden');
+  bringPanelToFront(characterPanel);
+}
+
+function closeCharacterEditor() {
+  if (!characterState) return;
+  characterState.at.clear();
+  clearTimeout(characterState.liveTimer);
+  characterState = null;
+  characterPanel.classList.add('hidden');
+  characterSectionsEl.replaceChildren();
+}
+
+/** The preset menu and the knobs, from scratch - on opening, and when the code changes under them. */
+function characterBuild() {
+  const st = characterState;
+  st.setters = {};
+  const { preset, opaque } = st.read;
+  const select = document.createElement('select');
+  for (const name of ['none', ...characterMod.CHARACTER_PRESET_NAMES]) {
+    const option = document.createElement('option');
+    option.value = name;
+    option.textContent = name;
+    select.appendChild(option);
+  }
+  if (preset && !characterMod.CHARACTER_PRESETS[preset.name]) {
+    const option = document.createElement('option');
+    option.value = preset.name;
+    option.textContent = preset.name;
+    select.appendChild(option);
+  }
+  select.value = preset ? preset.name : 'none';
+  select.disabled = opaque;
+  select.onchange = () => characterSetPreset(select.value === 'none' ? null : select.value);
+  characterPresetEl.replaceChildren(select);
+
+  // One row a group: the voice knobs, then the output knobs under them.
+  const rows = [];
+  for (const [group, title] of CHARACTER_GROUPS) {
+    const row = document.createElement('div');
+    row.className = 'device-row';
+    rows.push(row);
+    const section = document.createElement('div');
+    section.className = 'device-section';
+    const head = document.createElement('div');
+    head.className = 'device-section-head';
+    head.textContent = title;
+    const widgets = document.createElement('div');
+    widgets.className = 'device-widgets';
+    for (const knob of characterMod.CHARACTER_KNOBS.filter((k) => k.group === group)) widgets.appendChild(characterKnobCell(knob));
+    section.append(head, widgets);
+    row.appendChild(section);
+  }
+  characterSectionsEl.replaceChildren(...rows);
+}
+
+/** One knob: the device window's cell - its name, the knob, the value under it. */
+function characterKnobCell(knob) {
+  const st = characterState;
+  const fixed = characterFixedText(knob.key);
+  const cell = document.createElement('div');
+  cell.className = 'device-widget';
+  const name = document.createElement('div');
+  name.className = 'device-widget-name';
+  name.textContent = characterLabel(knob.key);
+  const readout = document.createElement('div');
+  readout.className = 'device-widget-value';
+  const widest = characterWidest(knob);
+  readout.style.minWidth = `${widest}ch`;
+  const value = characterValues()[knob.key];
+  const off = characterPosition(knob, knob.off);
+  let control;
+  if (fixed != null) {
+    cell.classList.add('driven');
+    cell.title = `${knob.key}: ${fixed}`;
+    control = deviceKnob({ position: characterPosition(knob, value), modulatedBy: 'code' }, {});
+    readout.textContent = readoutPad(fixed, widest);
+  } else {
+    const show = (v) => { readout.textContent = readoutPad(characterText(knob, v), widest); };
+    show(value);
+    control = deviceKnob({ position: characterPosition(knob, value), defaultPosition: off }, {
+      onDrag: (pos) => { const v = characterValueAt(knob, pos); show(v); characterPreview({ [knob.key]: v }); },
+      onCommit: (pos) => { const v = characterValueAt(knob, pos); show(v); characterCommit({ [knob.key]: v }); },
+      register: (fn) => {
+        st.setters[knob.key] = (v) => { fn(characterPosition(knob, v)); show(v); };
+      },
+    });
+  }
+  cell.append(name, control, readout);
+  return cell;
+}
+
+/** A gesture in progress: written into the call as it moves, and heard while the hand is on it. */
+function characterPreview(set) {
+  const st = characterState;
+  if (!st) return;
+  st.draft = { ...(st.draft ?? {}), ...set };
+  const found = characterCall();
+  if (!found) return;
+  const { edits } = characterMod.characterCallEdits(found.code, found.call, { set: st.draft });
+  if (!edits.length) return;
+  characterWriting = true;
+  try {
+    // One undo step for the whole gesture: the moves merge under one origin.
+    characterCM.operation(() => {
+      for (const e of edits) characterCM.replaceRange(e.text, characterCM.posFromIndex(e.from), characterCM.posFromIndex(e.to), '+character');
+    });
+  } finally {
+    characterWriting = false;
+  }
+  st.liveWritten = true;
+  if (st.liveTimer) return;
+  st.liveTimer = setTimeout(() => {
+    st.liveTimer = null;
+    evalEditor(characterCM);
+  }, CHARACTER_LIVE_MS);
+}
+
+/** Writes `change` ({ set } and/or { preset }) into the call, then hears it. */
+function characterApply(change) {
+  const found = characterCall();
+  if (!found) {
+    closeCharacterEditor();
+    return false;
+  }
+  let edits;
+  try {
+    ({ edits } = characterMod.characterCallEdits(found.code, found.call, change));
+  } catch (e) {
+    logLine(e.message ?? String(e), true);
+    return false;
+  }
+  characterWriting = true;
+  try {
+    characterCM.operation(() => {
+      for (const e of edits) characterCM.replaceRange(e.text, characterCM.posFromIndex(e.from), characterCM.posFromIndex(e.to));
+    });
+  } finally {
+    characterWriting = false; // never leave it latched: the window would stop following the code
+  }
+  const live = characterState.liveWritten;
+  characterState.draft = null;
+  characterState.liveWritten = false;
+  if (!characterRead()) return false;
+  if (edits.length || live) deckEvalSoon(characterEvalSoon, characterCM, CHARACTER_EVAL_DEBOUNCE_MS);
+  return true;
+}
+
+/** A finished gesture: into the call, then heard. */
+function characterCommit(set) {
+  if (!characterApply({ set })) return;
+  const values = characterValues();
+  for (const [key, paint] of Object.entries(characterState.setters)) paint(values[key]);
+}
+
+/** The preset menu: the call's preset rewritten (null takes it out), and the window redrawn. */
+function characterSetPreset(name) {
+  if (characterApply({ preset: name })) characterBuild();
+}
+
+// The code moved under the window - a typed edit, an undo - so the window follows it. Not
+// mid-gesture: the hand is the source of truth until it lets go.
+function characterSyncFromCode() {
+  if (!characterState || characterWriting || characterState.draft) return;
+  if (!characterRead()) return;
+  characterBuild();
+}
+
+function initCharacterPanel() {
+  document.getElementById('characterClose').addEventListener('click', () => closeCharacterEditor());
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && characterState) closeCharacterEditor();
+  });
+  // Either deck's edits, but only those to the buffer the call is in.
+  onEveryDeck((ed) => ed.on('change', () => { if (ed === characterCM) characterSyncFromCode(); }));
+}
+
+// ---------------------------------------------------------------------------------------------
 // The color picker - a track's `.color()`, picked rather than typed.
 //
 // Every `.color(...)` in a livecode deck wears a swatch before its name, in the color the track is
@@ -33233,6 +33536,7 @@ function closePanelsOn(ed) {
   if (sliceState && sliceCM === ed) closeSlicePanel();
   if (envState && envCM === ed) closeEnvelopePanel();
   if (envModState && envModCM === ed) closeEnvModEditor();
+  if (characterState && characterCM === ed) closeCharacterEditor();
   if (colorState && colorState.ed === ed) closeColorPicker();
   if (recordState && recCM === ed) closeRecordPanel();
 }

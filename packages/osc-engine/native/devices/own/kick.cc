@@ -6,9 +6,13 @@
 // (see own/pd-own.h). A drawn Pitch Env or Amp Env curve reaches it through the host's /shape
 // command (pd_shape), sampled by the engine exactly as the browser's engine samples it, and a
 // Click Sample through pd_sample, summed to one channel by the host.
+//
+// CHARACTER is own/dsp/character.h, applied as kick.mjs says: spread alone, on the whole pitch and
+// on Decay, one slot for both hits.
 
 #include "own/pd-own.h"
 #include "own/dsp/adsr.h"
+#include "own/dsp/character.h"
 #include "pd-own-ids.h"
 
 namespace pd_Kick {
@@ -158,6 +162,7 @@ struct Voice {
   double spos = 0, sstep = 1;
   double floorHz = 0;
   double hx1 = 0, hx2 = 0, hy1 = 0, hy2 = 0;
+  double tune = 0, decayScale = 1;
 
   void init(double sr) { sampleRate = sr; sweep.init(sr); reset(); age = 0; }
 
@@ -177,6 +182,8 @@ struct Voice {
     spos = 0; sstep = 1;
     floorHz = 0;
     hx1 = 0; hx2 = 0; hy1 = 0; hy2 = 0;
+    tune = 0;
+    decayScale = 1;
   }
 
   void noteOn(double nn, double vel, unsigned int seed, double clickMs, const Drawn* pt, const Drawn* at,
@@ -245,14 +252,14 @@ struct Voice {
 
       double hz;
       if (pitchTable) {
-        hz = kickPitchHz(drawnPitchAt(pitchTable->table, pitchTable->length, kickDrawX(nd / sr, span), noteY)) * std::pow(2.0, bend / 12);
+        hz = kickPitchHz(drawnPitchAt(pitchTable->table, pitchTable->length, kickDrawX(nd / sr, span), noteY)) * std::pow(2.0, (bend + tune) / 12);
       } else {
         const double st = clamp(c.ctl(ids::sweep, i), 0.0, kSweepMaxSt) * sweepScale;
-        hz = kickSweptHz(midiToHz(kTailNote + bend), st, sweep.next(nd));
+        hz = kickSweptHz(midiToHz(kTailNote + bend + tune), st, sweep.next(nd));
       }
       hz = std::fmin(0.49 * sr, hz);
 
-      const double decay = std::fmax(1e-3, c.ctl(ids::decay, i));
+      const double decay = std::fmax(1e-3, c.ctl(ids::decay, i)) * decayScale;
       double level;
       if (ampTable) {
         const double x = nd / (decay * sr);
@@ -363,6 +370,8 @@ struct Voice {
 
 struct Device : Base {
   Voice voices[2];
+  Character character;
+  CharacterVoice<1> cv;
   /** The drawn curves, by option slot: Pitch Env's and Amp Env's, each numbered on its own. */
   Pool<Drawn> pitchShapes;
   Pool<Drawn> ampShapes;
@@ -380,6 +389,9 @@ struct Device : Base {
   void pd_init(double sr) {
     sampleRate = sr;
     for (auto& v : voices) v.init(sr);
+    character = Character();
+    character.init(sr);
+    cv.bind(&character, 0);
     pitchShapes.reserve(kFirstShapeSlots, [](Drawn&) {});
     ampShapes.reserve(kFirstShapeSlots, [](Drawn&) {});
     samples.reserve(kFirstSampleSlots, [](Sample&) {});
@@ -400,6 +412,11 @@ struct Device : Base {
       eventCount = 0;
       for (auto& v : voices) v.chokeOff();
     }
+  }
+
+  /** character()'s voice half (kick.mjs's setCharacter). */
+  void pd_character(unsigned int seed, double drift, double spread, double tracking) {
+    character.set(seed, drift, spread, tracking);
   }
 
   void pd_bend(float semitones) { bend = isPlayable(semitones) ? semitones : 0.0; }
@@ -464,6 +481,11 @@ struct Device : Base {
     seed = static_cast<unsigned int>(seed * 1664525u + 1013904223u);
     voice->noteOn(note, velocity, seed, p[ids::clicklength], drawn(ids::pitchenv, pitchShapes), drawn(ids::ampenv, ampShapes),
                   clickFile(), p[ids::sweep], p[ids::length]);
+    if (character.on) {
+      cv.noteOn(note);
+      voice->tune = cv.spreadCents[0] / 100;
+      voice->decayScale = cv.envScale[0];
+    }
     voice->age = clock++;
     lastNote = note;
     played = true;

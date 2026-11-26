@@ -514,7 +514,26 @@ function shippedPresets(opts) {
   return out;
 }
 
+/**
+ * character()'s settings as '/poptart/character' carries them: whether the finish is on (any of
+ * the Character device's controls off its default), the three voice keys, then the device's control
+ * positions in its own order, then its controls as deviceParamArgs gives them (for the controller
+ * to open it with). With no Character device in this build the finish is off and has no controls.
+ */
+function characterArgs(device, settings) {
+  const num = (k) => (Number.isFinite(Number(settings?.[k])) ? Math.min(4, Math.max(0, Number(settings[k]))) : 0);
+  const voice = [num('drift'), num('spread'), num('tracking')];
+  if (!device) return [0, ...voice, 0];
+  const positions = device.params.map((p) => {
+    const v = Number(settings?.[p.id]);
+    return normalize(p, Number.isFinite(v) ? v : p.default);
+  });
+  const on = positions.some((t, i) => t !== normalize(device.params[i], device.params[i].default));
+  return [on ? 1 : 0, ...voice, positions.length, ...positions, ...deviceParamArgs(device)];
+}
+
 module.exports = {
+  characterArgs,
   isStepped,
   shippedPresets,
   internalDevice,

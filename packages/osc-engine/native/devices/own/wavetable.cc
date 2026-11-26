@@ -15,9 +15,13 @@
 // through the work calls (pd-device.h): the browser does the same work on its main thread before
 // it posts the pyramid. Until the table is built its slot plays the first table, which is what
 // the browser plays before a table has arrived.
+//
+// CHARACTER is own/dsp/character.h, applied as wavetable.mjs says: every unison copy of both
+// oscillators and the sub an oscillator of its own, and the amplitude envelope's tolerance.
 
 #include "own/pd-own.h"
 #include "own/dsp/adsr.h"
+#include "own/dsp/character.h"
 #include "own/dsp/oscillator.h"
 #include "own/dsp/tables.h"
 #include "own/dsp/warp.h"
@@ -35,6 +39,10 @@ using namespace pd_own;
  */
 constexpr int kFirstVoices = 16;
 constexpr int kFirstTableSlots = 64;
+/** Character's oscillators in a voice: osc 1's unison copies, then osc 2's, then the sub. */
+constexpr int kCharacterOsc2 = kMaxUnison;
+constexpr int kCharacterSub = kMaxUnison * 2;
+constexpr int kCharacterOscillators = kMaxUnison * 2 + 1;
 
 /** A small deterministic noise source, so a patch with noise in it still renders reproducibly. */
 struct Noise {
@@ -107,9 +115,13 @@ struct Voice {
   // Scratch: the oscillators add into these and the level reads them.
   float bufL[kBlock] = { 0 };
   float bufR[kBlock] = { 0 };
+  const Character* character = nullptr;
+  CharacterVoice<kCharacterOscillators> cv;
 
-  void init(double sr) {
+  void init(double sr, const Character* c, int slot) {
     sampleRate = sr;
+    character = c;
+    cv.bind(c, slot);
     osc1.init(sr);
     osc2.init(sr);
     sub.init(sr);
@@ -137,6 +149,21 @@ struct Voice {
     osc2.start(seed ^ 0x9e3779b9u);
     sub.start(seed ^ 0x85ebca6bu);
     noise.seed(seed ^ 0xc2b2ae35u);
+
+    // Character: every note restarts the oscillators, so every note is a fresh start for it too.
+    // Each copy runs free from 150 Hz up (at its oscillator's octave); below, it starts where
+    // the unison spread above put it.
+    if (character->on) {
+      cv.noteOn(n);
+      const double hz1 = targetHz * std::pow(2.0, p.osc1Octave);
+      const double hz2 = targetHz * std::pow(2.0, p.osc2Octave);
+      const double hzSub = targetHz * std::pow(2.0, p.subOctave);
+      for (int v = 0; v < kMaxUnison; ++v) {
+        osc1.phases[v] = cv.phase(v, hz1, osc1.phases[v]);
+        osc2.phases[v] = cv.phase(kCharacterOsc2 + v, hz2, osc2.phases[v]);
+      }
+      sub.phases[0] = cv.phase(kCharacterSub, hzSub, sub.phases[0]);
+    }
 
     // A voice taken while it is still sounding keeps its envelope level: clearing it is a click
     // on the steal, and a steal is the one place clicks hide.
@@ -217,6 +244,20 @@ struct Voice {
     }
     const double baseHz = p.bend ? currentHz * std::pow(2.0, p.bend / 12.0) : currentHz;
 
+    // Character: every copy's offset for this call, as a ratio on its frequency.
+    const bool on = character->on;
+    if (on) {
+      cv.skip(count, 69 + 12 * std::log2(currentHz / 440) + p.bend);
+      for (int v = 0; v < kMaxUnison; ++v) {
+        osc1.characterRatios[v] = std::pow(2.0, cv.cents[v] / 1200);
+        osc2.characterRatios[v] = std::pow(2.0, cv.cents[kCharacterOsc2 + v] / 1200);
+      }
+      sub.characterRatios[0] = std::pow(2.0, cv.cents[kCharacterSub] / 1200);
+    }
+    osc1.characterOn = on;
+    osc2.characterOn = on;
+    sub.characterOn = on;
+
     aim(osc1, baseHz, p.osc1Octave, p.osc1Level, p.osc1Phase, p.osc1Semis, p.osc1Cents,
         p.osc1Position, p.osc1Warp, p.osc1WarpMode, p.osc1Unison, p.osc1Detune, p.osc1Pan);
     aim(osc2, baseHz, p.osc2Octave, p.osc2Level, p.osc2Phase, p.osc2Semis, p.osc2Cents,
@@ -278,7 +319,8 @@ struct Voice {
       }
     }
 
-    ampEnv.setStages(p.ampAttack, p.ampDecay, p.ampSustain, p.ampRelease,
+    const double ae = on ? cv.envScale[0] : 1;
+    ampEnv.setStages(p.ampAttack * ae, p.ampDecay * ae, p.ampSustain, p.ampRelease * ae,
                      p.envAttackCurve, p.envDecayCurve, p.envReleaseCurve, p.envScale);
 
     for (int i = 0; i < count; ++i) {
@@ -292,6 +334,7 @@ struct Voice {
 struct Device : Base {
   VoiceParams params;
   Pool<Voice> voices;
+  Character character;
   int voiceCount = 8;
   unsigned claimSerial = 0;
   long long clock = 0;       // bumped per note, so "oldest" has a meaning
@@ -329,7 +372,10 @@ struct Device : Base {
     subTable();
     voices.reserve(kFirstVoices, [](Voice&) {});
     slots.reserve(kFirstTableSlots, [](Slot&) {});
-    for (auto& v : voices) v.init(sr);
+    character = Character();
+    character.init(sr);
+    int slot = 0;
+    for (auto& v : voices) v.init(sr, &character, slot++);
     params = VoiceParams();
     voiceCount = 8;
     clock = 0;
@@ -398,7 +444,9 @@ struct Device : Base {
 
   void pd_work() {
     const double sr = sampleRate;
-    voices.build([sr](Voice& v) { v.init(sr); });
+    const Character* c = &character;
+    int slot = voices.size();
+    voices.build([sr, c, &slot](Voice& v) { v.init(sr, c, slot++); });
     slots.build([](Slot&) {});
     for (Slot& one : slots) {
       if (!one.request.mono) continue;
@@ -422,6 +470,11 @@ struct Device : Base {
         if (v.osc2.table == one.retired) v.osc2.setTable(one.loaded);
       }
     }
+  }
+
+  /** character()'s voice half (wavetable.mjs's setCharacter). */
+  void pd_character(unsigned int seed, double drift, double spread, double tracking) {
+    character.set(seed, drift, spread, tracking);
   }
 
   void pd_work_release() {

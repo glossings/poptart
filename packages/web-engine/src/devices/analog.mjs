@@ -13,6 +13,11 @@
 // quite agree: a smoothed random walk a voice keeps from note to note, seeded, so a render plays
 // the same twice and on both engines.
 //
+// CHARACTER (dsp/character.mjs) adds to that, on top of the Drift knob: both oscillators' own
+// wander, tolerance and tracking, the filter's cutoff tolerance, and both envelopes' (amp, then
+// filter). With it on the oscillators run free from 150 Hz up, and below that a note starts both
+// at the beginning of their cycle, so a bass note hits the same way every time.
+//
 // ONE FILTER PER VOICE, which is the exception to the synths being filterless (see
 // dsp/voice.mjs): a chain filter is shared by every voice and follows one envelope, and an
 // envelope per note is the sound of this instrument. Cutoff moves with the note (Key Track, from
@@ -40,6 +45,7 @@ import { BlepLine } from '../dsp/blep.mjs';
 import { ANALOG_MORPHING } from '../dsp/analog.mjs';
 import { DRIVEN_MODES, FILTER_MODES, MultiFilter } from '../dsp/filters.mjs';
 import { midiToHz } from '../dsp/voice.mjs';
+import { Character, CharacterVoice } from '../dsp/character.mjs';
 
 /** The oscillator shapes, in the order the controls list them. */
 export const ANALOG_SHAPES = Object.freeze(['saw', 'square', 'triangle', 'sine']);
@@ -355,8 +361,10 @@ function analogTravel(line, shape, w, gain, from, to, dt, agoEnd) {
 }
 
 class AnalogVoice {
-  constructor(sampleRate) {
+  constructor(sampleRate, character, slot) {
     this.sampleRate = sampleRate;
+    this.character = character;
+    this.cv = new CharacterVoice(character, slot, 2);
     this.line = new BlepLine();
     this.filter = new MultiFilter(sampleRate);
     this.ampEnv = new Adsr(sampleRate);
@@ -388,7 +396,8 @@ class AnalogVoice {
    * from where it is, so a steal does not click.
    */
   noteOn(note, velocity, seed, glideFrom) {
-    if (!this.ampEnv.active) {
+    const wasIdle = !this.ampEnv.active;
+    if (wasIdle) {
       this.line.reset();
       this.filter.reset();
       this.random.seed(seed);
@@ -401,6 +410,14 @@ class AnalogVoice {
       this.drift1To = this.drift1;
       this.drift2To = this.drift2;
       this.driftLeft = 0;
+    }
+    if (this.character.on) {
+      this.cv.noteOn(note);
+      if (wasIdle) {
+        const hz = midiToHz(note);
+        this.phase1 = this.cv.phase(0, hz, 0);
+        this.phase2 = this.cv.phase(1, hz, 0);
+      }
     }
     this.note = note;
     this.velocity = velocity;
@@ -446,8 +463,14 @@ class AnalogVoice {
     const glideK = s.glideK;
     const driftK = s.driftK;
     const velocity = this.velocity;
-    this.ampEnv.setStages(s.attack, s.decay, s.sustain, s.release, s.acurve, s.dcurve, s.rcurve);
-    this.filterEnv.setStages(s.fattack, s.fdecay, s.fsustain, s.frelease, s.facurve, s.fdcurve, s.frcurve);
+    // Character: the slot's tolerances, all ones while it is off.
+    const on = this.character.on;
+    const cv = this.cv;
+    const ae = on ? cv.envScale[0] : 1;
+    const fe = on ? cv.envScale[1] : 1;
+    const cut = on ? cv.cutoffRatio[0] : 1;
+    this.ampEnv.setStages(s.attack * ae, s.decay * ae, s.sustain, s.release * ae, s.acurve, s.dcurve, s.rcurve);
+    this.filterEnv.setStages(s.fattack * fe, s.fdecay * fe, s.fsustain, s.frelease * fe, s.facurve, s.fdcurve, s.frcurve);
     let y = 0;
 
     for (let i = 0; i < count; i++) {
@@ -467,9 +490,16 @@ class AnalogVoice {
       this.drift1 += (this.drift1To - this.drift1) * driftK;
       this.drift2 += (this.drift2To - this.drift2) * driftK;
       const wander = (at(p.drift, j) * ANALOG_DRIFT_CENTS) / 100;
-      const dt1 = Math.min(ANALOG_TOP, midiToHz(note + wander * this.drift1) / sr);
+      let c1 = 0;
+      let c2 = 0;
+      if (on) {
+        cv.tick(note);
+        c1 = cv.cents[0] / 100;
+        c2 = cv.cents[1] / 100;
+      }
+      const dt1 = Math.min(ANALOG_TOP, midiToHz(note + wander * this.drift1 + c1) / sr);
       const tune2 = at(p['osc2.semi'], j) + at(p['osc2.detune'], j) / 100;
-      const dt2 = Math.min(ANALOG_TOP, midiToHz(note + tune2 + wander * this.drift2) / sr);
+      const dt2 = Math.min(ANALOG_TOP, midiToHz(note + tune2 + wander * this.drift2 + c2) / sr);
       const w1 = Math.min(1 - ANALOG_MIN_WIDTH, Math.max(ANALOG_MIN_WIDTH, at(p['osc1.width'], j)));
       const w2 = Math.min(1 - ANALOG_MIN_WIDTH, Math.max(ANALOG_MIN_WIDTH, at(p['osc2.width'], j)));
       const mix = analogClamp01(at(p.mix, j));
@@ -506,7 +536,7 @@ class AnalogVoice {
       const semis = at(p.keytrack, j) * (note - ANALOG_TRACK_NOTE) + amount * fenv;
       filter.drive = at(p.drive, j);
       filter.morph = at(p.morph, j);
-      filter.setCutoff(at(p.cutoff, j) * Math.pow(2, semis / 12), at(p.resonance, j), mode);
+      filter.setCutoff(at(p.cutoff, j) * cut * Math.pow(2, semis / 12), at(p.resonance, j), mode);
       y = filter.next(x, mode);
 
       const out = y * this.ampEnv.next() * velocity * at(p.level, j) * ANALOG_VOICE_GAIN;
@@ -529,7 +559,8 @@ const analogEndOf = (v) => (typeof v === 'number' ? v : v[v.length - 1]);
 export class AnalogSynth {
   constructor(sampleRate) {
     this.sampleRate = sampleRate;
-    this.voices = Array.from({ length: 16 }, () => new AnalogVoice(sampleRate)); // as the Wavetable's
+    this.character = new Character(sampleRate);
+    this.voices = Array.from({ length: 16 }, (_, i) => new AnalogVoice(sampleRate, this.character, i)); // as the Wavetable's
     this.voiceCount = 8;
     this.clock = 0;
     this.seed = 1;
@@ -564,8 +595,11 @@ export class AnalogSynth {
       if ((next === 1) !== (this.voiceCount === 1)) this.held.length = 0;
       this.voiceCount = next;
     }
-    while (this.voices.length < this.voiceCount) this.voices.push(new AnalogVoice(this.sampleRate));
+    while (this.voices.length < this.voiceCount) this.voices.push(new AnalogVoice(this.sampleRate, this.character, this.voices.length));
   }
+
+  /** character()'s voice half: the engine's seed for this device, and the three amounts. */
+  setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
 
   /** The track's bend in semitones: a number while it is still, a block of values while it moves. */
   setBend(bend) {

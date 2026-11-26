@@ -291,6 +291,15 @@ var masterSynth;
 // cue/main mix it plays at (see \poptart_headphones and '/poptart/headphones'). Unity and cue
 // only until Node says otherwise - what the cue pair always played before there were knobs.
 var headphoneSynth, headphoneLevel = 1, headphoneMix = 0;
+// character(): one Event, since this function's variables are at the interpreter's limit.
+//   synth, ctl, open   the finish - the engine's own Character device on the main output pair, after
+//                      every track and ahead of the recorder taps and the meters (see
+//                      \poptart_finish and '/poptart/character') - while any of its controls is on
+//   positions          what it was last asked to be set to, for a device still opening
+//   voice              character()'s voice keys, (drift:, spread:, tracking:), 0..4
+//   setVoice           takes the voice keys and tells every open native device (see
+//                      '/poptart/character'); tell tells one, as it opens; seed is its seed
+var character = (open: false, voice: (drift: 0, spread: 0, tracking: 0));
 // makeBundle with a timestamp only when there is real lead - see the definition by the events
 // section.
 var bundleNow;
@@ -3283,6 +3292,16 @@ server.waitForBoot {
         };
         SendPeakRMS.kr(sum, 20, 3, '/poptart/masterLevel');
     }).add;
+    // character()'s finish (native/devices/own/character.cc): the main output pair, read back
+    // after every track has written it, through the Character device and REPLACED with the
+    // result. Made only while character() turns one of its output knobs on (see
+    // '/poptart/character'), so a song without one never passes through it.
+    \PoptartDevice.asClass !? {
+        SynthDef(\poptart_finish, { |out = 0|
+            var x = In.ar(out, 2);
+            ReplaceOut.ar(out, \PoptartDevice.asClass.ar([x[0], x[1]], 2, 0, nil, \nslot));
+        }).add;
+    };
     // The headphones: what the cue pair finally plays. Every track with its cue (or monitor) on
     // has already summed itself into the cue pair this block (see the track def's cue tap); this
     // is the last node there is, so it reads that sum back, blends in the main mix and sets the
@@ -4086,6 +4105,8 @@ OSCdef(\poptartLoadDevice, { |msg|
                             self.setTempo(trackTempo[key] ? currentTempo);
                             self.setTransportPos(trackBeats.(key));
                             if (self.respondsTo(\trackRunning)) { self.trackRunning(track[\running] ? true) };
+                            // And how analog its voices are (character[\setVoice]).
+                            character[\tell].(key, slot, self);
                             tellKeyPatched.(track, slot, nil, key);
                             // And how late a chain in its feedback loop comes back, if it has one.
                             if (self.respondsTo(\loopLatency)) {
@@ -7183,6 +7204,77 @@ OSCdef(\poptartHeadphones, { |msg|
     headphoneMix = msg[2].asFloat;
     headphoneSynth !? { |syn| syn.set(\level, headphoneLevel, \mix, headphoneMix) };
 }, '/poptart/headphones');
+
+// --- character(): the output finish and the voice keys (see OscEngine#setCharacter) ---
+//
+// [on, drift, spread, tracking, n, the finish's n control positions, then its controls as id, name,
+// default triples]. On, a \poptart_finish goes in after every track and ahead of the recorder taps
+// and the meters - so a master recording and the meters hear what the speakers do - its device is
+// opened and set; one already there is only set. Off, it is freed.
+//
+// The headphones' cue is not finished: the cued decks reach the cue pair from their own strips,
+// as they are, and only the main mix the headphone knob blends in has been through it.
+// The voice half: (drift:, spread:, tracking:), each 0 for off and 1 for the analog preset, up to
+// 4. Kept, and told to every native device open now; each one that opens later is told as it
+// opens (see the device load). A device whose voices are not analog in any sense ignores it, and
+// a plugin is never told. Each device is seeded from its track and slot with the browser's own
+// hash - FNV-1a over "track:slot", in sclang's 32-bit integers, which wrap exactly as Math.imul
+// does - so a song drifts the same way on every engine (web-engine/src/dsp/character.mjs).
+character[\seed] = { |key, slot|
+    var h = -2128831035; // 0x811c9dc5, as the signed 32 bits it is here
+    (key.asString ++ ":" ++ slot.asString).do { |c| h = h.bitXor(c.ascii.bitAnd(0xffff)); h = h * 16777619 };
+    h
+};
+character[\tell] = { |key, slot, ctl|
+    var v = character[\voice];
+    if (ctl.notNil and: { ctl.class.name == \PoptartDeviceController }) {
+        ctl.sendMsg('/character', character[\seed].(key, slot), v[\drift].asFloat, v[\spread].asFloat, v[\tracking].asFloat);
+    };
+};
+character[\setVoice] = { |voice|
+    var amount = { |x| (x ? 0).asFloat.clip(0, 4) };
+    character[\voice] = (drift: amount.(voice[\drift]), spread: amount.(voice[\spread]), tracking: amount.(voice[\tracking]));
+    tracks.keysValuesDo { |key, track|
+        if (track.isKindOf(Event)) {
+            track[\loaded].keysValuesDo { |slot, id|
+                if (id.notNil) { character[\tell].(key, slot, track[\controllers][slot]) };
+            };
+        };
+    };
+};
+OSCdef(\poptartCharacter, { |msg|
+    var on = msg[1].asInteger == 1;
+    var n = msg[5].asInteger;
+    var positions = (msg.copyRange(6, 5 + n) ? []).collect(_.asFloat);
+    var params = (msg.copyToEnd(6 + n) ? []).clump(3).collect { |c|
+        (id: c[0].asString, name: c[1].asString, default: c[2] !? { |d| d.asFloat })
+    };
+    var setAll = { character[\ctl].set(*character[\positions].collect { |v, i| [i, v] }.flatten) };
+    character[\setVoice].((drift: msg[2].asFloat, spread: msg[3].asFloat, tracking: msg[4].asFloat));
+    character[\positions] = positions;
+    case
+    { on.not } {
+        character[\synth] !? { |syn| syn.free };
+        character[\synth] = nil;
+        character[\ctl] = nil;
+        character[\open] = false;
+    }
+    { character[\synth].notNil } { if (character[\open]) { setAll.() } }
+    { \PoptartDevice.asClass.notNil } {
+        var syn = Synth(\poptart_finish, [\out, 0], target: recGroup, addAction: \addBefore);
+        var ctl = \PoptartDeviceController.asClass.new(syn, \nslot);
+        character[\synth] = syn;
+        character[\ctl] = ctl;
+        character[\open] = false;
+        ctl.open("Character", params, { |self, ok|
+            if (character[\ctl] === ctl) {
+                if (ok) { character[\open] = true; setAll.() } {
+                    "poptart: the Character device would not open, so character() leaves the output as it is".warn;
+                };
+            };
+        });
+    };
+}, '/poptart/character');
 
 // --- DJ deck meters (the strip's channel meters; see the deckMeterBus var declaration) ---
 //

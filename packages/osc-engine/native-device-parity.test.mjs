@@ -65,6 +65,7 @@ import { PluckSynth } from '../web-engine/src/devices/pluck.mjs';
 import { AcidSynth } from '../web-engine/src/devices/acid.mjs';
 import { LpgProcessor } from '../web-engine/src/devices/lpg.mjs';
 import { CrossoverProcessor } from '../web-engine/src/devices/crossover.mjs';
+import { CharacterProcessor } from '../web-engine/src/devices/character.mjs';
 import { FilterbankProcessor } from '../web-engine/src/devices/filterbank.mjs';
 import { ResonatorProcessor } from '../web-engine/src/devices/resonator.mjs';
 import { SpringProcessor } from '../web-engine/src/devices/spring.mjs';
@@ -77,7 +78,8 @@ import { readReport } from './native-devices.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const NATIVE_DIR = path.join(here, 'native', 'devices');
-const WORK = path.join(here, '..', 'web-engine', '.pack-cache', 'devices', 'native', 'parity');
+// POPTART_PARITY_WORK moves the build somewhere else, for two runs at once in one checkout.
+const WORK = process.env.POPTART_PARITY_WORK || path.join(here, '..', 'web-engine', '.pack-cache', 'devices', 'native', 'parity');
 
 const SAMPLE_RATE = 48000;
 const BLOCK = 128;
@@ -117,6 +119,7 @@ const PROCESSORS = {
   Acid: AcidSynth,
   LPG: LpgProcessor,
   Crossover: CrossoverProcessor,
+  Character: CharacterProcessor,
   Filterbank: FilterbankProcessor,
   Resonator: ResonatorProcessor,
   Spring: SpringProcessor,
@@ -207,7 +210,7 @@ function buildHarness() {
 }
 
 /** One device's output: the values in real units, the input, and what comes back. */
-function runNative(binary, { id, values, input, frames, notes = [], bpm = 120, keyed = null, samples = [], moving = [], shapes = [], report = null, outs = 2, loop = null, extra = [] }) {
+function runNative(binary, { id, values, input, frames, notes = [], bpm = 120, keyed = null, samples = [], moving = [], shapes = [], report = null, outs = 2, loop = null, extra = [], character = null }) {
   const stdin = Buffer.alloc(values.length * 4 + input.length * 4);
   for (let i = 0; i < values.length; i++) stdin.writeFloatLE(Math.fround(values[i]), i * 4);
   for (let i = 0; i < input.length; i++) stdin.writeFloatLE(input[i], values.length * 4 + i * 4);
@@ -220,6 +223,7 @@ function runNative(binary, { id, values, input, frames, notes = [], bpm = 120, k
   // A note marked to slide is `:1` on the end, as /noteOn's third number says it.
   for (const n of notes) args.push('-n', `${n.frame}:${n.note}:${n.velocity}${n.slide ? ':1' : ''}`);
   for (const one of moving) args.push('-A', `${one.param}:${one.file}`);
+  if (character) args.push('-C', `${character.seed >>> 0}:${character.drift}:${character.spread}:${character.tracking}`);
   args.push(...extra);
   const run = spawnSync(binary, args, { input: stdin, maxBuffer: 1 << 28 });
   assert.equal(run.status, 0, `${id}: the harness failed - ${run.stderr?.toString()}`);
@@ -253,8 +257,8 @@ function processBlock(fx, descriptor, inputs, n, params, key, at, out) {
  * process that is handed its two output channels - exactly as the two worklets that host them do
  * (web-engine/src/worklets), so this stands in for both.
  */
-function runBrowser(descriptor, { values, input, frames, notes = [], bpm = 120, channels = 2, keyed = true, load = null, shapes = [], onDone = null, loop = null }) {
-  if (descriptor.kind === 'synth') return runBrowserSynth(descriptor, { values, frames, notes, bpm, load, shapes, onDone });
+function runBrowser(descriptor, { values, input, frames, notes = [], bpm = 120, channels = 2, keyed = true, load = null, shapes = [], onDone = null, loop = null, character = null }) {
+  if (descriptor.kind === 'synth') return runBrowserSynth(descriptor, { values, frames, notes, bpm, load, shapes, onDone, character });
   const Processor = PROCESSORS[descriptor.id];
   const fx = new Processor(SAMPLE_RATE);
   if (load) fx.loadSample(load.param, load.slot, { channels: load.channels ?? [load.data], sampleRate: load.rate, frameLength: load.frameLength || null });
@@ -297,9 +301,11 @@ function runBrowser(descriptor, { values, input, frames, notes = [], bpm = 120, 
 }
 
 /** An instrument, played the way the synth worklet plays one. */
-function runBrowserSynth(descriptor, { values, frames, notes, bpm, load = null, shapes = [], onDone = null }) {
+function runBrowserSynth(descriptor, { values, frames, notes, bpm, load = null, shapes = [], onDone = null, character = null }) {
   const Synth = PROCESSORS[descriptor.id];
   const synth = new Synth(SAMPLE_RATE);
+  // character()'s voice half, as the worklet hands it over (a float on the desktop's wire).
+  if (character) synth.setCharacter?.(character.seed >>> 0, character.drift, character.spread, character.tracking);
   // A file the device plays, handed over as the engine hands one over: plain channels of
   // samples at the file's own rate (web-audio-engine.mjs's _loadSampleParam).
   if (load) synth.loadSample(load.param, load.slot, { channels: load.channels ?? [load.data], sampleRate: load.rate, frameLength: load.frameLength || null });
@@ -392,12 +398,18 @@ function testSignal(frames, channels = 2, seed = 7, keyed = true) {
  */
 // The Spring's first echo arrives after its Length, so a short run would compare silence.
 // A Pluck string rings past its release, and its voice is freed only once it is silent.
-const LONG_RUN = { VocalShift: BLOCK * 240, Stutter: BLOCK * 240, Spring: BLOCK * 240, Pluck: BLOCK * 240 };
+const LONG_RUN = { Character: BLOCK * 240, VocalShift: BLOCK * 240, Stutter: BLOCK * 240, Spring: BLOCK * 240, Pluck: BLOCK * 240 };
 
 // Settings a device is always ALSO played at, on top of its defaults and the seeded draws: a
 // mode the draws may never land on, with whatever it depends on turned up. Each is the defaults
 // with these controls changed.
 const PINNED = {
+  // The two presets character() ships (pattern-core's character.mjs), then each stage on its own.
+  Character: [
+    { drive: 0.1, tone: 18000, wow: 0.015, flutter: 0.01, hiss: -88 },
+    { drive: 0.3, tone: 5000, bump: 2, wow: 0.25, flutter: 0.12, hiss: -62, bits: 12, rate: 22050 },
+    { drive: 1 }, { tone: 1000 }, { bump: 12 }, { wow: 2 }, { flutter: 1 }, { hiss: -30 }, { bits: 2 }, { rate: 2000 },
+  ],
   // Trigger pressed from the first sample: a dip, on top of whatever notes play.
   Ducker: [{ trigger: 1, length: 0.2 }],
   // Dry, a blend over a shift, and a blend over a shift and a formant move.
@@ -803,6 +815,99 @@ for (const one of devices.filter((d) => !STOCK_NODES.has(d.id))) {
     // Two silences are identical, which would make this test pass for a device that does nothing
     // at all - so somewhere in all of that the device has to have made a sound.
     assert.ok(loudest > 1e-3, `${one.id}: the compiled device never put out anything (rms ${loudest})`);
+  });
+}
+
+// ---- character(): the voices made analog ------------------------------------------------------
+//
+// The same runs as above with the engine's character() on (dsp/character.mjs, own/dsp/character.h):
+// a voice's drift, its slot's tolerances, the keyboard tracking and the free-running phases are
+// hashed from the same integers on both engines, so they agree to the same tolerance as
+// everything else. Several settings: everything at the preset, drift alone pushed to the top,
+// spread alone, tracking alone, and all three between.
+
+/** The synths character() reaches, and what it reaches in them (see each synth's header). */
+const CHARACTERFUL = ['Analog', 'FM', 'Wavetable', 'Additive', 'Acid', 'Formant', 'Pluck', 'Granular', 'Noise', 'Kick', 'Drum', 'Hat'];
+
+const CHARACTER_SETTINGS = [
+  { seed: 12345, drift: 1, spread: 1, tracking: 1 },
+  { seed: 0xdeadbeef, drift: 4, spread: 0, tracking: 0 },
+  { seed: 7, drift: 0, spread: 2.5, tracking: 0 },
+  { seed: 99, drift: 0, spread: 0, tracking: 4 },
+  { seed: 2024, drift: 0.5, spread: 0.25, tracking: 0.75 },
+];
+
+/** Settings the runs below also play, where a synth's character lives in one mode: the Noise's clocked colors. */
+const CHARACTER_PINNED = {
+  Noise: [{ color: 7, width: 1 }, { color: 8, pitch: 12, width: 0.5 }],
+};
+
+/** Some of a synth's runs: its defaults, two draws across the range and its first presets. */
+function characterRuns(device) {
+  const runs = [['at its defaults', defaultValues(device)]];
+  for (const seed of [11, 29]) runs.push([`at setting ${seed}`, randomValues(device, seed)]);
+  for (const pin of [...Object.values(device.presets ?? {}).slice(0, 3), ...(PINNED[device.id] ?? []).slice(0, 2), ...(CHARACTER_PINNED[device.id] ?? [])]) {
+    runs.push([`at ${JSON.stringify(pin)}`, device.params.map((p) => (p.id in pin ? pin[p.id] : p.default))]);
+  }
+  return runs;
+}
+
+for (const id of CHARACTERFUL) {
+  test(`${id} with character() on sounds the same compiled as it does in the browser`, { skip: compiler ? false : 'no clang++' }, () => {
+    const binary = buildHarness(devices);
+    const one = devices.find((d) => d.id === id);
+    const { device } = one;
+    // Long enough for a few control steps of drift to have gone by after every note.
+    const frames = Math.max(LONG_RUN[id] ?? 0, BLOCK * 48);
+    const sampled = SAMPLED[id];
+    const file = sampled ? testFile() : null;
+    const slot = sampled ? device.params.find((p) => p.id === sampled.param).options.length : 0;
+    const samples = sampled
+      ? [{ param: device.params.findIndex((p) => p.id === sampled.param), slot, rate: file.rate,
+           file: writeFile(path.join(WORK, `${id}-character.f32`), file.data) }]
+      : [];
+    const load = sampled ? { param: sampled.param, slot, data: file.data, rate: file.rate } : null;
+    const pointAtFile = (values) => (sampled ? values.map((v, i) => (device.params[i].id === sampled.param ? slot : v)) : values);
+    const input = new Float32Array(frames * 2);
+    let loudest = 0;
+    for (const way of waysToPlay(device)) {
+      for (const [when, values] of characterRuns(device)) {
+        const stable = pointAtFile(thinned(device, values, 1));
+        for (const character of CHARACTER_SETTINGS) {
+          const what = `${way.what} ${when} with character ${JSON.stringify(character)}`;
+          const { rmsA } = compare(id, what,
+            runNative(binary, { id, values: stable, input, frames, notes: way.notes, samples, character }),
+            runBrowser(device, { values: stable, input, frames, notes: way.notes, load, character }));
+          if (rmsA > loudest) loudest = rmsA;
+        }
+      }
+    }
+    assert.ok(loudest > 1e-3, `${id}: never put out anything with character on (rms ${loudest})`);
+  });
+
+  test(`${id} with character() at zero is the synth as it was, to the bit, on both engines`, { skip: compiler ? false : 'no clang++' }, () => {
+    const binary = buildHarness(devices);
+    const { device } = devices.find((d) => d.id === id);
+    const frames = BLOCK * 32;
+    const sampled = SAMPLED[id];
+    const file = sampled ? testFile() : null;
+    const slot = sampled ? device.params.find((p) => p.id === sampled.param).options.length : 0;
+    const samples = sampled
+      ? [{ param: device.params.findIndex((p) => p.id === sampled.param), slot, rate: file.rate,
+           file: writeFile(path.join(WORK, `${id}-character-off.f32`), file.data) }]
+      : [];
+    const load = sampled ? { param: sampled.param, slot, data: file.data, rate: file.rate } : null;
+    const values = sampled ? defaultValues(device).map((v, i) => (device.params[i].id === sampled.param ? slot : v)) : defaultValues(device);
+    const input = new Float32Array(frames * 2);
+    const off = { seed: 4242, drift: 0, spread: 0, tracking: 0 };
+    for (const way of waysToPlay(device)) {
+      const plainNative = runNative(binary, { id, values, input, frames, notes: way.notes, samples });
+      const zeroNative = runNative(binary, { id, values, input, frames, notes: way.notes, samples, character: off });
+      const plainBrowser = runBrowser(device, { values, input, frames, notes: way.notes, load });
+      const zeroBrowser = runBrowser(device, { values, input, frames, notes: way.notes, load, character: off });
+      assert.deepEqual(Buffer.from(zeroNative.buffer), Buffer.from(plainNative.buffer), `${id} ${way.what}: the compiled device changed with character() at zero`);
+      assert.deepEqual(Buffer.from(zeroBrowser.buffer), Buffer.from(plainBrowser.buffer), `${id} ${way.what}: the browser's device changed with character() at zero`);
+    }
   });
 }
 

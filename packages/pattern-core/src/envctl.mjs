@@ -28,7 +28,7 @@ const BOOL_RE = /^(?:true|false)$/;
 const NUM_RE = /^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?$/i;
 const KEY_RE = /^(?:([A-Za-z_$][\w$]*)|"([^"\\]*)"|'([^'\\]*)')/;
 
-const CODE = 0;
+export const CODE = 0;
 const STR = 1;
 const COMMENT = 2;
 
@@ -37,7 +37,7 @@ const COMMENT = 2;
  * says code-or-not; the object parse below also needs to tell a string VALUE (which is a setting)
  * from a comment (which is not), so it keeps its own three-way reading of the same rules.
  */
-function lex(code) {
+export function lex(code) {
   const kind = new Uint8Array(code.length);
   for (let i = 0; i < code.length; i++) {
     const ch = code[i];
@@ -64,7 +64,7 @@ function lex(code) {
 }
 
 /** The bracket closing the one at `open`, counting code only; -1 if it never closes. */
-function matchClose(code, kind, open) {
+export function matchClose(code, kind, open) {
   let depth = 0;
   for (let i = open; i < code.length; i++) {
     if (kind[i] !== CODE) continue;
@@ -78,13 +78,13 @@ function matchClose(code, kind, open) {
 }
 
 /** Past whitespace and comments from `i`, stopping at `end`. */
-function skipSpace(code, kind, i, end = code.length) {
+export function skipSpace(code, kind, i, end = code.length) {
   while (i < end && (kind[i] === COMMENT || /\s/.test(code[i]))) i++;
   return i;
 }
 
 /** Back over whitespace and comments from `end`, stopping at `from`. */
-function trimEnd(code, kind, from, end) {
+export function trimEnd(code, kind, from, end) {
   while (end > from && (kind[end - 1] === COMMENT || /\s/.test(code[end - 1]))) end--;
   return end;
 }
@@ -117,7 +117,7 @@ export function findEnvCallAt(code, idx) {
 }
 
 /** The top-level entries of the object literal between `open` and `close` (its braces). */
-function objectEntries(code, kind, open, close) {
+export function objectEntries(code, kind, open, close) {
   const entries = [];
   let depth = 0;
   let from = open + 1;

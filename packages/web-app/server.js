@@ -157,9 +157,13 @@ const trackLabel = (id) => trackLabels.get(id) ?? id;
 // own key but at the main deck's tempo until the mix migrates it (phase 5). The process-global
 // scale holds deck a's key at rest; a deck's eval borrows it and puts it back. The feel setgroove()
 // left in force is a song-level fact on exactly the same terms (see restoreGlobalGroove).
+//
+// character() is one more such fact, with one difference: it colors the room's one output, so only
+// the main deck's reaches the engine (see applyCharacter). Deck b's is recorded and goes no further,
+// exactly as its setbpm does while the desk holds the clock.
 const decks = {
-  a: { scale: null, bpm: null, groove: null },
-  b: { scale: null, bpm: null, groove: null },
+  a: { scale: null, bpm: null, groove: null, character: null },
+  b: { scale: null, bpm: null, groove: null, character: null },
 };
 const deckOfKey = (key) => (key.includes(':') ? key.slice(0, key.indexOf(':')) : 'a');
 
@@ -4684,6 +4688,9 @@ function wireEngine() {
   if (mixEventClients.size) engine.deckMeters(true);
   // The headphone knobs are the listener's, not the engine's: a fresh one gets them back.
   engine.setHeadphones(headphones.level, headphones.mix);
+  // ...and the song's character, which a fresh engine starts without.
+  sentCharacter = null;
+  applyCharacter(decks.a.character);
   // Which input channels input() can address, and what a device-relative input("name", n) resolves
   // against. Only the booted device has any, so this is re-fed on every start (a device change is
   // an engine restart) - a pattern written before the change picks up the new offsets on re-eval.
@@ -4944,7 +4951,35 @@ function samples(source, _prefix) {
 // The builders the HOST provides (as opposed to pattern-core's), bound alongside BUILDER_NAMES in
 // every evaluated block. Read out of this source by api-docs.test.js, so adding one here is what
 // makes the editor's reference cover it.
-const HOST_BUILDERS = { setbpm, setscale, setgroove, samples };
+// The setgroove equivalent for character().
+const CHARACTER_BLOCK = Object.freeze({ poptartCharacterBlock: true });
+
+// character() sets the song's CHARACTER - the voices' drift and spread and the finish on the output
+// (see pattern-core's character.mjs). Global and hoisted exactly as setgroove is: one per document,
+// the last one in the buffer wins, and a buffer without one is off.
+function character(...args) {
+  patternCore.setGlobalCharacter(...args);
+  return CHARACTER_BLOCK;
+}
+
+// What the engine was last told, as JSON, so an evaluation that leaves the character as it was
+// sends nothing. Null after an engine (re)start: a fresh engine is told again.
+let sentCharacter = null;
+
+/** Hands the main deck's character to the engine: the resolved settings, or every knob off. */
+function applyCharacter(settings) {
+  const s = settings ?? patternCore.CHARACTER_OFF;
+  const json = JSON.stringify(s);
+  if (json === sentCharacter || !mappedEngine) return;
+  sentCharacter = json;
+  try {
+    mappedEngine.setCharacter({ ...s });
+  } catch (err) {
+    console.warn(`[poptart] character() could not reach the engine: ${err.message}`);
+  }
+}
+
+const HOST_BUILDERS = { setbpm, setscale, setgroove, character, samples };
 
 
 // Each deck's song clock (pattern-core's ArrangeClock): transport cycle -> arrangement position,
@@ -8073,6 +8108,8 @@ const routes = {
     // ...and no feel either: the buffer's own setgroove is the only thing that sets one, for the
     // same reason (see the groove hoist below).
     patternCore.setGlobalGroove(null);
+    // ...and no character: a buffer whose character() line was deleted plays without one.
+    patternCore.restoreGlobalCharacter(null);
 
     // Fresh copy of the prebake bindings each eval: they're the starting scope for the buffer,
     // and a redeclared name in the buffer overrides the copy without clobbering the original.
@@ -8167,6 +8204,16 @@ const routes = {
           // as above - it runs in its own position instead
         }
       }
+      // ...and character(), on the same terms again: the song's sound is the whole song's.
+      for (const b of blocks) {
+        if (!patternCore.isBareCallBlock(b.code, 'character')) continue;
+        try {
+          evalBlock(b.code, b.start, b.label);
+          hoisted.set(b, CHARACTER_BLOCK);
+        } catch {
+          // as above - it runs in its own position instead
+        }
+      }
 
       evaluated = blocks.map((b) => {
         try {
@@ -8178,7 +8225,7 @@ const routes = {
           // it evaluated to is simply not played. (A pattern is dry-run below, not here.)
           const isPattern = value instanceof patternCore.Sig;
           const setupValue = value === TEMPO_BLOCK || value === SCALE_BLOCK || value === GROOVE_BLOCK
-            || value?.poptartArrangeBlock;
+            || value === CHARACTER_BLOCK || value?.poptartArrangeBlock;
           if (!isPattern && !setupValue && !b.label.startsWith('$')) {
             throw new Error('must evaluate to a pattern (e.g. n("0 2 3").scale("F minor").synth("Serum 2"))');
           }
@@ -8232,6 +8279,8 @@ const routes = {
       patternCore.setGlobalScale(decks.a.scale ?? null); // the global holds the main deck's key at rest
       decks[deck].groove = patternCore.globalGroove();
       patternCore.restoreGlobalGroove(decks.a.groove ?? null); // ...and the main deck's feel with it
+      // The character the engine has stays; the global goes back to the main deck's.
+      patternCore.restoreGlobalCharacter(decks.a.character ?? null);
       throw err;
     }
     patternCore.setCopyResolver(null); // copies are resolved at build time; nothing later may reach back
@@ -8244,6 +8293,10 @@ const routes = {
     // Same for the feel setgroove() left in force (see restoreGlobalGroove).
     const deckGroove = (decks[deck].groove = patternCore.globalGroove());
     patternCore.restoreGlobalGroove(decks.a.groove ?? null);
+    // Same for the character - and the main deck's goes to the engine (see applyCharacter).
+    decks[deck].character = patternCore.globalCharacter();
+    patternCore.restoreGlobalCharacter(decks.a.character ?? null);
+    if (deck === 'a') applyCharacter(decks.a.character);
     // Same for tempo: a buffer with no setbpm() specifies nothing, so nothing of the previous
     // track's may stand - its native reads as the 120 default (deckNativeBpm), and on the main
     // deck the clock itself returns there (unless the mix desk holds it), exactly as if the

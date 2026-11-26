@@ -393,6 +393,8 @@ function install(E) {
           self.setTempo(E.trackTempo.get(key) ?? E.currentTempo);
           if (E.trackBeats) self.setTransportPos(E.trackBeats(key));
           if (typeof self.trackRunning === 'function') self.trackRunning(track.running ?? true);
+          // And how analog its voices are (character.js).
+          E.tellCharacter?.(key, slot, self);
           E.tellKeyPatched(track, slot, null, key);
           // And how late a chain in its feedback loop comes back, if it has one.
           E.tellLoop?.(track, slot);

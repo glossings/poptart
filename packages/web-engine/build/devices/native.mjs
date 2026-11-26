@@ -80,6 +80,7 @@ import { RESONATOR } from '../../src/devices/resonator.mjs';
 import { SPRING } from '../../src/devices/spring.mjs';
 import { CROSSOVER } from '../../src/devices/crossover.mjs';
 import { CONVOLVER } from '../../src/devices/builtins.mjs';
+import { CHARACTER_DEVICE } from '../../src/devices/character.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const engineRoot = path.resolve(here, '..', '..');
@@ -176,6 +177,8 @@ const OWN = [
   // The engine's own, never the user's: built into the extension, listed apart in the catalog (see
   // catalogJson), so no name a pattern writes reaches it.
   { descriptor: CROSSOVER, source: 'crossover.cc', internal: true },
+  // ...and the finish character() puts on the main output (see devices/character.mjs).
+  { descriptor: CHARACTER_DEVICE, source: 'character.cc', internal: true },
 ];
 
 /** The ids of the devices the engine builds for itself. */

@@ -19,10 +19,12 @@
 import { catalog as defaultCatalog } from '../catalog.mjs';
 import { buildNodeDevice } from '../devices/builtins.mjs';
 import { CROSSOVER } from '../devices/crossover.mjs';
+import { CHARACTER_DEVICE } from '../devices/character.mjs';
 import { defaultValues, denormalize, findParam, migrateState, normalize } from '../descriptor.mjs';
 import { decodeWav, tableFramesOf } from '../dsp/wavfile.mjs';
 import { buildMipmaps } from '../dsp/tables.mjs';
 import { outlineOf } from '../dsp/outline.mjs';
+import { characterSeed } from '../dsp/character.mjs';
 import { compileExpr, exprConsts, exprHasFollower, exprInputCount, exprInputs, exprShape } from '../dsp/expr.mjs';
 import { ViewTaps } from './view-taps.mjs';
 
@@ -39,6 +41,28 @@ import { SongPlayer } from './song-player.mjs';
 import { RouteGraph } from './route-graph.mjs';
 
 const keyOf = (slot, name) => `${slot}:${name}`;
+
+/** character()'s output keys: the finish's controls, by id. */
+const FINISH_KEYS = CHARACTER_DEVICE.params.map((p) => p.id);
+/** Its voice keys, which are the synths'. */
+const VOICE_KEYS = ['drift', 'spread', 'tracking'];
+
+/**
+ * A character() settings object as the engine keeps it: every key a number, a missing or
+ * unreadable one at its off value, null for all off.
+ */
+function characterSettings(settings) {
+  const out = {};
+  for (const k of VOICE_KEYS) {
+    const v = Number(settings?.[k]);
+    out[k] = Number.isFinite(v) && v > 0 ? v : 0;
+  }
+  for (const p of CHARACTER_DEVICE.params) {
+    const v = Number(settings?.[p.id]);
+    out[p.id] = Number.isFinite(v) ? Math.min(p.max, Math.max(p.min, v)) : p.default;
+  }
+  return out;
+}
 
 // An input of a parameter expression is addressed like a parameter of its own: `~i~name` is input
 // i of the expression on `name`, on the same slot. Polled values and modulators aimed at it drive
@@ -221,7 +245,17 @@ export class WebAudioEngine {
     this.warn = warn ?? ((line) => console.warn(line));
 
     this.master = ctx.createGain();
-    this.master.connect(ctx.destination);
+    // What is heard: the master, through character()'s finish while one is on (see setCharacter).
+    // Everything that reads the song as a whole - the meters, the headphones' main mix, a master
+    // recording, the inline displays - reads this, so it hears what the speakers do. A unity gain
+    // when the finish is off, which passes every sample exactly as it is.
+    this.finished = ctx.createGain();
+    this.master.connect(this.finished);
+    this.finished.connect(ctx.destination);
+    // character()'s settings (pattern-core's character.mjs) and the finish built for them.
+    this.character = null;
+    this.finish = null;
+    this._finishNodes = [];
     // How many output channels the page plays to - two until somebody asks for more, and never
     // more than the device takes. `.o(n)` picks a stereo pair among them, wrapping at the count.
     this.outputChannels = 2;
@@ -262,18 +296,20 @@ export class WebAudioEngine {
     this.bpm = DEFAULT_BPM;
     this.trackTempo = new Map();    // trackId -> { bpm, anchorSec } for a deck on a clock of its own
     this.trackRunning = new Map();  // trackId -> whether its pattern is playing (see setTrackRunning)
+    // character()'s voice half: how analog every synth's voices are (see setCharacter).
+    this.voiceCharacter = { drift: 0, spread: 0, tracking: 0 };
     // Where a beat falls on the context's clock: the time cycle zero was at. The devices on the
     // grid count from it.
     this.anchorSec = 0;
     // The meters and plots, built only while the mixer is open.
-    this.analysis = new MixAnalysis(ctx, this.master);
+    this.analysis = new MixAnalysis(ctx, this.finished);
     // The DJ desk's half of the graph: the headphone cue and the deck meters (see desk-audio.mjs).
-    this.desk = new DeskAudio(ctx, this.master);
+    this.desk = new DeskAudio(ctx, this.finished);
     this.songs = new Map();         // trackId -> SongPlayer, for a track a DJ deck plays a song on
     // Every route between tracks and buses, so a feedback loop gets the delay it needs to sound.
     this.routes = new RouteGraph(ctx, () => [...this.tracks.keys()].map((id) => `t:${id}`));
     // ...and what the editor's inline displays read (.scope(), .spectrum(), ...), while they are drawn.
-    this.views = new ViewTaps(ctx, (id) => (id === '*' ? this.master : this.tracks.get(id)?.panner ?? null));
+    this.views = new ViewTaps(ctx, (id) => (id === '*' ? this.finished : this.tracks.get(id)?.panner ?? null));
   }
 
   // -- what the editor's inline displays read ---------------------------------------------------
@@ -313,7 +349,7 @@ export class WebAudioEngine {
   mixRead(ids = []) {
     const wanted = ids.filter((id) => this.tracks.has(id));
     const sources = new Map();
-    sources.set('*', this.master);
+    sources.set('*', this.finished);
     for (const id of wanted) sources.set(id, this.tracks.get(id).panner);
     const { levels, spec } = this.analysis.read(sources);
     return { on: this.analysis.on, levels, spec };
@@ -594,6 +630,8 @@ export class WebAudioEngine {
     // A device built on a track whose deck runs at its own tempo starts at that tempo.
     const own = this.trackTempo.get(trackId);
     if (own) { try { built.node?.port?.postMessage?.({ kind: 'tempo', ...own }); } catch { /* no port */ } }
+    // And how analog its voices are, if character() is on.
+    if (descriptor.kind === 'synth' && this._characterOn()) this._tellCharacter(trackId, slot, placed);
     // And hears whether its track is playing, if that has been said.
     if (this.trackRunning.has(trackId)) {
       try { built.node?.port?.postMessage?.({ kind: 'running', running: this.trackRunning.get(trackId), atSec: null }); } catch { /* no port */ }
@@ -745,6 +783,37 @@ export class WebAudioEngine {
     for (const slot of track.slots.values()) {
       try { slot.built.node?.port?.postMessage?.({ kind: 'running', running: !!running, atSec: Number.isFinite(atSec) ? atSec : null }); } catch { /* no port */ }
     }
+  }
+
+  /**
+   * character()'s voice half (see setCharacter): drift, spread and tracking, each 0 for off and 1
+   * for the analog preset, up to 4 (dsp/character.mjs), told to every synth, as it is now and as
+   * it is built later. Each device is seeded from its track and slot (characterSeed), the same on
+   * the desktop, so a song drifts the same way on both.
+   */
+  _setVoiceCharacter(settings) {
+    const amount = (v) => (Number.isFinite(v) ? Math.min(4, Math.max(0, v)) : 0);
+    this.voiceCharacter = {
+      drift: amount(settings?.drift),
+      spread: amount(settings?.spread),
+      tracking: amount(settings?.tracking),
+    };
+    for (const [trackId, track] of this.tracks) {
+      for (const [index, slot] of track.slots) {
+        if (slot.descriptor?.kind === 'synth') this._tellCharacter(trackId, index, slot);
+      }
+    }
+  }
+
+  _characterOn() {
+    const c = this.voiceCharacter;
+    return c.drift > 0 || c.spread > 0 || c.tracking > 0;
+  }
+
+  _tellCharacter(trackId, slot, placed) {
+    const c = this.voiceCharacter;
+    const message = { kind: 'character', seed: characterSeed(trackId, slot), drift: c.drift, spread: c.spread, tracking: c.tracking };
+    try { placed.built.node?.port?.postMessage?.(message); } catch { /* no port */ }
   }
 
   // -- notes -------------------------------------------------------------------------------
@@ -1015,11 +1084,15 @@ export class WebAudioEngine {
       this.master.channelCount = want;
       this.master.channelCountMode = discrete ? 'explicit' : 'max';
       this.master.channelInterpretation = discrete ? 'discrete' : 'speakers';
+      this.finished.channelCount = want;
+      this.finished.channelCountMode = discrete ? 'explicit' : 'max';
+      this.finished.channelInterpretation = discrete ? 'discrete' : 'speakers';
     } catch (err) {
       this._warnOnce(`channels:${want}`, `[web-engine] the output would not take ${want} channels - ${err?.message ?? err}`);
     }
     this.desk.setOutputChannels(want);
     for (const track of this.tracks.values()) this._routeOut(track);
+    this._wireFinish();
     return want;
   }
 
@@ -2328,7 +2401,7 @@ export class WebAudioEngine {
    * The master is recorded the same way, as the track id '*'.
    */
   recordTrack(trackId, startSec, endSec) {
-    const source = trackId === '*' ? this.master : this.tracks.get(trackId)?.panner;
+    const source = trackId === '*' ? this.finished : this.tracks.get(trackId)?.panner;
     if (!source) return Promise.reject(new Error(`there is no track "${trackId}" to record`));
     const tap = this._tapFor(trackId, source);
     if (!tap) return Promise.reject(new Error('the recorder could not start'));
@@ -2967,6 +3040,74 @@ export class WebAudioEngine {
   /** The master level, which the host uses for its own fade in and out. */
   setMasterGain(value, atTime) {
     rampParam(this.master.gain, value, atTime, this.getTime());
+  }
+
+  // -- character() ----------------------------------------------------------------------------
+
+  /**
+   * The song's character: every knob of pattern-core's character.mjs as an absolute number
+   * ({ drift, spread, tracking, drive, tone, bump, wow, flutter, hiss, bits, rate }), or null for
+   * off. The host sends one after each evaluation of the main deck.
+   *
+   * The output keys go to the finish: the engine's own Character device (devices/character.mjs)
+   * on the main output pair, built while any of them is on and taken out of the graph when none
+   * is. The voice keys go to every synth's voices, through _setVoiceCharacter.
+   */
+  setCharacter(settings) {
+    const s = characterSettings(settings);
+    this.character = s;
+    this._wireFinish();
+    this._setVoiceCharacter(s);
+  }
+
+  /** The finish in or out of the graph, as this.character says, on the main pair of the output. */
+  _wireFinish() {
+    const s = this.character;
+    const on = !!s && FINISH_KEYS.some((k) => s[k] !== CHARACTER_DEVICE.params.find((p) => p.id === k).default);
+    // The master feeds the first of these (or the output directly); each is unwired.
+    for (const node of [this.finished, ...this._finishNodes]) { try { this.master.disconnect(node); } catch { /* not connected */ } }
+    for (const node of this._finishNodes) { try { node.disconnect(); } catch { /* gone */ } }
+    this._finishNodes = [];
+    if (!on) {
+      if (this.finish) {
+        this.finish.dispose();
+        this.finish = null;
+      }
+      this.master.connect(this.finished);
+      return;
+    }
+    if (!this.finish) {
+      try {
+        this.finish = this._buildDevice(CHARACTER_DEVICE);
+      } catch (err) {
+        this._warnOnce('character-finish', `[web-engine] character() could not build its output finish, so the output plays without it - ${err?.message ?? err}`);
+        this.master.connect(this.finished);
+        return;
+      }
+    }
+    for (const param of CHARACTER_DEVICE.params) this.finish.set(param.id, normalize(param, s[param.id]));
+    const n = this.outputChannels;
+    if (n <= 2) {
+      this.master.connect(this.finish.input);
+      this.finish.output.connect(this.finished);
+      this._finishNodes = [this.finish.node];
+      return;
+    }
+    // More than one pair: the first goes through the finish and the rest past it.
+    const split = this.ctx.createChannelSplitter(n);
+    const pair = this.ctx.createChannelMerger(2);
+    const back = this.ctx.createChannelSplitter(2);
+    const merge = this.ctx.createChannelMerger(n);
+    this.master.connect(split);
+    split.connect(pair, 0, 0);
+    split.connect(pair, 1, 1);
+    pair.connect(this.finish.input);
+    this.finish.output.connect(back);
+    back.connect(merge, 0, 0);
+    back.connect(merge, 1, 1);
+    for (let c = 2; c < n; c++) split.connect(merge, c, c);
+    merge.connect(this.finished);
+    this._finishNodes = [split, pair, this.finish.node, back, merge];
   }
 
   // -- the DJ desk ------------------------------------------------------------------------------

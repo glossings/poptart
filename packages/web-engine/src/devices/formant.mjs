@@ -30,6 +30,12 @@
 // as they are. Each voice has its own DC blocker, started at the waveform's own average so a note
 // does not thump in.
 //
+// CHARACTER (dsp/character.mjs) reaches the core oscillator: its wander, tolerance and tracking,
+// and the amp envelope's times. The formant is the voice's resonance: it takes the slot's cutoff
+// tolerance and does not wander, and with Track it follows the note as played, not the
+// oscillator's offset. With character on the core oscillator runs free from 150 Hz up; below that
+// a note starts it at the end of its cycle, as without, so its first period starts on the note.
+//
 // Translated line for line into native/devices/own/formant.cc for the desktop, and held to it by
 // native-device-parity.test.mjs.
 
@@ -38,6 +44,7 @@ import { at } from '../dsp/control.mjs';
 import { Adsr } from '../dsp/adsr.mjs';
 import { Stage2x } from '../dsp/oversample.mjs';
 import { midiToHz } from '../dsp/voice.mjs';
+import { Character, CharacterVoice } from '../dsp/character.mjs';
 
 /** The modes, in the order the control lists them. */
 export const FORMANT_MODES = Object.freeze(['vosim', 'square']);
@@ -173,8 +180,10 @@ function airCurveIntegral(v) {
 const FORMANT_SLOPE_EPSILON = 1e-6;
 
 class FormantVoice {
-  constructor(sampleRate) {
+  constructor(sampleRate, character, slot) {
     this.sampleRate = sampleRate;
+    this.character = character;
+    this.cv = new CharacterVoice(character, slot, 1);
     this.env = new Adsr(sampleRate);
     this.note = -1;
     this.velocity = 1;
@@ -219,13 +228,17 @@ class FormantVoice {
     this.releasing = false;
     this.targetHz = midiToHz(note);
     this.currentHz = glideFrom >= 0 && s.glide > 0 ? glideFrom : this.targetHz;
+    const on = this.character.on;
+    if (on) this.cv.noteOn(note);
     if (fresh) {
       this.reset();
       // A full phase, so the first period starts on the note's own sample.
-      this.phase = 1;
+      this.phase = on ? this.cv.phase(0, this.targetHz, 1) : 1;
       const p = s.values;
-      const pitch = this.currentHz * Math.pow(2, s.bendAt(offset) / 12);
-      const formant = formantHz(at(p.formant, offset), at(p.track, offset), pitch, this.sampleRate);
+      const played = this.currentHz * Math.pow(2, s.bendAt(offset) / 12);
+      const pitch = played * (on ? Math.pow(2, this.cv.cents[0] / 1200) : 1);
+      const cut = on ? this.cv.cutoffRatio[0] : 1;
+      const formant = formantHz(at(p.formant, offset) * cut, at(p.track, offset), played, this.sampleRate);
       this.air = at(p.air, offset);
       // The curve starts where the impulse rests.
       this.v = -airDrive(this.air);
@@ -358,23 +371,33 @@ class FormantVoice {
   process(buf, count, offset, s) {
     const sr = this.sampleRate;
     const p = s.values;
-    this.env.setStages(at(p['ampenv.attack'], offset), at(p['ampenv.decay'], offset), at(p['ampenv.sustain'], offset),
-      at(p['ampenv.release'], offset), s.acurve, s.dcurve, s.rcurve);
+    // Character: the slot's tolerances, all ones while it is off.
+    const on = this.character.on;
+    const cv = this.cv;
+    const ae = on ? cv.envScale[0] : 1;
+    const cut = on ? cv.cutoffRatio[0] : 1;
+    this.env.setStages(at(p['ampenv.attack'], offset) * ae, at(p['ampenv.decay'], offset) * ae, at(p['ampenv.sustain'], offset),
+      at(p['ampenv.release'], offset) * ae, s.acurve, s.dcurve, s.rcurve);
     const square = s.mode === FORMANT_SQUARE;
     const fast = sr * FORMANT_OVER;
     const glideK = s.glide > 0 ? 1 - Math.exp(-1 / (sr * s.glide)) : 1;
     const dcR = 1 - (2 * Math.PI * FORMANT_DC_HZ) / fast;
     const airK = 1 - Math.exp(-1 / (FORMANT_AIR_SEC * sr));
     const pitchMoving = s.bendArray !== null || this.currentHz !== this.targetHz;
-    let pitch = this.currentHz * Math.pow(2, s.bendAt(offset) / 12);
+    let played = this.currentHz * Math.pow(2, s.bendAt(offset) / 12);
     for (let i = 0; i < count; i++) {
       const j = offset + i;
       if (this.currentHz !== this.targetHz) {
         this.currentHz += (this.targetHz - this.currentHz) * glideK;
         if (Math.abs(this.currentHz - this.targetHz) < 0.01) this.currentHz = this.targetHz;
       }
-      if (pitchMoving) pitch = this.currentHz * Math.pow(2, s.bendAt(j) / 12);
-      const formant = formantHz(at(p.formant, j), at(p.track, j), pitch, sr);
+      if (pitchMoving) played = this.currentHz * Math.pow(2, s.bendAt(j) / 12);
+      let pitch = played;
+      if (on) {
+        cv.tick(69 + 12 * Math.log2(played / 440));
+        pitch = played * Math.pow(2, cv.cents[0] / 1200);
+      }
+      const formant = formantHz(at(p.formant, j) * cut, at(p.track, j), played, sr);
       const inc = pitch / fast;
       const gain = this.env.next() * this.velocity * at(p.level, j);
       let rise = 0;
@@ -421,7 +444,8 @@ class FormantVoice {
 export class FormantSynth {
   constructor(sampleRate) {
     this.sampleRate = sampleRate;
-    this.voices = Array.from({ length: 16 }, () => new FormantVoice(sampleRate)); // as the Wavetable's
+    this.character = new Character(sampleRate);
+    this.voices = Array.from({ length: 16 }, (_, i) => new FormantVoice(sampleRate, this.character, i)); // as the Wavetable's
     this.voiceCount = 8;
     this.clock = 0;
     this.events = [];
@@ -464,8 +488,11 @@ export class FormantSynth {
     const count = first('voices', 8);
     if (Number.isFinite(count)) this.voiceCount = Math.max(1, Math.round(count));
     // The voices are made as the count asks for them - there is no most.
-    while (this.voices.length < this.voiceCount) this.voices.push(new FormantVoice(this.sampleRate));
+    while (this.voices.length < this.voiceCount) this.voices.push(new FormantVoice(this.sampleRate, this.character, this.voices.length));
   }
+
+  /** character()'s voice half: the engine's seed for this device, and the three amounts. */
+  setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
 
   /** The track's bend in semitones. */
   setBend(bend) {

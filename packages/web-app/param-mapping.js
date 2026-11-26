@@ -352,6 +352,8 @@ class MappedEngine {
   clearMidiNotes(...a) { return this.engine.clearMidiNotes(...a); }
   setTrackRunning(...a) { return this.engine.setTrackRunning?.(...a); }
   hush(...a) { return this.engine.hush(...a); }
+  // character()'s settings (see pattern-core's character.mjs), sent by the host after an evaluation.
+  setCharacter(...a) { return this.engine.setCharacter?.(...a); }
   // Signal routing (midi()/audio() source builders and .midi()/.audio() injectors). No
   // parameter mapping involved, but the scheduler feature-detects each of these (typeof
   // engine.X === 'function'), so they must exist on the wrapper to be reached - and the ones

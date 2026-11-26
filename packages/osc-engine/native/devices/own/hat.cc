@@ -4,10 +4,14 @@
 // state, the same arithmetic in the same order, in double; the parity test holds the two together.
 // A control a signal moves is read per sample where the browser reads it per sample (see
 // own/pd-own.h).
+//
+// CHARACTER is own/dsp/character.h, applied as hat.mjs says: spread alone, one slot, on the
+// squares' tuning and on Decay.
 
 #include "own/pd-own.h"
 #include "own/dsp/filters.h"
 #include "own/dsp/metal.h"
+#include "own/dsp/character.h"
 #include "pd-own-ids.h"
 
 namespace pd_Hat {
@@ -282,6 +286,9 @@ using Base = pd_own::Device<ids::kCount, 2>;
 struct Device : Base {
   Source source;
   Voice voices[2];
+  Character character;
+  CharacterVoice<1> cv;
+  double tune = 0;
   long long clock = 0;
   unsigned int seed = 1;
   double note = kRootNote;
@@ -294,6 +301,10 @@ struct Device : Base {
     sampleRate = sr;
     source.init(sr);
     for (auto& v : voices) v.init(sr);
+    character = Character();
+    character.init(sr);
+    cv.bind(&character, 0);
+    tune = 0;
     clock = 0;
     seed = 1;
     note = kRootNote;
@@ -313,6 +324,11 @@ struct Device : Base {
     }
   }
 
+  /** character()'s voice half (hat.mjs's setCharacter). */
+  void pd_character(unsigned int seed, double drift, double spread, double tracking) {
+    character.set(seed, drift, spread, tracking);
+  }
+
   void pd_bend(float semitones) { bend = isPlayable(semitones) ? semitones : 0.0; }
 
   void startNote(double n, double velocity) {
@@ -325,7 +341,11 @@ struct Device : Base {
     seed = nextSeed(seed);
     const double decayDraw = draw(seed);
     const double shift = kAccentTone * (clamp(velocity, 0.0, 1.0) - 1) + kJitterTone * toneDraw;
-    voice->noteOn(velocity, shift, 1 + kJitterDecay * decayDraw);
+    const bool on = character.on;
+    if (on) cv.noteOn(n);
+    tune = on ? cv.spreadCents[0] / 100 : 0;
+    const double es = on ? cv.envScale[0] : 1;
+    voice->noteOn(velocity, shift, (1 + kJitterDecay * decayDraw) * es);
     voice->age = clock++;
     note = n;
   }
@@ -341,7 +361,7 @@ struct Device : Base {
     Voice& b = voices[1];
     for (int i = 0; i < frames; ++i) {
       if (!a.active && !b.active) break;
-      const double ratio = std::pow(2.0, (note + bend - kRootNote) / 12);
+      const double ratio = std::pow(2.0, (note + bend + tune - kRootNote) / 12);
       const int src = static_cast<int>(clamp(jsRound(ctl(ids::source, i)), 0.0, kSources - 1.0));
       const double noise = clamp(ctl(ids::noise, i), 0.0, 1.0);
       const double lf = clamp(ctl(ids::lofi, i), 0.0, 1.0);

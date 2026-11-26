@@ -4,10 +4,13 @@
 // same state, the same arithmetic in the same order, in double; the parity test holds the two
 // together. A control a signal moves is read per sample where the browser reads it per sample
 // (see own/pd-own.h).
+//
+// CHARACTER is own/dsp/character.h, applied as formant.mjs says.
 
 #include "own/pd-own.h"
 #include "own/dsp/adsr.h"
 #include "own/dsp/oversample.h"
+#include "own/dsp/character.h"
 #include "pd-own-ids.h"
 
 namespace pd_Formant {
@@ -83,9 +86,13 @@ struct Voice {
   double air = 0;
   double v = -1, vInt = 0;
   double dcIn = 0, dcOut = 0;
+  const Character* character = nullptr;
+  CharacterVoice<1> cv;
 
-  void init(double sr) {
+  void init(double sr, const Character* ch, int slot) {
     sampleRate = sr;
+    character = ch;
+    cv.bind(ch, slot);
     env.init(sr);
     note = -1; velocity = 1; age = 0; releasing = false; holds = 0;
     targetHz = 440; currentHz = 440;
@@ -109,11 +116,15 @@ struct Voice {
     releasing = false;
     targetHz = midiToHz(n);
     currentHz = glideFrom >= 0 && s.glide > 0 ? glideFrom : targetHz;
+    const bool on = character->on;
+    if (on) cv.noteOn(n);
     if (fresh) {
       reset();
-      phase = 1;
-      const double pitch = currentHz * std::pow(2.0, s.bend / 12);
-      const double formant = formantHz(c.ctl(ids::formant, 0), c.ctl(ids::track, 0), pitch, sampleRate);
+      phase = on ? cv.phase(0, targetHz, 1) : 1.0;
+      const double played = currentHz * std::pow(2.0, s.bend / 12);
+      const double pitch = played * (on ? std::pow(2.0, cv.cents[0] / 1200) : 1.0);
+      const double cut = on ? cv.cutoffRatio[0] : 1.0;
+      const double formant = formantHz(c.ctl(ids::formant, 0) * cut, c.ctl(ids::track, 0), played, sampleRate);
       air = c.ctl(ids::air, 0);
       v = -driveOf(air);
       vInt = curveIntegral(v);
@@ -230,21 +241,29 @@ struct Voice {
   /** Renders `count` samples at the voice's rate into `buf`, enveloped, added to what is there. */
   void process(double* buf, int count, const Params& s, const Base& c) {
     const double sr = sampleRate;
-    env.setStages(s.attack, s.decay, s.sustain, s.release, s.acurve, s.dcurve, s.rcurve);
+    const bool on = character->on;
+    const double ae = on ? cv.envScale[0] : 1.0;
+    const double cut = on ? cv.cutoffRatio[0] : 1.0;
+    env.setStages(s.attack * ae, s.decay * ae, s.sustain, s.release * ae, s.acurve, s.dcurve, s.rcurve);
     const bool sq = s.mode == kSquare;
     const double fast = sr * kOver;
     const double glideK = s.glide > 0 ? 1 - std::exp(-1 / (sr * s.glide)) : 1.0;
     const double dcR = 1 - (2 * kPi * kDcHz) / fast;
     const double airK = 1 - std::exp(-1 / (kAirSec * sr));
     const bool pitchMoving = currentHz != targetHz;
-    double pitch = currentHz * std::pow(2.0, s.bend / 12);
+    double played = currentHz * std::pow(2.0, s.bend / 12);
     for (int i = 0; i < count; ++i) {
       if (currentHz != targetHz) {
         currentHz += (targetHz - currentHz) * glideK;
         if (std::fabs(currentHz - targetHz) < 0.01) currentHz = targetHz;
       }
-      if (pitchMoving) pitch = currentHz * std::pow(2.0, s.bend / 12);
-      const double formant = formantHz(c.ctl(ids::formant, i), c.ctl(ids::track, i), pitch, sr);
+      if (pitchMoving) played = currentHz * std::pow(2.0, s.bend / 12);
+      double pitch = played;
+      if (on) {
+        cv.tick(69 + 12 * std::log2(played / 440));
+        pitch = played * std::pow(2.0, cv.cents[0] / 1200);
+      }
+      const double formant = formantHz(c.ctl(ids::formant, i) * cut, c.ctl(ids::track, i), played, sr);
       const double inc = pitch / fast;
       const double gain = env.next() * velocity * c.ctl(ids::level, i);
       double rise = 0, fall = 0, drive = 0, norm = 1;
@@ -285,6 +304,7 @@ struct Voice {
 struct Device : Base {
   Params params;
   Pool<Voice> voices;
+  Character character;
   int voiceCount = 8;
   long long clock = 0;
   struct Event { int kind; double note; double velocity; bool slide; };
@@ -297,8 +317,11 @@ struct Device : Base {
 
   void pd_init(double sr) {
     sampleRate = sr;
+    character = Character();
+    character.init(sr);
     voices.reserve(kFirstVoices, [](Voice&) {});
-    for (auto& v : voices) v.init(sr);
+    int slot = 0;
+    for (auto& v : voices) v.init(sr, &character, slot++);
     params = Params();
     voiceCount = 8;
     clock = 0;
@@ -349,7 +372,14 @@ struct Device : Base {
   bool pd_work_wanted() { return voices.wanted(); }
   void pd_work() {
     const double sr = sampleRate;
-    voices.build([sr](Voice& v) { v.init(sr); });
+    const Character* ch = &character;
+    int slot = voices.size();
+    voices.build([sr, ch, &slot](Voice& v) { v.init(sr, ch, slot++); });
+  }
+
+  /** character()'s voice half (formant.mjs's setCharacter). */
+  void pd_character(unsigned int seed, double drift, double spread, double tracking) {
+    character.set(seed, drift, spread, tracking);
   }
   void pd_work_done() { voices.install(); }
   void pd_work_release() { voices.release(); }

@@ -28,7 +28,7 @@ const { speechRoot, cachedSpeech, renderSpeech, parseSpeech, voiceInstalled } = 
 const { analyzeSlices } = require('./analysis');
 const { ensurePoptartExtension, ensureDeviceExtension, userExtensionsDir, sclangStartupFile } = require('./extensions');
 const {
-  nativeDevice, internalDevice, isStepped, deviceParam, deviceParamArgs, devicePositions, paramPosition, deviceStateText, readDeviceState,
+  nativeDevice, internalDevice, characterArgs, isStepped, deviceParam, deviceParamArgs, devicePositions, paramPosition, deviceStateText, readDeviceState,
   readDeviceLive,
 } = require('./native-devices');
 const { wavFrameLength, writeWav } = require('./wav');
@@ -1562,6 +1562,24 @@ class OscEngine {
   // birth arg (0 = A, 1 = B, -1 = neither); this only starts/stops the readers. Idempotent.
   deckMeters(on) {
     this._send('/poptart/deckMeters', [on ? 1 : 0]);
+  }
+
+  /**
+   * The song's character (pattern-core's character.mjs): every knob as an absolute number -
+   * { drift, spread, tracking, drive, tone, bump, wow, flutter, hiss, bits, rate } - or null for
+   * off. The output keys are the engine's own Character device on the main output pair (see
+   * \poptart_finish), there while any of them is on and gone when none is; the voice keys go on to
+   * every open native synth, and to each as it opens (character[\setVoice] in poptart.scd,
+   * E.setVoiceCharacter in engine/character.js). One message carries both halves.
+   */
+  setCharacter(settings) {
+    const device = internalDevice('Character');
+    const args = characterArgs(device, settings);
+    if (!device && settings && (settings.drive > 0 || settings.tone < 20000 || settings.bump > 0 || settings.wow > 0
+      || settings.flutter > 0 || settings.hiss > -120 || settings.bits < 24 || settings.rate < 48000)) {
+      this._warnOnce('character-missing', '[poptart] this build of the device extension has no Character device, so character() leaves the output as it is');
+    }
+    this._send('/poptart/character', args);
   }
 
   // The headphone section (see \poptart_headphones): `level` the volume and `mix` cue (0) to

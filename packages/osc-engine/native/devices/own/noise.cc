@@ -8,9 +8,12 @@
 // Two places are held to the JavaScript bit for bit, because a last-bit difference in either
 // grows into a different sound: the chaotic map (see logistic below) and the clocks, which count
 // in whole steps of 2^-32 of a cycle so no engine rounds a phase (see kCycle).
+//
+// CHARACTER is own/dsp/character.h, applied as noise.mjs says: the clocked colors' two clocks.
 
 #include "own/pd-own.h"
 #include "own/dsp/adsr.h"
+#include "own/dsp/character.h"
 #include "pd-own-ids.h"
 
 namespace pd_Noise {
@@ -254,9 +257,13 @@ struct Voice {
   int holds = 0;
   double l1 = 0, l2 = 0, r1 = 0, r2 = 0;
   double dcInL = 0, dcOutL = 0, dcInR = 0, dcOutR = 0;
+  const Character* character = nullptr;
+  CharacterVoice<2> cv;
 
-  void init(double sr, const Scales* scales) {
+  void init(double sr, const Scales* scales, const Character* ch, int slot) {
     sampleRate = sr;
+    character = ch;
+    cv.bind(ch, slot);
     a.scales = scales;
     b.scales = scales;
     a.reset();
@@ -297,20 +304,30 @@ struct Voice {
     const double sr = sampleRate;
     env.setStages(p.attack, p.decay, p.sustain, p.release, p.acurve, p.dcurve, p.rcurve);
     const bool pitchMoving = c.isMoving(ids::pitch);
-    double clock = toGrid(std::fmin(0.5, std::fmax(0.1 / sr, midiToHz(note + c.ctl(ids::pitch, 0) + p.bend) / sr)));
+    const bool on = character->on;
+    double ca = 0;
+    double cb = 0;
+    if (on) {
+      cv.skip(count, note + c.ctl(ids::pitch, 0) + p.bend);
+      ca = cv.cents[0] / 100;
+      cb = cv.cents[1] / 100;
+    }
+    double clock = toGrid(std::fmin(0.5, std::fmax(0.1 / sr, midiToHz(note + c.ctl(ids::pitch, 0) + p.bend + ca) / sr)));
+    double clockB = on ? toGrid(std::fmin(0.5, std::fmax(0.1 / sr, midiToHz(note + c.ctl(ids::pitch, 0) + p.bend + cb) / sr))) : clock;
     const double dcR = 1 - (2 * kPi * kDcHz) / sr;
     double lastTone = -1;
     double toneK = 1;
     for (int i = 0; i < count; ++i) {
       if (pitchMoving && i > 0) {
-        clock = toGrid(std::fmin(0.5, std::fmax(0.1 / sr, midiToHz(note + c.ctl(ids::pitch, i) + p.bend) / sr)));
+        clock = toGrid(std::fmin(0.5, std::fmax(0.1 / sr, midiToHz(note + c.ctl(ids::pitch, i) + p.bend + ca) / sr)));
+        clockB = on ? toGrid(std::fmin(0.5, std::fmax(0.1 / sr, midiToHz(note + c.ctl(ids::pitch, i) + p.bend + cb) / sr))) : clock;
       }
       const double character = std::fmin(1.0, std::fmax(0.0, c.ctl(ids::character, i)));
       const double span = std::pow(1000.0, character);
       const double density = toGrid((20 * span) / sr);
       const double bandRate = toGrid(std::fmin(0.5, (4 * span) / sr));
       const double x = a.sample(p.color, clock, density, character, p.ring, p.brownK, bandRate);
-      const double y = b.sample(p.color, clock, density, character, p.ring, p.brownK, bandRate);
+      const double y = b.sample(p.color, clockB, density, character, p.ring, p.brownK, bandRate);
       const double width = std::fmin(1.0, std::fmax(0.0, c.ctl(ids::width, i)));
       const double norm = 1 / std::sqrt(1 + width * width);
       double l = (x + width * y) * norm;
@@ -344,6 +361,7 @@ struct Device : Base {
   int voiceCount = 8;
   long long clock = 0;
   unsigned int seed = 1;
+  Character character;
   struct Event { int kind; double note; double velocity; };
   Event events[64];
   int eventCount = 0;
@@ -352,7 +370,10 @@ struct Device : Base {
     sampleRate = sr;
     scales.init(sr);
     voices.reserve(kFirstVoices, [](Voice&) {});
-    for (auto& v : voices) v.init(sr, &scales);
+    character = Character();
+    character.init(sr);
+    int slot = 0;
+    for (auto& v : voices) v.init(sr, &scales, &character, slot++);
     params = Params();
     params.ring = std::exp(-1 / (kCrackleRing * sr));
     params.brownK = onePoleK(kBrownHz, sr);
@@ -406,7 +427,14 @@ struct Device : Base {
   void pd_work() {
     const double sr = sampleRate;
     Scales* sc = &scales;
-    voices.build([sr, sc](Voice& v) { v.init(sr, sc); });
+    const Character* ch = &character;
+    int slot = voices.size();
+    voices.build([sr, sc, ch, &slot](Voice& v) { v.init(sr, sc, ch, slot++); });
+  }
+
+  /** character()'s voice half (noise.mjs's setCharacter). */
+  void pd_character(unsigned int seed, double drift, double spread, double tracking) {
+    character.set(seed, drift, spread, tracking);
   }
   void pd_work_done() { voices.install(); }
   void pd_work_release() { voices.release(); }
@@ -434,6 +462,7 @@ struct Device : Base {
     voice->age = clock++;
     seed = static_cast<unsigned int>(seed * 1664525u + 1013904223u);
     voice->noteOn(note, velocity, seed);
+    if (character.on) voice->cv.noteOn(note + ctl(ids::pitch, 0) + params.bend);
     voice->holds = holds;
   }
 

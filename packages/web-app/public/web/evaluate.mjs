@@ -9,7 +9,7 @@
 // process. What remains is the pattern language, which is the part both builds share and the
 // part that must not differ - and the two decks of the DJ desk, keyed as the desktop keys them.
 
-import { createBlockEvaluator, GROOVE_BLOCK, SCALE_BLOCK, TEMPO_BLOCK } from './block-eval.mjs';
+import { createBlockEvaluator, CHARACTER_BLOCK, GROOVE_BLOCK, SCALE_BLOCK, TEMPO_BLOCK } from './block-eval.mjs';
 
 /** Cycles built up front, to surface an error in the buffer rather than in the audio thread. */
 const DRY_RUN_CYCLES = 8;
@@ -188,6 +188,9 @@ export function createEvaluator({ patternCore, engine, transport, prebakeDefs = 
     scale: null,
     groove: null,
     bpm: null,
+    // What character() left in force. Only deck A's reaches the engine: it colors the one output
+    // the room hears (see applyCharacter).
+    character: null,
     // Whether the arrangement's loop regions are armed. On, everywhere but the DJ desk, which
     // opens with them off so a song runs start to end like a record (see setLoops).
     loopsOn: true,
@@ -203,6 +206,19 @@ export function createEvaluator({ patternCore, engine, transport, prebakeDefs = 
     cycleNow: (deck) => clockOf(deck).cycleAt(engine.getTime()),
     cps: () => transport.cps,
   }) ?? null;
+
+  // What the engine was last told, as JSON, so an evaluation that leaves the character as it was
+  // sends nothing.
+  let sentCharacter = null;
+
+  /** Hands deck A's character to the engine: the resolved settings, or every knob off. */
+  function applyCharacter(settings) {
+    const s = settings ?? patternCore.CHARACTER_OFF;
+    const json = JSON.stringify(s);
+    if (json === sentCharacter) return;
+    sentCharacter = json;
+    engine.setCharacter?.({ ...s });
+  }
 
   const say = (line) => {
     eventLog.push(line);
@@ -306,6 +322,9 @@ export function createEvaluator({ patternCore, engine, transport, prebakeDefs = 
     // ...and the same for the buffer's feel (see setgroove below).
     const grooveBefore = patternCore.globalGroove();
     patternCore.restoreGlobalGroove(null);
+    // ...and its character (see character below): a buffer whose character() line was deleted
+    // plays without one.
+    patternCore.restoreGlobalCharacter(null);
     // The global scale and feel hold deck A's at rest (every reader outside an evaluation means
     // the main deck's), so a deck B evaluation borrows them and puts deck A's back however it ends.
     const putBackGlobals = () => {
@@ -313,6 +332,8 @@ export function createEvaluator({ patternCore, engine, transport, prebakeDefs = 
       patternCore.setGlobalScale(decks.a.scale ?? null);
       patternCore.restoreGlobalGroove(decks.a.groove ?? null);
     };
+    // The character global always goes back to deck A's, however the evaluation ends.
+    const putBackCharacter = () => patternCore.restoreGlobalCharacter(decks.a.character ?? null);
 
     let sawSetbpm = false;
     const hostBuilders = {
@@ -338,6 +359,12 @@ export function createEvaluator({ patternCore, engine, transport, prebakeDefs = 
       setgroove: (shape, depth) => {
         patternCore.setGlobalGroove(shape, depth === undefined ? 1 : depth);
         return GROOVE_BLOCK;
+      },
+      // The song's character - the voices' drift and spread and the finish on the output (see
+      // pattern-core's character.mjs). Hoisted on the same terms as setgroove.
+      character: (...args) => {
+        patternCore.setGlobalCharacter(...args);
+        return CHARACTER_BLOCK;
       },
       // Sample packs from a repository (remote-packs.mjs). The host reads every samples() in the
       // buffer before evaluating, so by here a literal one has usually been read already; this
@@ -404,12 +431,22 @@ export function createEvaluator({ patternCore, engine, transport, prebakeDefs = 
           // as above
         }
       }
+      // ...and character(), on the same terms again: the song's sound is the whole song's.
+      for (const b of blocks) {
+        if (!patternCore.isBareCallBlock(b.code, 'character')) continue;
+        try {
+          evalBlock(b.code, b.start, b.label);
+          hoisted.set(b, CHARACTER_BLOCK);
+        } catch {
+          // as above
+        }
+      }
 
       evaluated = blocks.map((b) => {
         try {
           const value = hoisted.has(b) ? hoisted.get(b) : asBlock(b, () => evalBlock(b.code, b.start, b.label));
           const isPattern = value instanceof patternCore.Sig;
-          const setupValue = value === TEMPO_BLOCK || value === SCALE_BLOCK || value === GROOVE_BLOCK || value?.poptartArrangeBlock;
+          const setupValue = value === TEMPO_BLOCK || value === SCALE_BLOCK || value === GROOVE_BLOCK || value === CHARACTER_BLOCK || value?.poptartArrangeBlock;
           // Only a NAMED block promises sound. Anything anonymous that makes none is a setup
           // block - declarations shared downward, a language extension, a side effect.
           if (!isPattern && !setupValue && !b.label.startsWith('$')) {
@@ -447,6 +484,7 @@ export function createEvaluator({ patternCore, engine, transport, prebakeDefs = 
       patternCore.restoreRolls(definitionsBefore, 'buffer', deck);
       patternCore.setGlobalScale(scaleBefore);
       patternCore.restoreGlobalGroove(grooveBefore);
+      putBackCharacter(); // the engine keeps the character it has
       patternCore.setDefOwner('a');
       throw err;
     }
@@ -456,7 +494,10 @@ export function createEvaluator({ patternCore, engine, transport, prebakeDefs = 
     // What setscale() and setgroove() left in force are this deck's; the globals go back to deck A's.
     const scale = (d.scale = patternCore.globalScale());
     const sessionFeel = (d.groove = patternCore.globalGroove());
+    d.character = patternCore.globalCharacter();
     putBackGlobals();
+    putBackCharacter();
+    if (deck === 'a') applyCharacter(d.character);
     const groove = sessionFeel ? { shape: sessionFeel.text, depth: sessionFeel.depth } : null;
     // A buffer with no setbpm() has the default as its native tempo; the clock itself simply
     // stays where it was.

@@ -18,11 +18,19 @@
 // There is no filter. One filter per synth would be a worse copy of the Filter effect, which
 // sits on the chain after any instrument, takes an `env()` on its cutoff as its envelope, and
 // draws its response - and it costs nothing to put one there.
+//
+// CHARACTER (dsp/character.mjs) treats every unison copy as an oscillator of its own: each of
+// osc 1's copies, each of osc 2's and the sub wanders and sits off tune on its own, all of them
+// take the keyboard's tracking error, and the amplitude envelope's stage times have the slot's
+// tolerance. With it on every copy runs free from
+// 150 Hz up, and below that a note starts each copy where the unison spread starts it (Phase
+// Rand), so a bass note hits the same way every time. There is no filter.
 
 import { defineDevice } from '../descriptor.mjs';
 import { PHASE_WARPS, WARP_MODES } from '../dsp/warp.mjs';
 import { MAX_UNISON } from '../dsp/oscillator.mjs';
 import { VoiceParams, WavetableVoice, midiToHz } from '../dsp/voice.mjs';
+import { Character } from '../dsp/character.mjs';
 import { buildTable, powerOfTwoAtLeast, resampleFrame, sharedBuiltInTables, tableFromMips } from '../dsp/tables.mjs';
 import { framesOf } from '../dsp/wavfile.mjs';
 
@@ -275,7 +283,8 @@ export class WavetableSynth {
     // A copy, so a table loaded into this instance never reaches another synth's list.
     this.tables = [...(tables ?? sharedBuiltInTables())];
     this.subTable = subTableOf(this.tables);
-    this.voices = Array.from({ length: 16 }, () => new WavetableVoice(sampleRate)); // the old most, so a count up to it is there at once (and the desktop starts with the same)
+    this.character = new Character(sampleRate);
+    this.voices = Array.from({ length: 16 }, (_, i) => new WavetableVoice(sampleRate, this.character, i)); // the old most, so a count up to it is there at once (and the desktop starts with the same)
     this.params = new VoiceParams();
     this.voiceCount = 8;
     this.clock = 0;          // bumped per note, so "oldest" has a meaning
@@ -312,8 +321,11 @@ export class WavetableSynth {
     if (Number.isFinite(count)) this.voiceCount = Math.max(1, Math.round(count));
     // The voices are made as the count asks for them - there is no most - so a count past what is made
     // grows the list, once, at the new high mark.
-    while (this.voices.length < this.voiceCount) this.voices.push(new WavetableVoice(this.sampleRate));
+    while (this.voices.length < this.voiceCount) this.voices.push(new WavetableVoice(this.sampleRate, this.character, this.voices.length));
   }
+
+  /** character()'s voice half: the engine's seed for this device, and the three amounts. */
+  setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
 
   /** The table an index names; a slot nothing has been loaded into plays the first table. */
   tableFor(index) {

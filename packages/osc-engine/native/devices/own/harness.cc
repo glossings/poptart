@@ -10,7 +10,7 @@
 //
 //   harness <device> <sampleRate> <frames> <blockSize> [bpm] [-k 0|1] [-n frame:note:vel ...]
 //            [-S control:slot:rate:channels:frameLength:file ...] [-H control:slot:file ...]
-//            [-A control:file ...] [-R file] [-r frame:0|1 ...]
+//            [-A control:file ...] [-R file] [-r frame:0|1 ...] [-C seed:drift:spread:tracking]
 //
 // stdin, little-endian: the parameter values in REAL UNITS (the position-to-value conversion is
 // pd_denormalize's job and is tested separately), then the input as interleaved stereo floats.
@@ -117,6 +117,9 @@ int main(int argc, char** argv) {
   std::vector<Moving> moving;
   const char* reportFile = nullptr;
   int keyPatched = -1;
+  // -C: character()'s voice half, said every block as the UGen says it (cmdCharacter).
+  unsigned int characterSeed = 0;
+  double characterDrift = 0, characterSpread = 0, characterTracking = 0;
   double loopSec = -1;   // -L: how late a chain in the device's feedback loop returns, as the UGen says it
   bool oneByOne = false;
   int workDelay = 0;
@@ -198,6 +201,10 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[i], "-r") == 0 && i + 1 < argc) {
       int frame = 0, on = 1;
       if (std::sscanf(argv[++i], "%d:%d", &frame, &on) == 2) runs.push_back({ frame, on != 0 });
+      continue;
+    }
+    if (std::strcmp(argv[i], "-C") == 0 && i + 1 < argc) {
+      std::sscanf(argv[++i], "%u:%lf:%lf:%lf", &characterSeed, &characterDrift, &characterSpread, &characterTracking);
       continue;
     }
     if (std::strcmp(argv[i], "-k") == 0 && i + 1 < argc) {
@@ -344,6 +351,7 @@ int main(int argc, char** argv) {
     bool running = true;
     for (const auto& one : runs) if (one.first <= at) running = one.second;
     device->running(running);
+    device->character(characterSeed, characterDrift, characterSpread, characterTracking);
     device->loop(loopSec);
     for (int ch = 0; ch < inChannels; ++ch) {
       for (int i = 0; i < n; ++i) {

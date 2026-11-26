@@ -42,6 +42,9 @@ export const SCALE_BLOCK = Object.freeze({ poptartScaleBlock: true });
 /** The same, for `setgroove(...)` - the session feel (see pattern-core's groove.mjs). */
 export const GROOVE_BLOCK = Object.freeze({ poptartGrooveBlock: true });
 
+/** The same, for `character(...)` - the song's character (see pattern-core's character.mjs). */
+export const CHARACTER_BLOCK = Object.freeze({ poptartCharacterBlock: true });
+
 /**
  * Pure helpers a prebake file may call.
  *

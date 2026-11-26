@@ -89,6 +89,10 @@ struct WavetableOscillator {
   double ratios[kMaxUnison] = { 0 };
   double gainsL[kMaxUnison] = { 0 };
   double gainsR[kMaxUnison] = { 0 };
+  // Each copy's own offset from character() (own/dsp/character.h), as a frequency ratio, set by
+  // the voice; read only while `characterOn` is set (oscillator.mjs).
+  double characterRatios[kMaxUnison] = { 1, 1, 1, 1, 1, 1, 1, 1 };
+  bool characterOn = false;
 
   /** The note in Hz with the octave setting folded in. Set per block by the voice. */
   double frequency = 440;
@@ -163,6 +167,7 @@ struct WavetableOscillator {
   int prepare() {
     int copies = static_cast<int>(clamp(jsRound(unison), 1.0, static_cast<double>(kMaxUnison)));
     fillUnison(copies, detuneCents, panSpread, ratios, gainsL, gainsR);
+    if (characterOn) for (int i = 0; i < copies; ++i) ratios[i] *= characterRatios[i];
     return copies;
   }
 

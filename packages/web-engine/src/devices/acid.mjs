@@ -69,6 +69,14 @@
 // highpass and a broad notch at 7.5 Hz, as the output stages put there - the shape of the low end
 // a note thumps with, and no DC. No saturation on the way out unless Drive asks for it.
 //
+// CHARACTER() (dsp/character.mjs, the engine's switch - not the Character control above) reaches
+// the one oscillator: its own wander, tolerance and tracking, worked out per sample from the pitch
+// as it slides. Then the ladder's cutoff tolerance, and the envelopes' times: the amp envelope's
+// rise and fall and the gate's fall, then the filter envelope's fall, plain and accented. The
+// accent sweep is a circuit, not an envelope, and keeps its times. With it on, a voice waking from
+// silence starts its oscillator anywhere in the cycle from 150 Hz up, and at the start of the
+// cycle below that, as it always did; a voice already sounding never restarts its cycle.
+//
 // Translated line for line into native/devices/own/acid.cc for the desktop, and held to it by
 // native-device-parity.test.mjs. Everything is computed in double.
 
@@ -77,6 +85,7 @@ import { at } from '../dsp/control.mjs';
 import { BlepLine } from '../dsp/blep.mjs';
 import { ANALOG_HALFBAND_A, ANALOG_HALFBAND_B, AnalogHalfband, analogClip, analogClipGain } from '../dsp/analog.mjs';
 import { midiToHz } from '../dsp/voice.mjs';
+import { Character, CharacterVoice } from '../dsp/character.mjs';
 
 /** The Cutoff knob's ends, in Hz. */
 export const ACID_CUTOFF_MIN = 314;
@@ -496,6 +505,7 @@ export class AcidSynth {
 
     // The once-a-block constants.
     this.decayK = 1;
+    this.decayTime = 1;
     this.accentK = Math.exp(-ACID_DECAY_SPANS / (ACID_ACCENT_DECAY * sr));
     this.ampK = Math.exp(-1 / (ACID_AMP_DECAY * sr));
     this.attackStep = 1 / (ACID_AMP_ATTACK * sr);
@@ -525,7 +535,17 @@ export class AcidSynth {
     this.accentLevel = 0;    // the note's velocity, when it is accented
     this.cap = 0;            // the accent sweep's capacitor, in volts of envelope
     this.sweep = 0;          // and what the circuit puts out, 0..1 of a full sweep
+
+    // character(): one voice, one oscillator.
+    this.character = new Character(sr);
+    this.cv = new CharacterVoice(this.character, 0, 1);
   }
+
+  /** character()'s voice half: the engine's seed for this device, and the three amounts. */
+  setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
+
+  /** The pitch the oscillator plays at, in semitones, for character()'s tracking. */
+  _played() { return this.pitch + acidEndOf(this.values.tuning) + this.bend; }
 
   /** The controls in real units: a number, or a block of values for one a signal is moving. */
   setParams(values) {
@@ -573,11 +593,18 @@ export class AcidSynth {
       this.sliding = true;
       this.gate = true;
       this.hold = 0;
+      if (this.character.on) this.cv.noteOn(this._played());
       return;
     }
-    if (!this.awake) this._wake();
+    const fresh = !this.awake;
+    if (fresh) this._wake();
     this.sliding = false;
     this.pitch = note;
+    if (this.character.on) {
+      this.cv.noteOn(this._played());
+      if (fresh) this.phase = this.cv.phase(0, midiToHz(this._played()), 0);
+      this._times();
+    }
     // The gate opens again: both envelopes start over, the amp from where it is.
     this.amp *= this.gain;
     this.gain = 1;
@@ -616,10 +643,27 @@ export class AcidSynth {
   _prepare() {
     const v = this.values;
     const sr = this.sampleRate;
-    this.decayK = Math.exp(-ACID_DECAY_SPANS / (Math.max(0.01, acidEndOf(v.decay)) * sr));
+    this.decayTime = Math.max(0.01, acidEndOf(v.decay));
+    this._times();
     // An RC lag: three time constants is most of the way.
     this.slideK = 1 - Math.exp(-3 / (Math.max(0.001, acidEndOf(v.slide)) * sr));
     this.capacitor = ACID_SWEEP_CAP * Math.max(0.01, acidEndOf(v.sweep));
+  }
+
+  /**
+   * The envelopes' rates from their times, each time as long as character()'s tolerance for this
+   * voice makes it (exactly the time while it is off): the amp envelope first, then the filter's.
+   */
+  _times() {
+    const sr = this.sampleRate;
+    const on = this.character.on;
+    const ae = on ? this.cv.envScale[0] : 1;
+    const fe = on ? this.cv.envScale[1] : 1;
+    this.decayK = Math.exp(-ACID_DECAY_SPANS / (this.decayTime * fe * sr));
+    this.accentK = Math.exp(-ACID_DECAY_SPANS / (ACID_ACCENT_DECAY * fe * sr));
+    this.ampK = Math.exp(-1 / (ACID_AMP_DECAY * ae * sr));
+    this.attackStep = 1 / (ACID_AMP_ATTACK * ae * sr);
+    this.gateDown = 1 / (ACID_GATE_FALL * ae * sr);
   }
 
   /** The envelopes and the accent sweep, one sample on. They run whether the voice sounds or not. */
@@ -664,6 +708,10 @@ export class AcidSynth {
     const sr = this.sampleRate;
     const line = this.line;
     const ladder = this.ladder;
+    // character(): the oscillator's offset and the ladder's tolerance, nothing while it is off.
+    const on = this.character.on;
+    const cv = this.cv;
+    const cut = on ? cv.cutoffRatio[0] : 1;
     let y = 0;
     for (let i = 0; i < count; i++) {
       const j = offset + i;
@@ -677,7 +725,13 @@ export class AcidSynth {
         if (Math.abs(this.target - this.pitch) < 1e-6) this.pitch = this.target;
       }
       const bend = this.bendArray ? this.bendArray[j] : this.bend;
-      const dt = Math.min(ACID_TOP, midiToHz(this.pitch + at(p.tuning, j) + bend) / sr);
+      const played = this.pitch + at(p.tuning, j) + bend;
+      let cents = 0;
+      if (on) {
+        cv.tick(played);
+        cents = cv.cents[0] / 100;
+      }
+      const dt = Math.min(ACID_TOP, midiToHz(played + cents) / sr);
 
       // The saw, and the square its shaper makes of it.
       const w = Math.min(1, Math.max(0, at(p.waveform, j)));
@@ -707,7 +761,7 @@ export class AcidSynth {
       const r = acidSkew(resonance);
       const character = Math.min(1, Math.max(0, at(p.character, j)));
       const k = acidFeedback(character) * r;
-      const hz = at(p.cutoff, j) * Math.pow(2, octaves);
+      const hz = at(p.cutoff, j) * cut * Math.pow(2, octaves);
       ladder.set(hz, k, character, r);
       const makeup = acidMakeup(r, character, k, hz);
       const filtered = ladder.process(x) * makeup;

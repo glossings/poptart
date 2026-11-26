@@ -118,7 +118,7 @@ const NAME_ARG_CALLS = new Set([
   // say()'s METHOD form: .say("hi there") is one phrase, said on every note. The builder form is
   // speech-mode mini (see isPatternPosition). The voice (the second argument) stays a pattern.
   'say',
-  'synth', 'fx', 'setscale', 'setgroove', 'as', 'midi', 'audio', 'env', 'input', 'copy', 'pcopy', 'lfo', 'midicc', 'midikeys', 'osc', 'pianoroll',
+  'synth', 'fx', 'setscale', 'setgroove', 'character', 'as', 'midi', 'audio', 'env', 'input', 'copy', 'pcopy', 'lfo', 'midicc', 'midikeys', 'osc', 'pianoroll',
   // `.scale("<F2:minor F2:major>")` is deliberately NOT here: it takes a pattern of scale names, and
   // reads a plain "F minor" back off the literal as one name (see Sig#scale).
   // `.bus("<reverb delay>")` / `.bsend(...)` are deliberately NOT here: a send's destination is a
@@ -162,7 +162,7 @@ const NAME_ARG_CALLS = new Set([
 // (.synth("Serum 2", "<state>")), an lfo() options object, pianoroll()'s grid, roll()'s drawn
 // notes, input()'s channel numbers (a hardware channel is wiring, not something that can vary per
 // step). param() is excluded: its second argument is the value pattern.
-const NAME_ONLY_CALLS = new Set(['samples', 'synth', 'fx', 'lfo', 'pianoroll', '_arrange', '_roll', 'roll', '_shape', 'shape', '_auto', 'auto', '_preset', '_pack', '_slices', '_groove', 'setgroove', 'midicc', 'midikeys', 'osc', 'input', 'copy', 'pcopy']);
+const NAME_ONLY_CALLS = new Set(['samples', 'synth', 'fx', 'lfo', 'pianoroll', '_arrange', '_roll', 'roll', '_shape', 'shape', '_auto', 'auto', '_preset', '_pack', '_slices', '_groove', 'setgroove', 'character', 'midicc', 'midikeys', 'osc', 'input', 'copy', 'pcopy']);
 
 // Callee names whose METHOD form takes a literal name while the same-named builder takes mini:
 // .se("hits/stab.wav") is a plain path (a "/" would be a mini operator) and .sr("stab") a plain

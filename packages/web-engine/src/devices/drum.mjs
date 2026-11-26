@@ -58,6 +58,12 @@
 // note can land a sample after the note does when both are rounded to the sample grid. Level and
 // the track's bend follow as the hit plays.
 //
+// CHARACTER (dsp/character.mjs) reaches the Drum as each voice's tolerances, spread alone, since
+// its hits ring on voices of their own as a set of drum circuits would: the body's modes sit a few
+// cents off together, and Decay runs a little long or short, the Drop's fall with it as a share of
+// Decay. The noise, the click and the filter are left as they are. No drift, no tracking, and the
+// modes start at zero phase as they always do.
+//
 // Translated line for line into native/devices/own/drum.cc for the desktop, and held to it by
 // native-device-parity.test.mjs. Everything is computed in double and written to the output once
 // per sample, as the C++ does.
@@ -66,6 +72,7 @@ import { defineDevice } from '../descriptor.mjs';
 import { at } from '../dsp/control.mjs';
 import { Ladder, Svf } from '../dsp/filters.mjs';
 import { midiToHz } from '../dsp/voice.mjs';
+import { Character, CharacterVoice } from '../dsp/character.mjs';
 
 /** How many modes the body has. */
 export const DRUM_MODES = 6;
@@ -324,8 +331,12 @@ class DrumNoise {
 }
 
 class DrumVoice {
-  constructor(sampleRate) {
+  constructor(sampleRate, character, slot) {
     this.sampleRate = sampleRate;
+    this.character = character;
+    this.cv = new CharacterVoice(character, slot, 1);
+    // Character's tolerance on the body's pitch for this hit, in semitones.
+    this.detune = 0;
     this.phase = new Float64Array(DRUM_MODES);
     this.env = new Float64Array(DRUM_MODES);
     this.ratios = new Float64Array(DRUM_MODES);
@@ -405,8 +416,12 @@ class DrumVoice {
     this.click = 1;
     this.rng.seed(seed);
     const sr = this.sampleRate;
+    const on = this.character.on;
+    if (on) this.cv.noteOn(note);
+    this.detune = on ? this.cv.spreadCents[0] / 100 : 0;
+    const es = on ? this.cv.envScale[0] : 1;
     this.norm = drumModes(at(p.material, j), at(p.edge, j), this.ratios, this.levels);
-    const decay = Math.max(MIN_SEC, at(p.decay, j));
+    const decay = Math.max(MIN_SEC, at(p.decay, j)) * es;
     const d = decay * sr;
     const tilt = 1 - Math.min(1, Math.max(0, at(p.ring, j)));
     for (let k = 0; k < DRUM_MODES; k++) this.gains[k] = Math.exp((-LN1000 * Math.pow(this.ratios[k], tilt)) / d);
@@ -482,7 +497,7 @@ class DrumVoice {
     const levels = this.levels;
     const gains = this.gains;
     const bendMoving = s.bendArray !== null;
-    let hz = midiToHz(this.note + this.pitch + s.bendAt(offset));
+    let hz = midiToHz(this.note + this.pitch + s.bendAt(offset) + this.detune);
     const clickG = Math.exp(-LN1000 / (CLICK_SEC * sr));
     const velocity = this.velocity;
     const norm = this.norm;
@@ -492,7 +507,7 @@ class DrumVoice {
 
     for (let i = 0; i < count; i++) {
       const j = offset + i;
-      if (bendMoving && i > 0) hz = midiToHz(this.note + this.pitch + s.bendAt(j));
+      if (bendMoving && i > 0) hz = midiToHz(this.note + this.pitch + s.bendAt(j) + this.detune);
 
       // The body: every mode at the lowest one's frequency times its ratio, raised by the drop.
       const semis = this.drop * this.dropEnv;
@@ -598,7 +613,8 @@ class DrumVoice {
 export class DrumSynth {
   constructor(sampleRate) {
     this.sampleRate = sampleRate;
-    this.voices = Array.from({ length: 16 }, () => new DrumVoice(sampleRate));
+    this.character = new Character(sampleRate);
+    this.voices = Array.from({ length: 16 }, (_, i) => new DrumVoice(sampleRate, this.character, i));
     this.voiceCount = 8;
     this.clock = 0;
     this.seed = 1;
@@ -623,8 +639,11 @@ export class DrumSynth {
     }
     const count = at(s.values.voices, 0);
     if (Number.isFinite(count)) this.voiceCount = Math.max(1, Math.round(count));
-    while (this.voices.length < this.voiceCount) this.voices.push(new DrumVoice(this.sampleRate));
+    while (this.voices.length < this.voiceCount) this.voices.push(new DrumVoice(this.sampleRate, this.character, this.voices.length));
   }
+
+  /** character()'s voice half: the engine's seed for this device, and the three amounts. */
+  setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
 
   /** The track's bend in semitones, which moves every body. */
   setBend(bend) {
