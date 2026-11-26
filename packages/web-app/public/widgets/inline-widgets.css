@@ -48,6 +48,30 @@
   box-shadow: 0 0 0 1px var(--accent);
 }
 
+/* Learn mode: every control a MIDI controller can move is a target; the one waiting for the
+   hardware pulses. The border only changes its style and color, so nothing moves. */
+body.iw-learn .CodeMirror-widget .iw-slider,
+body.iw-learn .CodeMirror-widget .iw-knob,
+body.iw-learn .CodeMirror-widget .iw-toggle,
+body.iw-learn .CodeMirror-widget .iw-button,
+body.iw-learn .iw-xy .iw-pad {
+  cursor: crosshair;
+  border-style: dashed;
+  border-color: #c678dd;
+}
+body.iw-learn .iw-pads .iw-pad-grid,
+body.iw-learn .CodeMirror-widget .iw-learning,
+body.iw-learn .iw-xy.iw-learning .iw-pad,
+body.iw-learn .iw-pads.iw-learning .iw-pad-grid {
+  border-style: solid;
+  box-shadow: 0 0 0 2px #c678dd;
+  animation: iw-learn 0.9s ease-in-out infinite alternate;
+}
+@keyframes iw-learn {
+  from { box-shadow: 0 0 0 1px #c678dd; }
+  to { box-shadow: 0 0 0 3px #c678dd; }
+}
+
 /* A device window's switch, in the code. */
 .CodeMirror-widget .iw-switch {
   font-size: 10px;
@@ -417,4 +441,54 @@ body.iw-resizing * {
   top: 0;
   z-index: 0;
   pointer-events: none;
+}
+
+/* pads(): drum pads four to a row, pad 0 at the bottom left; each one the call's { size }. A pad is
+   lit while it is held, in the accent. The ⌨ beside them lends them the typing keyboard. */
+.iw-pads {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+}
+.iw-pad-grid {
+  --pad: 28px;
+  display: grid;
+  grid-template-columns: repeat(4, var(--pad));
+  grid-auto-rows: var(--pad);
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+}
+.iw-pad-cell {
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--bg-raised);
+  color: var(--text-dim);
+  font-size: 9px;
+  line-height: 1;
+  padding: 2px 3px;
+  cursor: pointer;
+  user-select: none;
+}
+.iw-pad-cell.none {
+  visibility: hidden;
+}
+.iw-pad-cell.on {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg);
+}
+/* The piano roll's ⌨, as it draws it. */
+.iw-pad-keys {
+  font-size: 17px;
+  padding: 0 7px;
+}
+.iw-pad-keys.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 700;
 }

@@ -33,6 +33,38 @@ import * as M from './widget-math.mjs';
 import { editOutsideHistory } from './history-rebase.mjs';
 
 const INLINE_KINDS = new Set(['slider', 'knob', 'toggle', 'button', 'meter']);
+const HARDWARE = new Set(['slider', 'knob', 'toggle', 'button', 'xy', 'pads']); // what a MIDI controller moves
+
+// The typing keyboard's keys for pads(), bottom row first, as a drum controller lays its pads out:
+// pad 0 is z, pad 15 is 4. Fewer pads use fewer rows, from the bottom.
+const PAD_KEY_ROWS = [['z', 'x', 'c', 'v'], ['a', 's', 'd', 'f'], ['q', 'w', 'e', 'r'], ['1', '2', '3', '4']];
+const PAD_OF_KEY = new Map(PAD_KEY_ROWS.flatMap((row, r) => row.map((k, c) => [k, r * 4 + c])));
+// How long a pad stays lit for a hit with no release of its own to wait for.
+const PAD_FLASH_MS = 120;
+
+// The pads the typing keyboard plays (its ⌨ on), one for the page: `{ w, hit(pad, down) }` or null.
+let padsKeys = null;
+
+/** Whether a pads() widget has the typing keyboard. */
+export function padsKeyboardOn() {
+  return !!padsKeys;
+}
+
+/** The typing keyboard leaves the pads it was playing. */
+export function padsKeyboardOff() {
+  padsKeys?.off();
+}
+
+/**
+ * A key going down (`down`) or up while a pads() widget has the typing keyboard: true when it is
+ * one of its pads' keys, which it hits (or lets go of).
+ */
+export function padsKey(key, down) {
+  const pad = PAD_OF_KEY.get(String(key).toLowerCase());
+  if (!padsKeys || pad === undefined || pad >= padsKeys.count()) return false;
+  padsKeys.hit(pad, down);
+  return true;
+}
 const AUDIO_KINDS = new Set(['scope', 'spectrum', 'waveform', 'imager', 'meter']);
 const SQUARE_DISPLAYS = new Set(['imager', 'chroma']);
 
@@ -47,6 +79,30 @@ const WHEEL_STEP = 0.02;
 const FRAME_POLL_MS = 40;
 const WINDOW_PREFETCH = 4; // cycles of headroom before a display's data runs out
 const LEVEL_KEEP_MS = 20000;
+
+// Learn mode (see learnControl): one for the whole page, whichever editor's control is clicked.
+// `{ say, w, learner, unlisten, stopFor }` while on, else null.
+let learning = null;
+
+// What learn asks the hand to move, by the kind of control waiting.
+const MOVE_WHAT = {
+  pads: 'the first pad',
+  slider: 'a knob or fader',
+  knob: 'a knob or fader',
+  xy: 'an xy pad or two knobs',
+  toggle: 'a key, pad or button',
+  button: 'a key, pad or button',
+};
+
+/** Whether learn mode is on. */
+export function widgetLearnOn() {
+  return !!learning;
+}
+
+/** Ends learn mode, if it is on. `said` puts "learn off" where its prompts went. */
+export function endWidgetLearn(said = false) {
+  learning?.stopFor(said);
+}
 
 let cssLoaded = false;
 function loadCss() {
@@ -68,7 +124,9 @@ function loadCss() {
  * is told once a folded control's new row has reached the host, so the highlighter can fetch the
  * steps that row now makes (a set changes what sounds without an evaluation). `trackColor(label)`, when
  * given, is the color a track is drawn in across the app; without it a track takes its .color()
- * or its name's own from the palette.
+ * or its name's own from the palette. `listenHardware(fn)` hears the MIDI that moves the controls
+ * (`{ type, device, channel, num, value }`, see pattern-core's widget-midi.mjs) until the function
+ * it returns is called; `say(text)` puts learn mode's prompts where a person reads them.
  */
 export function createInlineWidgets({
   cm,
@@ -81,6 +139,9 @@ export function createInlineWidgets({
   litSpans = () => [],
   gridChanged = null,
   trackColor = null,
+  listenHardware = null,
+  say = null,
+  onPadsKeys = null,
   doc = typeof document !== 'undefined' ? document : null,
   win = typeof window !== 'undefined' ? window : null,
 }) {
@@ -312,7 +373,8 @@ export function createInlineWidgets({
   function push(w, value, release = false) {
     const at = keyOf(w);
     if (at == null) return; // not evaluated yet: the code is all there is, and it has been written
-    if (w.kind === 'button') return pushEdge(w, at, value, release);
+    // A button's every edge, and every hit of a pad, reaches the host: none is a newer value of another.
+    if (w.kind === 'button' || w.kind === 'pads') return pushEdge(w, at, value, release);
     const fold = FOLDED.has(w.kind);
     w.lastValue = value;
     // A fold's row has just been written, so where its text is goes with the value: a count
@@ -676,6 +738,16 @@ export function createInlineWidgets({
       w.widgetMark = cm.setBookmark(mark.find(), { widget: w.el, insertLeft: false, handleMouseEvents: true });
     }
     w.marker = () => w.widgetMark ?? rows.get(anchorLine(w))?.lw ?? null;
+    // While learning, a press on a control picks it to learn instead of moving it: taken here, in
+    // the capture phase, before the control's own drag hears it.
+    if (HARDWARE.has(w.kind)) {
+      w.el.addEventListener('pointerdown', (e) => {
+        if (!learning || e.button !== 0) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        learnControl(w);
+      }, true);
+    }
     return w;
   }
 
@@ -696,6 +768,7 @@ export function createInlineWidgets({
   }
 
   function destroy(w) {
+    w.dispose?.();
     w.widgetMark?.clear();
     if (!w.folded) w.mark?.clear();
     w.el?.remove();
@@ -754,6 +827,25 @@ export function createInlineWidgets({
     }, { passive: false });
   }
 
+  // What a knob or fader on a controller does to a slider or a knob: the drag's own moves, with
+  // the control held while it turns (see hardware below).
+  function rangedHand(w, root) {
+    return {
+      move: (_axis, p) => setRanged(w, valAt(rangedState(w), p)),
+      position: () => posOf(rangedState(w)),
+      press() {
+        w.dragging = true;
+        root.classList.add('dragging');
+      },
+      release() {
+        w.dragging = false;
+        root.classList.remove('dragging');
+        release(w);
+      },
+      flip() {},
+    };
+  }
+
   const BUILDERS = {
     // The piano roll's box slider: a value box with a fill behind the number, dragged sideways.
     slider(w) {
@@ -784,6 +876,7 @@ export function createInlineWidgets({
         },
       });
       onWheel(root, w);
+      w.hw = rangedHand(w, root);
       addGrip(w, root, { box: true, current: () => boxOf(w), preview: (b) => sizeBox(root, b) });
       w.render = () => {
         const s = rangedState(w);
@@ -830,6 +923,7 @@ export function createInlineWidgets({
         },
       });
       onWheel(root, w);
+      w.hw = rangedHand(w, root);
       addGrip(w, root, {
         axis: 'xy',
         range: calls.INPUT_SIZES.knob,
@@ -853,15 +947,16 @@ export function createInlineWidgets({
     // A device window's switch.
     toggle(w) {
       const root = el('button', 'small device-toggle iw-switch');
-      onDrag(root, {
-        down: () => {
-          const at = locate(w);
-          const on = numArg(at, 0, w.entry.value ?? 0) ? 0 : 1;
-          writeArgs(w, [[0, String(on)]]);
-          push(w, on);
-          w.dirty = true;
-        },
-      });
+      const flip = () => {
+        const at = locate(w);
+        const on = numArg(at, 0, w.entry.value ?? 0) ? 0 : 1;
+        writeArgs(w, [[0, String(on)]]);
+        push(w, on);
+        w.dirty = true;
+      };
+      onDrag(root, { down: flip });
+      // A key or pad flips it as a click does (see hardware below).
+      w.hw = { flip, press() {}, release() {} };
       addGrip(w, root, { box: true, current: () => boxOf(w), preview: (b) => sizeBox(root, b) });
       w.render = () => {
         const played = playedOf(w);
@@ -880,18 +975,108 @@ export function createInlineWidgets({
       const root = el('button', 'small device-toggle iw-switch');
       root.prepend(doc.createTextNode('press'));
       root.title = 'button: 1 while held';
-      onDrag(root, {
-        down: () => {
-          root.classList.add('on');
-          push(w, 1);
-        },
-        up: () => {
-          root.classList.remove('on');
-          push(w, 0, true);
-        },
-      });
+      const press = () => {
+        root.classList.add('on');
+        push(w, 1);
+      };
+      const lift = () => {
+        root.classList.remove('on');
+        push(w, 0, true);
+      };
+      onDrag(root, { down: press, up: lift });
+      // A key or pad holds it down as a press does (see hardware below).
+      w.hw = { press, release: lift, flip() {} };
       addGrip(w, root, { box: true, current: () => boxOf(w), preview: (b) => sizeBox(root, b) });
       w.render = () => sizeBox(root, boxOf(w));
+      return root;
+    },
+
+    // A grid of drum pads, four to a row, pad 0 at the bottom left as on a drum controller. A press
+    // is a hit, played now or on the pads' { grid } (see pattern-core's pads.mjs); the pad stays lit
+    // while it is held. Its ⌨ lends it the typing keyboard (see padsKey).
+    pads(w) {
+      const root = el('div', 'iw-block');
+      const grid = el('div', 'iw-pad-grid');
+      const keys = el('button', 'small iw-pad-keys');
+      keys.textContent = '⌨';
+      root.append(grid, keys);
+      let cells = [];
+      let built = -1;
+      const count = () => Math.max(1, Number(w.entry.value) || 16);
+      const lit = new Map(); // pad -> timer of a flash, or true while held
+      const light = (pad, on) => {
+        const cell = cells[pad];
+        if (!cell) return;
+        clearTimeout(lit.get(pad));
+        if (on) {
+          lit.set(pad, true);
+          cell.classList.add('on');
+          return;
+        }
+        // Let go: lit a moment more, so a tap shorter than a frame still shows.
+        lit.set(pad, setTimeout(() => {
+          lit.delete(pad);
+          cell.classList.remove('on');
+        }, PAD_FLASH_MS));
+      };
+      const hit = (pad, down) => {
+        light(pad, down);
+        if (down) push(w, { pad, vel: 1 });
+      };
+      const build = () => {
+        const n = count();
+        if (n === built) return;
+        built = n;
+        grid.replaceChildren();
+        cells = [];
+        const rows = Math.ceil(n / 4);
+        // Drawn top row first; the bottom row holds pad 0.
+        for (let r = rows - 1; r >= 0; r--) {
+          for (let c = 0; c < 4; c++) {
+            const pad = r * 4 + c;
+            const cell = el('span', 'iw-pad-cell');
+            if (pad < n) {
+              cell.textContent = String(pad);
+              cells[pad] = cell;
+              onDrag(cell, { down: () => hit(pad, true), up: () => hit(pad, false) });
+            } else cell.classList.add('none');
+            grid.append(cell);
+          }
+        }
+      };
+      const keysOff = () => {
+        if (padsKeys?.w !== w) return;
+        padsKeys = null;
+        keys.classList.remove('active');
+        onPadsKeys?.(false, w.kind);
+      };
+      keys.title = 'computer keyboard: hit these pads from the typing keyboard (z x c v, a s d f, q w e r, 1 2 3 4 from the bottom row up)';
+      keys.addEventListener('pointerdown', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      keys.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (padsKeys?.w === w) {
+          keysOff();
+          return;
+        }
+        padsKeys?.off();
+        padsKeys = { w, count, hit, off: keysOff };
+        keys.classList.add('active');
+        onPadsKeys?.(true, w.kind);
+      });
+      w.dispose = keysOff;
+      // A MIDI pad: the host has played it already; here it lights.
+      w.hw = { light, press() {}, release() {}, flip() {} };
+      const sizeTo = (side) => { grid.style.setProperty('--pad', `${side}px`); };
+      addGrip(w, root, { axis: 'xy', range: calls.INPUT_SIZES.pads, current: () => inputSize(w), preview: sizeTo });
+      w.render = () => {
+        build();
+        sizeTo(inputSize(w));
+        grid.title = `pads 0 - ${count() - 1}, 0 at the bottom left`;
+      };
       return root;
     },
 
@@ -912,6 +1097,26 @@ export function createInlineWidgets({
         w.dirty = true;
       };
       onDrag(pad, { down: (e) => { w.dragging = true; place(e); }, move: place, up: () => { w.dragging = false; release(w); } });
+      // An xy pad on a controller, or two knobs: one axis at a time, the other where the code has it.
+      w.hw = {
+        move(axis, p) {
+          const at = locate(w);
+          const [x0, y0] = Array.isArray(w.entry.value) ? w.entry.value : [0.5, 0.5];
+          const xy = [numArg(at, 0, x0), numArg(at, 1, y0)];
+          xy[axis] = Math.min(1, Math.max(0, p));
+          const [tx, ty] = xy.map((v) => calls.formatNumber(v, 2));
+          writeArgs(w, [[0, tx], [1, ty]]);
+          push(w, [Number(tx), Number(ty)]);
+          w.dirty = true;
+        },
+        position(axis) {
+          const [x0, y0] = Array.isArray(w.entry.value) ? w.entry.value : [0.5, 0.5];
+          return numArg(locate(w), axis, axis ? y0 : x0);
+        },
+        press() { w.dragging = true; },
+        release() { w.dragging = false; release(w); },
+        flip() {},
+      };
       const sizeTo = (n) => { pad.style.width = pad.style.height = `${n}px`; };
       addGrip(w, root, { axis: 'xy', range: calls.INPUT_SIZES.xy, current: () => inputSize(w), preview: sizeTo });
       w.render = () => {
@@ -2608,6 +2813,133 @@ export function createInlineWidgets({
     if (!rafId && win?.requestAnimationFrame && (widgets.length || folds.length || backs.length || bg)) rafId = win.requestAnimationFrame(frame);
   }
 
+  // ---------------------------------------------------------------------------- hardware
+  //
+  // A control whose call says `{ cc }` or `{ note }` is moved by a MIDI controller (see
+  // pattern-core's widget-hardware.mjs) through the same hand as a drag: the code is rewritten, the
+  // value reaches the host, and a .record() on it records. The host sends only the messages a
+  // control here or on the other deck is bound to, or every one while learning.
+
+  // What moves a control: what its call said when evaluated, or what was learned since.
+  const bindingOf = (w) => (w.bind !== undefined ? w.bind : w.entry?.opts?.hardware ?? null);
+
+  const hand = {
+    controls: () => widgets
+      .filter((w) => !w.gone && w.hw && HARDWARE.has(w.kind) && bindingOf(w))
+      .map((w) => ({ key: w, kind: w.kind, bind: bindingOf(w) })),
+    position: (w, axis) => w.hw.position?.(axis) ?? 0,
+    move: (w, axis, p) => w.hw.move?.(axis, p),
+    flip: (w) => w.hw.flip(),
+    press: (w) => w.hw.press(),
+    release: (w) => w.hw.release(),
+    light: (w, pad, on) => w.hw.light?.(pad, on),
+  };
+  let driver = null; // { midi, sync, destroy } while a control here is bound, with its listening
+  let unlistenDriver = null;
+
+  /** After an evaluation or a learn: listen for the hardware while a control here is bound to some. */
+  function syncHardware() {
+    const bound = hand.controls().length > 0;
+    if (bound && !driver && listenHardware && calls.driveHardware) {
+      driver = calls.driveHardware(hand);
+      unlistenDriver = listenHardware((msg) => driver?.midi(msg));
+    }
+    if (!bound && driver) {
+      unlistenDriver?.();
+      unlistenDriver = null;
+      driver.destroy();
+      driver = null;
+    }
+    driver?.sync();
+  }
+
+  function learnSay(text) {
+    learning?.say?.(text);
+  }
+
+  // Learn: click a control, move the hardware, and the binding is written into the call. It stays
+  // on for the next control until it is turned off.
+  function startLearn() {
+    if (learning || !listenHardware || !calls.learnHardware) return;
+    const on = {
+      say,
+      w: null,
+      learner: null,
+      unlisten: null,
+      stopFor: (said) => stopLearn(said),
+    };
+    learning = on;
+    on.unlisten = listenHardware((msg) => learning?.learner?.midi(msg));
+    doc?.body.classList.add('iw-learn');
+    win?.addEventListener('keydown', escLearn, true);
+    Promise.resolve(api('POST', '/api/widgets/learn', { on: true })).catch(() => {});
+    learnSay('learn - click a control in the code, then move a knob, fader, key or pad (esc to finish)');
+  }
+
+  function stopLearn(said = false) {
+    if (!learning) return;
+    const was = learning;
+    learning = null;
+    was.learner?.stop();
+    was.unlisten?.();
+    was.w?.el?.classList.remove('iw-learning');
+    doc?.body.classList.remove('iw-learn');
+    win?.removeEventListener('keydown', escLearn, true);
+    Promise.resolve(api('POST', '/api/widgets/learn', { on: false })).catch(() => {});
+    if (said) was.say?.('learn off');
+  }
+
+  function escLearn(e) {
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    learning?.stopFor(true);
+  }
+
+  function learnControl(w) {
+    if (!learning) startLearn();
+    if (!learning) return;
+    learning.learner?.stop();
+    learning.w?.el?.classList.remove('iw-learning');
+    learning.w = w;
+    w.el?.classList.add('iw-learning');
+    learnSay(w.kind === 'pads' ? 'learn pads() - hit the first pad' : `learn ${w.kind}() - move ${MOVE_WHAT[w.kind]}`);
+    const mine = learning;
+    learning.learner = calls.learnHardware(w.kind, {
+      step: learnSay,
+      done: (opts, label) => {
+        if (learning !== mine) return;
+        mine.learner = null;
+        mine.w = null;
+        w.el?.classList.remove('iw-learning');
+        if (!writeBinding(w, opts)) return;
+        // Live at once, here and on the host; the next evaluation reads it from the call.
+        w.bind = calls.hardwareBinding(w.kind, opts, { count: w.entry?.value });
+        const at = keyOf(w);
+        if (at != null) Promise.resolve(api('POST', '/api/widgets/learn', { deck, at, bind: w.bind })).catch(() => {});
+        syncHardware();
+        learnSay(`${w.kind}() follows ${label} - click another control, or esc to finish`);
+      },
+    });
+  }
+
+  // The binding written into the call's options object - the one it had replaced, the rest as
+  // written - as one undo step. False when the call is gone.
+  function writeBinding(w, opts) {
+    const at = locate(w);
+    if (!at || at.parsed.close < 0) return false;
+    const o = calls.optionsIndex(w.kind, at.parsed.args);
+    const obj = o >= 0 ? at.parsed.args[o] : null;
+    const text = calls.withBinding(obj?.text ?? '{}', opts);
+    const last = at.parsed.args[at.parsed.args.length - 1];
+    const [from, to, insert] = obj
+      ? [obj.from, obj.to, text]
+      : last ? [last.to, last.to, `, ${text}`] : [at.parsed.close, at.parsed.close, text];
+    asOneStep(() => cm.operation(() => replaceIdx(at.base + from, at.base + to, insert)));
+    w.dirty = true;
+    return true;
+  }
+
   // Text edits: drop widgets whose call is gone, redraw the ones whose arguments changed by hand,
   // and move a row of displays when the line its call closes on moved.
   const onChanges = () => {
@@ -2809,6 +3141,7 @@ export function createInlineWidgets({
         old.at = entry.at;
         old.entry = entry;
         old.value = undefined;
+        old.bind = undefined; // the call says what moves it now
         old.dirty = true;
         old.drawnStill = false;
         next.push(old);
@@ -2825,12 +3158,14 @@ export function createInlineWidgets({
     adoptData(report);
     relayout();
     ensureLoop();
+    syncHardware();
   }
 
   /** Takes every widget down - a buffer swapped out wholesale. */
   function clear() {
     for (const w of widgets) destroy(w);
     widgets = [];
+    syncHardware();
     backs = [];
     dropBackground();
     for (const k of keys) k.mark.clear();
@@ -2857,6 +3192,42 @@ export function createInlineWidgets({
     controlCallAt,
     addRecord,
     get widgets() { return widgets; },
+    /**
+     * The take of the pads() under `target`, when its call has one: `{ at, index, recordFrom,
+     * recordTo, cycles, cells }` - the call's evaluated key and where its name is, the span of the
+     * `.record(...)` that keeps the take, the take's length and its count of cells. Null otherwise.
+     */
+    padsTakeAt(target) {
+      const w = widgets.find((x) => !x.gone && x.kind === 'pads' && x.el?.contains(target));
+      const at = w ? locate(w) : null;
+      if (!at || at.close < 0) return null;
+      const code = cm.getValue();
+      const end = at.base + at.close + 1;
+      const m = /^\s*\.\s*record\s*\(/.exec(code.slice(end, end + 200));
+      if (!m) return null;
+      const open = end + m[0].length - 1;
+      const close = calls.callArgs(code, open)?.close;
+      if (!Number.isFinite(close) || close < 0) return null;
+      const inner = code.slice(open + 1, close);
+      const row = /(?:^|[{,\s])take\s*:\s*steps\s*\(\s*(["'`])([^"'`]*)\1/.exec(inner)?.[2];
+      const cycles = calls.optionNumber(inner, 'cycles');
+      const cells = row == null ? 0 : calls.parseCells(row).length;
+      if (!cells || !(cycles > 0)) return null;
+      return { at: keyOf(w), index: at.base, recordFrom: end, recordTo: close + 1, cycles, cells };
+    },
+    /** Learn mode on, or off again. */
+    toggleLearn() {
+      if (learning) stopLearn(true);
+      else startLearn();
+    },
+    /**
+     * The control a MIDI controller can move under `target` (an element in this editor): `{ kind,
+     * learn }`, `learn()` picking it to learn - turning learn mode on - or null.
+     */
+    learnableAt(target) {
+      const w = widgets.find((x) => !x.gone && HARDWARE.has(x.kind) && x.hw && x.el?.contains(target));
+      return w ? { kind: w.kind, learn: () => learnControl(w) } : null;
+    },
     get folds() { return folds; },
     /** A track's color changed: the displays drawn once while stopped are drawn again in it. */
     recolor() {

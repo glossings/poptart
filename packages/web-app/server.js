@@ -3790,6 +3790,22 @@ function serveLinkEvents(res) {
   res.on('close', () => linkEventClients.delete(res));
 }
 
+// --- the controls' MIDI (SSE, GET /api/widgets/events) ---
+//
+// The messages that move the controls drawn in the code - `knob(0.5, { cc: 74 })` - and, while the
+// editor is learning, every message, for it to learn from (see pattern-core's widget-midi.mjs). The
+// editor moves the control as a drag does, so the code is rewritten and the value comes back here as
+// any drag's does. Held open only while the editor has a control bound or is learning.
+function serveWidgetEvents(res) {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache',
+    Connection: 'keep-alive',
+  });
+  const stop = patternCore.onWidgetMidi((msg) => res.write(`data: ${JSON.stringify(msg)}\n\n`));
+  res.on('close', stop);
+}
+
 // --- the projector feed (POST /api/projector, SSE GET /api/projector/events) ---
 //
 // What the projector window shows, for anything else that wants it: a visuals environment that
@@ -4604,6 +4620,8 @@ function wireEngine() {
     // Notes reach Node for the desk's learned buttons; a midicc() signal samples ccs, and a
     // note number fed into that store would collide with the cc of the same number.
     if (kind === 'cc') patternCore.feedMidiCC(device, channel, num, value);
+    // ...and a key or pad to the controls in the code bound to one (see pattern-core's widget-midi.mjs).
+    else if (kind === 'note') patternCore.feedMidiNote(device, channel, num, value);
   };
   // Learned desk knobs must work without any midicc() in the song to enable MIDI for them.
   if (Object.keys(settings.mixMidi ?? {}).length) engine.enableMidi();
@@ -4621,6 +4639,8 @@ function wireEngine() {
   };
   // Live note edges from midikeys() routes - logged for the MIDI recorder and the roll's capture.
   engine.onMidiNoteIn = (trackId, note, vel, isOn) => handleMidiNoteIn(trackLabel(trackId), note, vel, isOn);
+  // ...and the notes a pads() hit played on a track, the same way (see pattern-core's pads.mjs).
+  patternCore.onPadPlayed((label, ev) => pushLiveEvent(label, liveEventOfPad(ev)));
   // Plugin-GUI knob gestures - what conf capture writes into the code.
   engine.onParamAutomated = (trackId, slot, name, index, value) => handleParamAutomated(trackLabel(trackId), slot, name, index, value);
   // Any edit inside a plugin's own window - what auto-pin captures back into the code.
@@ -4847,7 +4867,7 @@ const BUILDER_NAMES = ['Signal', 'n', 'note', 'mini', 's', 'se', 'sr', 'sp', 'sa
   'struct', 'hold', 'seg', 'segment', 'chord',
   // The editor's inline widgets: controls drawn in the code, and the displays of the master output
   // (a display ON a pattern is a method). See pattern-core's widgets.mjs.
-  'slider', 'knob', 'toggle', 'button', 'xy', 'steps', 'sliders', 'matrix', 'shiftreg', 'acid', 'scope', 'spectrum', 'waveform', 'imager', 'meter', 'punchcard', 'chroma',
+  'slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'sliders', 'matrix', 'shiftreg', 'acid', 'scope', 'spectrum', 'waveform', 'imager', 'meter', 'punchcard', 'chroma',
   // Pure music-theory helpers (not signal builders, but handy when writing your own): note-name
   // -> MIDI, scale-degree -> MIDI, and the raw {rootMidi, intervals} of a scale name. Exposed by
   // name so a custom `Signal.prototype.chord = ...` can call them. Real in the browser prebake too
@@ -6015,6 +6035,14 @@ function handleMidiNoteIn(trackId, note, vel, isOn, index = null) {
     if (!ev) return; // off for a note that was never logged on (or the log was cleared under it)
     pushLiveEvent(trackId, { ...ev, end: Math.max(ev.start + 1e-3, now) });
   }
+}
+
+// A pad's hit as a logged note: its pitch, file and chop, and how hard it was hit.
+function liveEventOfPad({ note, index, slice, vel, start, end }) {
+  const ev = { note, vel, start, end: Math.max(start + 1e-3, end) };
+  if (Number.isFinite(index)) ev.index = Math.max(0, Math.round(index));
+  if (Number.isFinite(slice)) ev.slice = Math.max(0, Math.round(slice));
+  return ev;
 }
 
 function pushLiveEvent(trackId, ev) {
@@ -8966,6 +8994,18 @@ const routes = {
     return { status: 200, body: { ok } };
   },
 
+  // Learning a control from a MIDI controller - body { on } - or a binding just learned, live
+  // before the next evaluation - body { deck, at, bind } (see pattern-core's widget-midi.mjs).
+  // Either wants MIDI input running.
+  'POST /api/widgets/learn': async (body) => {
+    if (body?.bind !== undefined) patternCore.bindWidget(body?.deck === 'b' ? 'b' : 'a', Number(body?.at), body.bind);
+    if (body?.on !== undefined) patternCore.setWidgetLearn(!!body.on);
+    if (body?.on || body?.bind) {
+      try { engine?.enableMidi(); } catch { /* no engine yet; the next evaluation asks again */ }
+    }
+    return { status: 200, body: { ok: true } };
+  },
+
   // A row option written as a signal - { mutate: cc(12) } - read as the row's pass begins: query
   // { deck, at, key, pos }, pos the cycle the pass starts on (see widget-host.mjs's option).
   'GET /api/widgets/option': async (q) => ({
@@ -9073,6 +9113,15 @@ const routes = {
   // What a track has had played on it lately - the live log (see "Live notes"), held keys closed
   // at now - for the piano roll's capture button. Body: { trackId }. The editor picks the window
   // and writes the notes (record.mjs's captureWindow / recordingToRoll).
+  // A track's pads take as piano roll notes - body { trackId, cycles, grid } - read off the track as
+  // it plays, so each hit is the note, file or chop the chain makes of it (see pattern-core's
+  // padsRollNotes). The editor's "to piano roll" writes them.
+  'POST /api/widgets/padsRoll': async (body) => {
+    const sch = schedulers.get(String(body?.trackId ?? ''));
+    if (!sch?.pattern) return { status: 200, body: { notes: [], mode: 'note' } };
+    return { status: 200, body: patternCore.padsRollNotes(sch.pattern, { cycles: Number(body?.cycles), grid: Number(body?.grid) }) };
+  },
+
   'POST /api/liveNotes': async (body) => {
     if (!engine || !transport) throw new Error(engineError ?? 'engine not loaded');
     const trackId = String(body.trackId ?? '');
@@ -11326,6 +11375,11 @@ const server = http.createServer(async (req, res) => {
   // The Link push channel: peers and the session's play state, held open while Link is on.
   if (req.method === 'GET' && url.pathname === '/api/link/events') {
     return serveLinkEvents(res);
+  }
+
+  // The MIDI that moves the controls drawn in the code - same deal.
+  if (req.method === 'GET' && url.pathname === '/api/widgets/events') {
+    return serveWidgetEvents(res);
   }
 
   // The projector feed, for whatever is drawing the code elsewhere - same deal.

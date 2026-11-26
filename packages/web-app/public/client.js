@@ -134,6 +134,38 @@ Promise.all([import('/widgets/inline-widgets.mjs'), import('/pattern-core/widget
   })
   .catch((e) => logLine(`inline widgets failed to load: ${e.message}`, true));
 
+// The MIDI that moves the controls drawn in the code (see pattern-core's widget-midi.mjs): one
+// stream for every editor, open while any of them has a control bound or is learning.
+const widgetHardwareListeners = new Set();
+let widgetHardwareEvents = null;
+function listenWidgetHardware(fn) {
+  widgetHardwareListeners.add(fn);
+  if (!widgetHardwareEvents) {
+    widgetHardwareEvents = openEvents('/api/widgets/events');
+    widgetHardwareEvents.onmessage = (e) => {
+      let msg;
+      try { msg = JSON.parse(e.data); } catch { return; }
+      for (const f of widgetHardwareListeners) f(msg);
+    };
+  }
+  return () => {
+    widgetHardwareListeners.delete(fn);
+    if (!widgetHardwareListeners.size && widgetHardwareEvents) {
+      widgetHardwareEvents.close();
+      widgetHardwareEvents = null;
+    }
+  };
+}
+
+// Learn mode for the controls in the code, on or off, from `ed`'s widgets. The desk's own learn
+// mode goes off first: one gesture binds one thing.
+function toggleWidgetLearn(ed) {
+  const iw = inlineWidgetsFor(ed);
+  if (!iw) return;
+  if (!inlineWidgetsMod.mod.widgetLearnOn() && mixLearnArmed) setMixLearn(false);
+  iw.toggleLearn();
+}
+
 /** The inline widgets of a livecode deck's editor, made on first ask - or null before the module. */
 function inlineWidgetsFor(editor) {
   if (!inlineWidgetsMod || !editor || !foldsHere(editor)) return null;
@@ -158,6 +190,14 @@ function inlineWidgetsFor(editor) {
       },
       gridChanged: () => refetchGrid(deck),
       trackColor: (label) => trackColor(deck, label),
+      listenHardware: listenWidgetHardware,
+      say: (text) => logLine(text),
+      // A pads() widget took the typing keyboard, or gave it back: one thing plays from the keys.
+      onPadsKeys: (on) => {
+        if (on && prKbOn) prSetKeyboard(false);
+        if (!on) padsKeysRelease();
+        logLine(on ? 'computer keyboard on - hitting the pads (z x c v, a s d f, q w e r, 1 2 3 4 from the bottom row up)' : 'computer keyboard off');
+      },
     });
     inlineWidgetsByEditor.set(editor, iw);
   }
@@ -864,6 +904,7 @@ function mainEditorKeys() {
       group: (ed) => groupSelection(ed),
       loops: () => loopsChord(),
       deckZoom: () => { if (mixModeOn) djToggleZoom(); },
+      learn: (ed) => toggleWidgetLearn(ed),
     }),
   };
 }
@@ -944,7 +985,7 @@ setTimeout(editorReady, 2000);
 // panel says so with `keeps-transport`, and those two keys alone reach past it; everything else
 // (⌘S in particular) still belongs to the dialog.
 // The actions the handler below takes, in the order it tries them (see HOTKEY_ACTIONS).
-const DOC_HOTKEYS = ['play', 'stop', 'cue', 'loops', 'arrange', 'save', 'saveAs', 'dj', 'organize', 'deckZoom'];
+const DOC_HOTKEYS = ['play', 'stop', 'cue', 'loops', 'arrange', 'save', 'saveAs', 'dj', 'organize', 'deckZoom', 'learn'];
 // On the DESK the loops chord is the deck's loop switch, the chord for the button in its head -
 // because DJ mode opens with the loops OFF, so there is usually no armed region for the one-region
 // release below to let go of, and the thing the hand wants is the loops back. Off the desk it
@@ -1003,6 +1044,10 @@ document.addEventListener('keydown', (e) => {
     // nothing is taken from someone who meant to copy. The editing modifier is never touched here.
     e.preventDefault();
     if (!e.repeat) songCueKeyDown(e);
+  } else if (action === 'learn') {
+    // Learn mode for the controls in the code, with the focus off the editor (a control clicked).
+    e.preventDefault();
+    toggleWidgetLearn(editorOfDeck(mixModeOn ? djActiveDeck : 'a') ?? cm);
   } else if (action === 'loops') {
     // An app chord like the arrangement's own, and not only by meaning: mod+L is the sublime
     // keymap's selectLine on every platform, so with the editor focused it never got this far.
@@ -3781,15 +3826,34 @@ function dotHints(cur, typed, textBefore, editor) {
   return hintResult(cur, typed, rows.slice(0, 60).map((r) => r.completion));
 }
 
-// A bare word: the builders, then the sounds it names (`bd` → `s("bd")`).
-function bareWordHints(cur, typed) {
+// A bare word: the builders, then the instruments and their presets it names (`dro` →
+// `synth("Drone")`), then the sounds (`bd` → `s("bd")`).
+function bareWordHints(cur, typed, editor) {
   const result = wordHints(cur, typed, BUILDERS, 'builder');
   if (typed.length < 2) return result;
+  const rows = [];
+  const allPresets = presetDefs.allIds(null, editor.getValue());
+  for (const p of knownPlugins) {
+    if (!p.isInstrument) continue;
+    const tier = nameMatchTier(p.name, typed);
+    const call = `synth(${JSON.stringify(p.name)})`;
+    if (tier === 0 || tier === 1) rows.push({ tier, order: 0, completion: { text: call, displayText: `${p.name} · synth` } });
+    // As after a dot (see dotHints): every preset when the name was typed from its start, else
+    // the presets whose own name has what was typed.
+    const ids = [...new Set(allPresets.filter((r) => r.scope === p.name || (tier === 0 && !r.scope)).map((r) => r.id))];
+    for (const id of ids) {
+      const idTier = tier === 0 ? 0 : nameMatchTier(id, typed);
+      if (idTier === 0 || idTier === 1) rows.push({ tier: idTier, order: 1, completion: { text: `${call}.preset(${JSON.stringify(id)})`, displayText: `${p.name} · ${id}` } });
+    }
+  }
+  rows.sort((a, b) => a.tier - b.tier || a.order - b.order);
+  result.list.push(...rows.slice(0, 40).map((r) => r.completion));
   if (!samplePacks) loadSamples().catch(() => {}); // ready for the next keystroke
+  const sounds = result.list.length + 40;
   for (const pack of samplePacks ?? []) {
     if (nameMatchTier(pack.name, typed) !== 0) continue;
     result.list.push({ text: `s(${JSON.stringify(pack.name)})`, displayText: `${pack.name} · sound` });
-    if (result.list.length >= 40) break;
+    if (result.list.length >= sounds) break;
   }
   return result;
 }
@@ -3866,7 +3930,7 @@ function poptartHint(editor) {
   m = before.match(/(\d?)\.([A-Za-z_]*)$/);
   if (m && !m[1]) return dotHints(cur, m[2], before, editor);
   m = before.match(/(?:^|[^.\w"'])([A-Za-z_]+)$/);
-  if (m) return bareWordHints(cur, m[1]);
+  if (m) return bareWordHints(cur, m[1], editor);
 
   return { list: [], from: cur, to: cur };
 }
@@ -23126,6 +23190,7 @@ function kbTarget() {
 
 /** The roll panel's ⌨: on/off for the roll on screen. Off releases whatever is down. */
 function prSetKeyboard(on) {
+  if (on && prState) inlineWidgetsMod?.mod.padsKeyboardOff();
   prKbOn = !!on && !!prState;
   if (!prKbOn) kbReleaseAll();
   prSyncKeyboardBtn();
@@ -23195,9 +23260,37 @@ function kbShouldCapture() {
   return true;
 }
 
+// Keys down on a pads() widget's pads (see inline-widgets.mjs's padsKey), for their release.
+const padsKeysHeld = new Set();
+function padsKeysRelease() {
+  for (const key of padsKeysHeld) inlineWidgetsMod?.mod.padsKey(key, false);
+  padsKeysHeld.clear();
+}
+
+// The pads on the typing keyboard, under the roll's rules for when a key is the keyboard's.
+function onPadsKeyDown(e) {
+  if (!inlineWidgetsMod?.mod.padsKeyboardOn()) return;
+  if (e.metaKey || e.ctrlKey || e.altKey || !kbShouldCapture()) return;
+  const key = e.key.toLowerCase();
+  if (e.repeat || padsKeysHeld.has(key)) {
+    if (padsKeysHeld.has(key)) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+    return;
+  }
+  if (!inlineWidgetsMod.mod.padsKey(key, true)) return;
+  padsKeysHeld.add(key);
+  e.preventDefault();
+  e.stopPropagation();
+}
+
 function onKbKeyDown(e) {
   const trackId = kbTarget();
-  if (!trackId) return;
+  if (!trackId) {
+    onPadsKeyDown(e);
+    return;
+  }
   if (e.metaKey || e.ctrlKey || e.altKey) return; // never swallow shortcuts (Cmd+Enter to eval, etc.)
   const key = e.key.toLowerCase();
   if (!kbShouldCapture()) return;
@@ -23249,6 +23342,12 @@ function onKbKeyDown(e) {
 // note can never get stuck (the roll may have closed while the key was down).
 function onKbKeyUp(e) {
   const key = e.key.toLowerCase();
+  if (padsKeysHeld.delete(key)) {
+    inlineWidgetsMod?.mod.padsKey(key, false);
+    e.preventDefault();
+    e.stopPropagation();
+    return;
+  }
   const held = kbHeldKeys.get(key);
   if (!held) return;
   kbHeldKeys.delete(key);
@@ -23261,6 +23360,7 @@ function onKbKeyUp(e) {
 document.addEventListener('keydown', onKbKeyDown, true);
 document.addEventListener('keyup', onKbKeyUp, true);
 window.addEventListener('blur', kbReleaseAll); // alt-tab away -> don't leave notes ringing
+window.addEventListener('blur', padsKeysRelease);
 
 // ---------------------------------------------------------------------------------------------
 // Macros panel - a bank of knobs exposed to evaluated code as macro1..macroN (0..1 signals).
@@ -33131,6 +33231,7 @@ function deckBEditorKeys() {
       group: (ed) => groupSelection(ed),
       loops: () => loopsChord(),
       deckZoom: () => { if (mixModeOn) djToggleZoom(); },
+      learn: (ed) => toggleWidgetLearn(ed),
     }),
   };
 }
@@ -36768,6 +36869,7 @@ const mixLearnBtn = document.getElementById('mixLearn');
 // Learn mode STAYS armed across bindings: tap low, turn a knob, tap high, turn the next knob...
 // Only clicking `midi` again (or esc) leaves it.
 function setMixLearn(on) {
+  if (on) inlineWidgetsMod?.mod.endWidgetLearn(true); // one learn mode at a time
   mixLearnArmed = on;
   mixLearnBtn.classList.toggle('on', on);
   logLine(on
@@ -41048,6 +41150,49 @@ function rangeAround(v) {
   return v < 0 ? { min: 2 * v, max: 0 } : { min: 0, max: 2 * v };
 }
 
+/**
+ * "to piano roll" on pads with a take (see inline-widgets.mjs's padsTakeAt): the `.record(...)`
+ * comes off the pads, which stay live in the line, and the track gains `.pianoroll("<name>")` at
+ * the end of its chain with a roll of the take - one note a cell long per hit, on the take's grid
+ * and over its length, on the rows the pads drive (chops, files or pitches). The notes are read
+ * off the track as it plays (/api/widgets/padsRoll), so each is what the chain makes of its hit.
+ */
+async function padsToRoll(ed, take) {
+  const trackId = trackKeyAt(ed, take.index);
+  if (!trackId || !pianorollMod) return;
+  const grid = take.cells / take.cycles;
+  let res;
+  try {
+    res = await api('POST', '/api/widgets/padsRoll', { trackId, cycles: take.cycles, grid });
+  } catch (e) {
+    logLine(e.message ?? String(e), true);
+    return;
+  }
+  if (!res?.notes?.length) {
+    logLine(`to piano roll: "${trackId}" plays nothing from the take - evaluate it first`, true);
+    return;
+  }
+  const { label: own } = deckTrackParts(trackId);
+  const code = ed.getValue();
+  const block = blockForTrack(code, own);
+  if (!block) return;
+  // Where the chain ends: its last character of code, past comments and blank lines.
+  const masked = inlineWidgetsMod.calls.maskCode(code).masked;
+  let end = block.end;
+  while (end > block.start && /\s/.test(masked[end - 1])) end--;
+  const rollId = freeRollId(own, new Set(rollDefs.allIds(null, code).map((r) => r.id)));
+  ed.operation(() => {
+    applyEdits([[take.recordFrom, take.recordTo, ''], [end, end, `.pianoroll(${JSON.stringify(rollId)})`]], ed);
+    const state = { notes: res.notes, grid, len: Math.round(grid * take.cycles), start: 0, mode: res.mode, swing: 0, swinggrid: null };
+    const [defFrom, defTo, defText] = rollDefs.defsEdit(ed.getValue(), [rollId], () => serializePianorollBody(state));
+    ed.replaceRange(defText, ed.posFromIndex(defFrom), ed.posFromIndex(defTo));
+  });
+  refoldAll(ed);
+  evalEditor(ed);
+  const n = res.notes.length;
+  logLine(`to piano roll: ${n} hit${n === 1 ? '' : 's'} into a new roll "${rollId}" on "${trackId}" (${res.mode} rows)`);
+}
+
 // The literal becomes the control's call, and the buffer is evaluated so the control is drawn.
 function replaceLiteral(ed, lit, text) {
   ed.replaceRange(text, ed.posFromIndex(lit.from), ed.posFromIndex(lit.to));
@@ -41102,6 +41247,19 @@ function openEditorMenu(ed, e) {
       const at = items.findIndex((it) => Array.isArray(it) && (it[0] === 'edit as text' || it[0].startsWith('show as')));
       items.splice(at, 0, { sub: now ? `mutate (${now})` : 'mutate', items: amounts });
     }
+  }
+  // Pads with a take: the take as a piano roll on the track, the pads left live in the line.
+  const padsTake = selected ? null : inlineWidgetsFor(ed)?.padsTakeAt(e.target);
+  if (padsTake) items.unshift(['to piano roll', () => padsToRoll(ed, padsTake), 'the take as a piano roll on this track - the pads stay, to play over it']);
+  // A control a MIDI controller can move: learn which knob or pad does.
+  const learnable = selected ? null : inlineWidgetsFor(ed)?.learnableAt(e.target);
+  if (learnable) {
+    items.unshift(['learn from a controller', () => {
+      if (mixLearnArmed) setMixLearn(false);
+      learnable.learn();
+    }, learnable.kind === 'pads'
+      ? 'the next pad you hit is these pads\' first'
+      : `the next ${learnable.kind === 'toggle' || learnable.kind === 'button' ? 'key, pad or button' : 'knob or fader'} you move drives this ${learnable.kind}()`]);
   }
   // A number under the caret, drawn as a control: inside a `.param()` it takes the device
   // control's range and curve, elsewhere a range the number fits in.

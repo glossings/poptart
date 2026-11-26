@@ -170,8 +170,8 @@ test('every option-taking call\'s documented keys are ones its call takes', asyn
     for (const kind of ['scope', 'spectrum', 'waveform', 'punchcard', 'plot', 'meter', 'imager', 'chroma']) {
       for (const key of Object.keys(OPTION_DOCS[kind])) core.note('c3')._display(0, kind, { [key]: 1 });
     }
-    for (const kind of ['slider', 'knob', 'toggle', 'button', 'xy']) {
-      for (const key of Object.keys(OPTION_DOCS[kind])) core._input([0, -1], kind, 0.5, { [key]: key === 'curve' ? 'pow' : 1 });
+    for (const kind of ['slider', 'knob', 'toggle', 'button', 'xy', 'pads']) {
+      for (const key of Object.keys(OPTION_DOCS[kind])) core._input([0, -1], kind, kind === 'pads' ? 8 : 0.5, { [key]: key === 'curve' ? 'pow' : key === 'cc' && kind === 'xy' ? [1, 2] : 1 });
     }
     for (const kind of ['sine', 'saw', 'isaw', 'tri', 'square', 'perlin']) core[kind](Object.fromEntries(Object.keys(OPTION_DOCS[kind]).map((k) => [k, 0.5])));
     core.rand({ seed: 1 });

@@ -52,6 +52,20 @@ export function feedMidiCC(device, channel, cc, value01) {
   notifySourceFed({ kind: 'cc', device, channel, cc, value: value01 });
 }
 
+// Who is told about a key or pad: the controls drawn in the code that follow one (widget-midi.mjs).
+// Notes are not a live source - no midicc() reads them - so they do not go through sources.mjs.
+const noteHooks = [];
+
+/** `fn({ device, channel, note, value })` on every note fed: value 0..1, 0 for a release. */
+export function onMidiNote(fn) {
+  noteHooks.push(fn);
+}
+
+/** Host-side feed: one incoming note. channel is 1-16, value the velocity 0..1 - 0 is a release. */
+export function feedMidiNote(device, channel, note, value01) {
+  for (const fn of noteHooks) fn({ device, channel, note, value: value01 });
+}
+
 /** Whether a real device name is one a `midicc(pattern)` call means: the same match latestCC makes. */
 export function midiDeviceMatches(devicePattern, device) {
   return String(device).toLowerCase().includes(String(devicePattern).toLowerCase());

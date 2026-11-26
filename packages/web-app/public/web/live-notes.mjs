@@ -43,6 +43,17 @@ export function createLiveNotes({ nowCycle, recordStartCycle, snapshot = () => n
     }
   }
 
+  /**
+   * A note a pads() hit played on a track, whole: `{ note, index, slice, vel, start, end }` in the
+   * transport's cycles (see pattern-core's pads.mjs) - logged with the notes played by hand.
+   */
+  function hit(label, { note, index, slice, vel, start, end }) {
+    const ev = { note, vel, start, end: Math.max(start + 1e-3, end) };
+    if (Number.isFinite(index)) ev.index = Math.max(0, Math.round(index));
+    if (Number.isFinite(slice)) ev.slice = Math.max(0, Math.round(slice));
+    push(label, ev);
+  }
+
   function push(label, ev) {
     let list = log.get(label);
     if (!list) log.set(label, (list = []));
@@ -125,5 +136,5 @@ export function createLiveNotes({ nowCycle, recordStartCycle, snapshot = () => n
     return {};
   }
 
-  return { edge, eventsFor, takes, clear, start, status, cancel, tick };
+  return { edge, hit, eventsFor, takes, clear, start, status, cancel, tick };
 }

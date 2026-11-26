@@ -529,6 +529,8 @@ export function createHost({
   };
   // A device's note as it sounded on an instrument, logged under the track's label.
   engine.onLiveNote = (trackId, note, vel, isOn) => liveNotes.edge(labelOf(trackId), note, vel, isOn);
+  // ...and the notes a pads() hit played on a track, the same way (see pattern-core's pads.mjs).
+  patternCore.onPadPlayed?.((label, ev) => liveNotes.hit(label, ev));
   // A pattern named a MIDI device: ask for access now (the browser's prompt, once).
   engine.onMidiWanted = () => {
     midi?.enable().then(reportMidiNames, (err) => { if (!midiRefused) { midiRefused = true; console.warn(`[poptart] ${err.message}`); } });
@@ -687,6 +689,15 @@ export function createHost({
       if (body?.release) patternCore.releaseWidget?.(deck, Number(body?.at));
       return { ok };
     },
+    // Learning a control from a MIDI controller - { on } - or a binding just learned, live before
+    // the next evaluation - { deck, at, bind } (see pattern-core's widget-midi.mjs). Either wants
+    // MIDI input, which here is the browser's prompt, once.
+    'POST /api/widgets/learn': async (body) => {
+      if (body?.bind !== undefined) patternCore.bindWidget(body?.deck === 'b' ? 'b' : 'a', Number(body?.at), body.bind);
+      if (body?.on !== undefined) patternCore.setWidgetLearn(!!body.on);
+      if ((body?.on || body?.bind) && midi && !midi.enabled) engine.onMidiWanted?.();
+      return { ok: true };
+    },
     // A row option written as a signal, read as the row's pass begins (see widget-host.mjs's option).
     'GET /api/widgets/option': async (_body, query) => evaluator.widgets?.option(query.get('deck') === 'b' ? 'b' : 'a', query.get('at'), query.get('key'), query.get('pos'))
       ?? { value: null },
@@ -755,6 +766,12 @@ export function createHost({
     'POST /api/captureMotion': async () => ({ takes: patternCore.captureMotion() }),
 
     // What a track has had played on it lately, held keys closed at now - the roll's capture.
+    // A track's pads take as piano roll notes (see the desktop's route and pattern-core's padsRollNotes).
+    'POST /api/widgets/padsRoll': async (body) => {
+      const sch = evaluator.schedulers?.get(String(body?.trackId ?? ''));
+      if (!sch?.pattern) return { notes: [], mode: 'note' };
+      return patternCore.padsRollNotes(sch.pattern, { cycles: Number(body?.cycles), grid: Number(body?.grid) });
+    },
     'POST /api/liveNotes': async (body) => {
       const now = transport.cycleAt(engine.getTime());
       return { events: liveNotes.eventsFor(String(body?.trackId ?? ''), -Infinity, now), now, transport: evaluator.transportForEditor() };
@@ -1803,7 +1820,8 @@ export function createHost({
   }
 
   /**
-   * The push channels the desktop serves as event streams - for now the desk's, `/api/mix/events`.
+   * The push channels the desktop serves as event streams: the desk's, `/api/mix/events`, and the
+   * controls' MIDI, `/api/widgets/events`.
    * `listener(kind, data)` hears what an EventSource would deliver: 'message' for an unnamed
    * frame and the event's name otherwise. Returns the close.
    */
@@ -1812,6 +1830,8 @@ export function createHost({
       if (!desk) throw new Unsupported('the DJ desk', 'this host has none');
       return desk.subscribe(listener);
     }
+    // The MIDI that moves the controls drawn in the code (see the desktop's serveWidgetEvents).
+    if (String(path).split('?')[0] === '/api/widgets/events') return patternCore.onWidgetMidi((msg) => listener('message', msg));
     throw new Error(`no event stream ${path} in the browser build`);
   }
 

@@ -13,10 +13,12 @@
 /** Calls that are drawn as a control and return a signal of what the control is set to. */
 // The curve a knob() or slider() turns on, shared with the editor that draws it.
 export { CURVES, positionOnCurve, valueOnCurve } from './curves.mjs';
+// A MIDI controller moving the controls, and learning which one does: the editor drives them.
+export { HARDWARE_KINDS, HARDWARE_OPTIONS, BINDING_KEYS, HARDWARE_RELEASE_MS, hardwareBinding, hardwareMatches, driveHardware, learnHardware, withBinding } from './widget-hardware.mjs';
 // acid()'s row and the randomize that throws it, which the editor runs with the same code.
 export { ACID_KNOBS, ACID_DEFAULT_STEPS, acidLoop, setAcidLoop, acidKnob, throwAcidRow, newAcidSeed, parseAcidRow, acidNotes, mutateAcidRow, setAcidStep, acidToken } from './acid.mjs';
 
-export const INPUT_WIDGETS = Object.freeze(['slider', 'knob', 'toggle', 'button', 'xy', 'steps', 'sliders', 'matrix', 'shiftreg', 'acid']);
+export const INPUT_WIDGETS = Object.freeze(['slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'sliders', 'matrix', 'shiftreg', 'acid']);
 
 /** Calls that draw what a pattern is doing - its sound, or its events and values. */
 export const DISPLAY_WIDGETS = Object.freeze(['scope', 'spectrum', 'waveform', 'imager', 'meter', 'punchcard', 'plot', 'chroma']);
@@ -39,7 +41,8 @@ export const FOLDED_WIDGETS = Object.freeze(['steps', 'sliders', 'matrix', 'shif
  * elsewhere in the app - the desk's and the device windows' knob, a device window's switch, the
  * piano roll's box slider, row height and value lane, the stereo image's square - so one written
  * into the code looks like the rest of the instrument. What `size` measures, per kind: a knob's
- * diameter, a slider's or a switch's width, a pad's side, a step's cell, a bar's height.
+ * diameter, a slider's or a switch's width, a pad's side (one of pads()' pads), a step's cell, a
+ * bar's height.
  */
 export const INPUT_SIZES = Object.freeze({
   slider: Object.freeze({ size: 92, min: 40, max: 480 }),
@@ -47,6 +50,7 @@ export const INPUT_SIZES = Object.freeze({
   toggle: Object.freeze({ size: 64, min: 28, max: 200 }),
   button: Object.freeze({ size: 64, min: 28, max: 200 }),
   xy: Object.freeze({ size: 96, min: 48, max: 320 }),
+  pads: Object.freeze({ size: 28, min: 16, max: 96 }),
   steps: Object.freeze({ size: 16, min: 8, max: 48 }),
   sliders: Object.freeze({ size: 64, min: 24, max: 240 }),
   matrix: Object.freeze({ size: 16, min: 8, max: 48 }),

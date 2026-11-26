@@ -168,6 +168,8 @@ const HOTKEY_ACTIONS = [
     tip: 'bounces the block the cursor is in to audio' },
   { id: 'conf', section: 'code', label: 'conf the track at the caret', combos: [],
     tip: 'turns conf on for the track the cursor is in - knobs moved in its plugin windows are written into the code - and off again' },
+  { id: 'learn', section: 'code', label: 'learn a control from MIDI', combos: ['app+shift+l'],
+    tip: 'turns learn mode on: click a control drawn in the code, then move a knob, fader, key or pad on a MIDI controller to bind it. Esc or this key again ends it' },
   { id: 'capture', section: 'code', label: 'capture plugin edits', combos: ['app+k'],
     tip: 'writes every plugin edit still waiting into the code now. While playing, each plugin captured briefly stops processing' },
   { id: 'rollKeys', section: 'piano roll', label: 'roll keyboard', combos: ['app+m'],

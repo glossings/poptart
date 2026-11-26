@@ -37,6 +37,8 @@
           <tr><td><code>toggle(1)</code></td><td>1 or 0, switched by a click</td></tr>
           <tr><td><code>button()</code></td><td>1 while held down, 0 otherwise</td></tr>
           <tr><td><code>xy(x, y)</code></td><td>a pad under the line; <code>.x</code> and <code>.y</code> are its two axes, 0 to 1</td></tr>
+          <tr><td><code>pads(16)</code></td><td>drum pads: a pattern of the pad hit (see <a href="#pads">below</a>)</td></tr>
+          <tr><td><code>knob(0.5, { cc: 74 })</code></td><td>any of them moved from a MIDI controller as well (see <a href="#controller">below</a>)</td></tr>
         </table>
         <p>
           Shift-drag a slider or a knob for fine steps, or turn the mouse wheel over it. Each control is a
@@ -59,6 +61,35 @@ chords: note("&lt;[c3,eb3,g3] [ab2,c3,eb3]&gt;").synth("Wavetable")
           A number already in the code becomes a control from the right-click menu: <strong>knob from
           0.5</strong> or <strong>slider from 0.5</strong>. The value of a <code>.param()</code> takes that
           control's range and curve; any other number gets a range it fits in.
+        </p>
+
+        <h2 id="controller">From a controller</h2>
+        <p>
+          A control can follow a MIDI controller: the knob on the desk moves the one in the code the
+          same way a drag does, rewriting the call as it goes, so the code opens where you left the knob.
+          Right-click a control and pick <strong>learn from a controller</strong>, then move a knob,
+          fader, key or pad: the binding is written into the call. Learn stays on for the next control
+          you click, every one of them ringed while it lasts; <kbd>esc</kbd> ends it. <kbd>{#learn}</kbd>
+          turns it on and off.
+        </p>
+        <table>
+          <tr><th>Option</th><th>follows</th></tr>
+          <tr><td><code>{ cc: 74 }</code></td><td>a knob or fader; on a toggle or button, a CC button</td></tr>
+          <tr><td><code>{ cc: [12, 13] }</code></td><td>on <code>xy()</code>: an xy pad, or two knobs, x then y</td></tr>
+          <tr><td><code>{ note: 36 }</code></td><td>on a toggle or button: a key or pad</td></tr>
+          <tr><td><code>{ channel: 2 }</code></td><td>that channel only, 1 to 16; any channel without it. Learn writes it in when the controller is not on channel 1</td></tr>
+          <tr><td><code>{ pickup: true }</code></td><td>the knob does nothing until it reaches the control's value, then takes over, so the first touch does not jump it</td></tr>
+        </table>
+        <pre data-run><code>setbpm(120)
+keys: n("0 2 4 &lt;7 9&gt;").scale("C minor").synth("Wavetable")
+  .fx("Filter").param("Cutoff", knob(0.6, 0.2, 0.9, { cc: 74 }))
+  .gain(toggle(1, { note: 36 })).postgain(0.4)
+arp: n("0 4 7 11").advance(button({ note: 37 })).scale("C minor").synth("Wavetable").postgain(0.4)</code></pre>
+        <p>
+          A knob counts as held while it is turning and let go after a moment of stillness, so
+          <code>.record()</code> works from the controller as from the mouse. A key held on a
+          <code>button()</code> holds it down, and each press is a trigger like a click. A control the
+          DJ desk has learned stays the desk's.
         </p>
 
         <h2 id="record">Recording a movement</h2>
@@ -249,6 +280,54 @@ arp: n(sliders("0 4 7", 0, 12).advance(button())).scale("A1:minor").synth("Wavet
         <pre data-run><code>setbpm(120)
 bass: n("0 3 5 7").advance(button().record({ cycles: 2 })).scale("C minor").sub(7).synth("Wavetable").postgain(0.4)</code></pre>
 
+        <h2 id="pads">Drum pads</h2>
+        <p>
+          <code>pads(16)</code> draws a grid of drum pads, four to a row, pad 0 at the bottom left as on
+          a drum controller. Its value is the index of the pad hit, and a hit is also its rhythm: an
+          event carrying that index, a sixteenth long, and nothing between hits. So it goes wherever a
+          pattern of indices does.
+        </p>
+        <pre data-run><code>setbpm(120)
+kit: s("pt_kit").i(pads(8))</code></pre>
+        <table>
+          <tr><th>Call</th><th></th></tr>
+          <tr><td><code>pads(16)</code></td><td>a hit plays at once, through the track's whole chain</td></tr>
+          <tr><td><code>pads(16, { grid: 16 })</code></td><td>a hit plays on the next step of that grid instead, as <code>.struct(button(), 16)</code> does</td></tr>
+          <tr><td><code>pads(16, { note: 36 })</code></td><td>a MIDI controller's pads, notes 36 up to 51 for pads 0 to 15; <code>channel</code> as <a href="#controller">above</a>. How hard a pad is hit scales the event's velocity</td></tr>
+          <tr><td><code>pads(16, { size: 40 })</code></td><td>each pad's side, in pixels</td></tr>
+        </table>
+        <p>
+          Click a pad to hit it. Its <strong>⌨</strong> plays the pads from the typing keyboard, as the
+          piano roll's does: <kbd>z</kbd> <kbd>x</kbd> <kbd>c</kbd> <kbd>v</kbd> are pads 0 to 3,
+          <kbd>a</kbd> <kbd>s</kbd> <kbd>d</kbd> <kbd>f</kbd> 4 to 7, <kbd>q</kbd> <kbd>w</kbd>
+          <kbd>e</kbd> <kbd>r</kbd> 8 to 11 and <kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd>
+          12 to 15. A pad is lit while it is held. <strong>learn from a controller</strong> on the
+          pads, then hit the controller's first pad, writes its note in. A hit is cut at the end of its
+          sixteenth like any event; <code>.clip()</code> lets it ring.
+        </p>
+        <pre data-run><code>setbpm(120)
+brk: s("pt_kit").i(pads(8).record({ cycles: 2 })).clip(4)</code></pre>
+        <p>
+          <code>.record()</code> on the pads keeps the hits as a row of cells, each holding the pad that
+          landed on it: <code>pads(8).record({ cycles: 2, take: steps("0 . . 3 . 7 . . …") })</code>, one
+          cell per step of the pads' grid over the take's length. A hit lands in the cell after it, as a
+          button's press does. The row plays every pass, drawn and clicked like any
+          <code>steps()</code>, and hits still play on top of it. <strong>capture</strong> writes the
+          pads hit lately the same way.
+        </p>
+        <p>
+          <strong>to piano roll</strong>, on pads with a take, moves the take into a roll on the track:
+          the <code>.record()</code> comes off, the pads stay to play over it, and the chain gains
+          <code>.pianoroll("chops")</code>, one note a step long per hit, on rows of what the pads pick -
+          chops for <code>.slice(pads())</code>, files for <code>.i(pads())</code>, pitches otherwise.
+          With a roll on the track, its <strong>● rec</strong> and <strong>capture</strong> take pad
+          hits as notes, as they take a keyboard's.
+        </p>
+        <pre data-run><code>setbpm(120)
+chops: s("pt_kit").i(pads(8)).pianoroll("chops")
+
+_roll("chops", "60:0,0,1 60:2,4,1 60:0,8,1 60:2,12,1", { grid: 16, len: 16, mode: "index" })</code></pre>
+
         <h2 id="size">Size</h2>
         <p>
           Drag a widget's lower right corner to resize it, in either direction. The size is written into the
@@ -262,6 +341,7 @@ bass: n("0 3 5 7").advance(button().record({ cycles: 2 })).scale("C minor").sub(
           <tr><td><code>sliders</code></td><td>one bar's; <code>{ size }</code> sets the height</td></tr>
           <tr><td><code>slider</code> · <code>toggle</code> · <code>button</code></td><td>the control's; <code>{ size }</code> sets the width</td></tr>
           <tr><td><code>knob</code> · <code>xy</code> · <code>.imager</code> · <code>.chroma</code></td><td><code>{ size }</code>: the side</td></tr>
+          <tr><td><code>pads</code></td><td><code>{ size }</code>: one pad's side</td></tr>
           <tr><td>the other displays</td><td>the display's; <code>{ height }</code> alone keeps the usual width</td></tr>
         </table>
         <pre data-run><code>drums: s(matrix({ bd: "x . . . x . . .", hh: "x x x x x x x x" }, { width: 22, height: 14 })).postgain(0.4)

@@ -21,6 +21,9 @@ import { Sig, mini, channelAt, soundingEnd, timeShift, warnPattern, noteLiveRead
 import { CURVES } from './curves.mjs';
 import { songSteps } from './arrange.mjs';
 import { notePress, forgetPresses } from './triggers.mjs';
+import { HARDWARE_OPTIONS, hardwareBinding } from './widget-hardware.mjs';
+import { setWidgetBindings } from './widget-midi.mjs';
+import { configurePads, forgetPads, isPads, padHit, padSteps } from './pads.mjs';
 import { ACID_DEFAULT_STEPS, ACID_ACCENT_VEL, ACID_PLAIN_VEL, throwAcidRow, newAcidSeed, parseAcidRow, acidNotes, acidLoop } from './acid.mjs';
 import {
   INPUT_WIDGETS, DISPLAY_WIDGETS, AUDIO_DISPLAYS, INPUT_SIZES, DISPLAY_SIZES, WIDGET_BOXES,
@@ -79,6 +82,8 @@ export function takeWidgets() {
     built[currentDeck] = generation;
     lastSources[currentDeck] = r.sources;
     lastLearns[currentDeck] = r.learns.sort((a, b) => a.at - b.at);
+    // The controls a MIDI controller moves: the host forwards their messages (see widget-midi.mjs).
+    setWidgetBindings(currentDeck, r.inputs.map((w) => ({ at: w.at, bind: w.opts?.hardware ?? null })));
   }
   registry = null;
   const live = new Set(r.inputs.map((w) => keyOf(currentDeck, w.at)));
@@ -87,6 +92,7 @@ export function takeWidgets() {
   for (const k of [...optionSigs.keys()]) if (k.startsWith(`${currentDeck}:`) && !live.has(k)) optionSigs.delete(k);
   for (const k of [...buttonKeys]) if (k.startsWith(`${currentDeck}:`) && !live.has(k)) buttonKeys.delete(k);
   forgetPresses(currentDeck, live);
+  forgetPads(currentDeck, live);
   r.inputs.sort((a, b) => a.at - b.at);
   r.views.sort((a, b) => a.at - b.at);
   return { inputs: r.inputs, views: r.views, records: [...r.records].sort((a, b) => a - b), recording: [...r.recording].sort((a, b) => a - b) };
@@ -110,6 +116,12 @@ export function setWidgetValue(deck, at, value, lit = undefined, agoSec = 0) {
   const d = deck === 'b' ? 'b' : 'a';
   const key = keyOf(d, Number(at));
   if (!values.has(key)) return false;
+  // A pad hit: `{ pad, vel }`, played now or on its grid (see pads.mjs). Its value is the last pad hit.
+  if (isPads(key)) {
+    if (!value || typeof value !== 'object' || !padHit(key, value.pad, value.vel ?? 1, agoSec)) return false;
+    values.set(key, Number(value.pad));
+    return true;
+  }
   if (buttonKeys.has(key)) {
     const was = Number(values.get(key)) >= 0.5;
     const now = Number(value) >= 0.5;
@@ -312,13 +324,14 @@ const litOf = (key) => lits.get(key) ?? -1;
 export function _input(loc, kind, ...all) {
   const where = locOf(loc);
   const { args, opts } = splitArgs(kind, all);
-  if (where) where.opts = inputOpts(kind, opts, where.at);
+  if (where) where.opts = inputOpts(kind, opts, where.at, kind === 'pads' ? padsCount(args[0]) : null);
   switch (kind) {
     case 'slider': return rangedWidget('slider', where, args);
     case 'knob': return rangedWidget('knob', where, args);
     case 'toggle': return toggleWidget(where, args);
     case 'button': return buttonWidget(where);
     case 'xy': return xyWidget(where, args);
+    case 'pads': return padsWidget(where, args);
     case 'steps': return stepsWidget(where, args);
     case 'sliders': return slidersWidget(where, args);
     case 'matrix': return matrixWidget(where, args);
@@ -361,16 +374,28 @@ const ROW_OPTIONS = {
   sliders: [MUTATE_OPTION, DEVIATION_OPTION],
 };
 
-function inputOpts(kind, opts, at = null) {
+function inputOpts(kind, opts, at = null, count = null) {
   const out = {};
   if (at !== null) optionSigs.delete(keyOf(currentDeck, at)); // what this evaluation says replaces the last one's
   if (opts === undefined) return out;
   const ranges = { ...(INPUT_SIZES[kind] ? { size: INPUT_SIZES[kind] } : {}) };
   if (WIDGET_BOXES[kind]) Object.assign(ranges, { width: WIDGET_BOXES[kind].width, height: WIDGET_BOXES[kind].height });
-  const names = [...Object.keys(ranges), ...(CURVED.has(kind) ? ['curve', 'curveExp'] : []), ...(ROW_OPTIONS[kind] ?? [])];
+  const hardware = HARDWARE_OPTIONS[kind] ?? [];
+  const names = [...Object.keys(ranges), ...(CURVED.has(kind) ? ['curve', 'curveExp'] : []), ...(ROW_OPTIONS[kind] ?? []), ...hardware, ...(kind === 'pads' ? ['grid'] : [])];
+  const wired = {}; // the hardware options, read together once the rest are (see widget-hardware.mjs)
   for (const [k, raw] of Object.entries(opts)) {
+    if (hardware.includes(k)) {
+      wired[k] = raw;
+      continue;
+    }
     if (ROW_OPTIONS[kind]?.includes(k)) {
       rowOption(kind, k, raw, out, at);
+      continue;
+    }
+    if (kind === 'pads' && k === 'grid') {
+      const g = numberOf(raw, NaN);
+      if (!(Number.isInteger(g) && g >= 1)) warnPattern(`[widgets] pads({ grid }) is a whole number of steps a cycle, like { grid: 16 } - got ${JSON.stringify(textOf(raw) ?? raw)}, playing hits now`);
+      else out.grid = g;
       continue;
     }
     if (CURVED.has(kind) && k === 'curve') {
@@ -397,6 +422,9 @@ function inputOpts(kind, opts, at = null) {
     }
     out[k] = Math.round(Math.min(range.max, Math.max(range.min, v)));
   }
+  // What moves it from a MIDI controller: `{ cc, note, channel, pickup }`, checked.
+  const bind = hardwareBinding(kind, wired, { num: (v) => numberOf(v, NaN), warn: warnPattern, count });
+  if (bind) out.hardware = bind;
   return out;
 }
 
@@ -567,6 +595,40 @@ function xyWidget(where, [x, y]) {
     sy.motionSource = { key, range: [0, 1] };
   }
   return sx;
+}
+
+// How many pads a pads() call draws: a whole number from 1, PADS_DEFAULT when it says none.
+const PADS_DEFAULT = 16;
+function padsCount(n) {
+  if (n === undefined) return PADS_DEFAULT;
+  const v = numberOf(n, NaN);
+  return Number.isInteger(v) && v >= 1 ? v : null;
+}
+
+// pads(count): a grid of drum pads, four to a row, pad 0 at the bottom left (see pads.mjs). A
+// pattern of the hits - each the index of the pad hit, for the length of a step - and nothing between.
+function padsWidget(where, [count]) {
+  let n = padsCount(count);
+  if (n === null) {
+    warnPattern(`[widgets] pads(${JSON.stringify(textOf(count) ?? count)}): the count of pads is a whole number from 1 - drawing ${PADS_DEFAULT}`);
+    n = PADS_DEFAULT;
+  }
+  if (!where) return new Sig(() => null, { stepsForCycle: () => [] });
+  const key = seed(where.at, 0);
+  const opts = where.opts ?? {};
+  configurePads(key, currentDeck, { count: n, grid: opts.grid ?? null });
+  register({ input: true, kind: 'pads', at: where.at, value: n, opts });
+  const sig = new Sig(() => null, { stepsForCycle: (cycle) => padSteps(key, cycle) });
+  sig.widgetLive = true;
+  // What .record() keeps of it: its hits, as a row of the pads' indices (see motion.mjs).
+  sig.motionSource = { key, range: [0, n - 1], pads: true };
+  sig.padsKey = key;
+  return sig;
+}
+
+/** `pads(count)` - a grid of drum pads drawn in the code; a pattern of the pads hit, each its index. */
+export function pads(...all) {
+  return padsWidget(null, splitArgs('pads', all).args);
 }
 
 /** `xy(x, y)` - a two-axis pad drawn under the line: the signal of x, with `.x` and `.y` for each axis. */

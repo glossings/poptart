@@ -34,7 +34,8 @@ import { PHRASE_CYCLES } from './record.mjs';
 import { onSourceFed } from './sources.mjs';
 import { midiDeviceMatches } from './midi.mjs';
 import { positionOnCurve, valueOnCurve } from './curves.mjs';
-import { parseCells } from './widget-calls.mjs';
+import { parseCells, setCellValue, restRow } from './widget-calls.mjs';
+import { onPadHit, padsGrid, padCell, padsPlayNow } from './pads.mjs';
 import { setPressClock, onButtonPress, onButtonDown, shapeEdges, takePeriod, buttonGrid, rowWithPress, rowEdges, rowCells, shapeAsRow } from './triggers.mjs';
 
 /** Cycles a take is when `.record()` on a control says none - the same as a track's recording. */
@@ -602,8 +603,15 @@ export function captureMotion() {
       if (!key.startsWith(`${deck}:`) || !list.length || widgetValue(deck, at) === undefined || recordsItself(key)) continue;
       buttons.push({ at, presses: list, runs: list.map((p) => ({ start: p.on, end: p.off })) });
     }
-    if (!controls.length && !sources.length && !params.length && !buttons.length) continue;
-    const win = motionCaptureWindow([...controls, ...sources, ...params, ...buttons].flatMap((x) => x.runs));
+    // ...and each pads() hit lately, its hits as its runs.
+    const padsHit = [];
+    for (const [key, list] of padHistory) {
+      const at = Number(key.slice(2));
+      if (!key.startsWith(`${deck}:`) || !list.length || widgetValue(deck, at) === undefined || recordsItself(key)) continue;
+      padsHit.push({ key, at, hits: list, runs: list.map((h) => ({ start: h.on, end: h.on })) });
+    }
+    if (!controls.length && !sources.length && !params.length && !buttons.length && !padsHit.length) continue;
+    const win = motionCaptureWindow([...controls, ...sources, ...params, ...buttons, ...padsHit].flatMap((x) => x.runs));
     if (!win) continue;
     const inWindow = (runs) => runs.some((r) => r.end >= win.start && r.start < win.end);
     for (const h of controls) {
@@ -621,6 +629,14 @@ export function captureMotion() {
       let row = null;
       for (const p of b.presses) if (p.off >= win.start && p.on < win.end) row = rowWithPress(row, p.on, { cycles: win.cycles, cells });
       out.push({ deck, at: b.at, kind: 'button', axes: [''], row, cycles: win.cycles, source: false });
+    }
+    for (const p of padsHit) {
+      if (!inWindow(p.runs)) continue;
+      // The hits in the window, as the row a .record() on the pads would have written.
+      const cells = padsGrid(p.key) * win.cycles;
+      let row = null;
+      for (const h of p.hits) if (h.on >= win.start && h.on < win.end) row = rowWithHit(row, h.on, h.pad, { cycles: win.cycles, cells, nearest: padsPlayNow(p.key) });
+      if (row !== null) out.push({ deck, at: p.at, kind: 'pads', axes: [''], row, cycles: win.cycles, source: false });
     }
     for (const s of sources) {
       if (!inWindow(s.runs)) continue;
@@ -641,6 +657,7 @@ export function captureMotion() {
 export function clearCaptureHistory() {
   history.clear();
   pressHistory.clear();
+  padHistory.clear();
   sourceHistory.clear();
   playing.clear();
 }
@@ -648,7 +665,7 @@ export function clearCaptureHistory() {
 // A control with a `.record()` on it in the code its deck last evaluated.
 function recordsItself(key) {
   const built = builtGeneration(key.startsWith('b:') ? 'b' : 'a');
-  return [...(recorders.get(key) ?? []), ...(pressRecorders.get(key) ?? [])].some((r) => r.generation === built);
+  return [...(recorders.get(key) ?? []), ...(pressRecorders.get(key) ?? []), ...(padRecorders.get(key) ?? [])].some((r) => r.generation === built);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -725,6 +742,8 @@ export function recordMotion(src, opts = {}, at = null) {
   registerMotionRecord(at);
   if (ms.key) registerRecordingControl(Number(ms.key.slice(2)));
   // What the hand punches into: this recorder's last take, or the one the code names.
+  // Pads keep their hits as a row of the pads' indices (see recordPads).
+  if (ms.pads) return recordPads(src, ms, { cycles, takeName, takeRow, deck, at });
   const recorder = createMotionRecorder({ cycles, ranges, curves, existing: (dim) => recorder.take?.points[dim] ?? stored(dim) });
   if (ms.key && !ms.button) {
     let set = recorders.get(ms.key);
@@ -798,6 +817,105 @@ export function recordMotion(src, opts = {}, at = null) {
 }
 
 const pressRecorders = new Map(); // button key -> Set of press recorders on it
+const padRecorders = new Map(); // pads key -> Set of hit recorders on it
+const padHistory = new Map(); // pads key -> [{ on, pad }], in cycles on its deck's clock - for capture
+
+onPadHit((key, deck, pos, pad) => {
+  let list = padHistory.get(key);
+  if (!list) padHistory.set(key, (list = []));
+  list.push({ on: pos, pad });
+  while (list.length && list[0].on < pos - CAPTURE_KEEP_CYCLES) list.shift();
+  for (const r of padRecorders.get(key) ?? []) {
+    if (r.generation !== builtGeneration(r.deck)) continue; // its evaluation has been replaced
+    const row = r.hit(pos, pad);
+    if (row != null) outbox.push({ deck: r.deck, at: r.at, take: r.takeName, axes: [''], row, cycles: r.cycles });
+  }
+});
+
+/** The row a hit of pad `pad` at `on` writes into `text`: the cell it lands on holds the pad's index. */
+function rowWithHit(text, on, pad, { cycles, cells, nearest }) {
+  let row = text;
+  let n = row == null ? 0 : parseCells(row).length;
+  if (!n) {
+    n = Math.max(1, Math.round(cells));
+    row = restRow(n);
+  }
+  return setCellValue(row, padCell(on, { cycles, cells: n, nearest }), pad, 0);
+}
+
+// `.record()` on pads(): its take is a row of cells, one per step of the grid its hits play on
+// (sixteenths when it has none) over the take's whole length, each cell the index of the pad that
+// landed on it - `take: steps("0 . . 3 …")` in the call, drawn and clicked like any steps() row.
+// Each hit writes its pad into the cell it lands on, and every other cell is kept: a hit on a grid
+// on the next step, where it sounded, as a button's press does; a hit played now on the nearest
+// step, where it was heard. The take plays every pass; a live hit plays on top of it.
+function recordPads(src, ms, { cycles, takeName, takeRow, deck, at }) {
+  const key = ms.key;
+  const rowAt = takeRow?.rowKey ? Number(takeRow.rowKey.slice(2)) : null;
+  const cells = () => padsGrid(key) * cycles;
+  const recorder = { deck, at: Number.isFinite(at) ? at : null, takeName, cycles, generation: widgetGeneration(), row: null };
+  const rowNow = () => (takeRow ? takeRow.rowText() : recorder.row);
+  // Hits played now and just written in: the step each was written on, which this pass must not
+  // play again (at a slow tempo it can be further off than the scheduler has sent).
+  const fresh = [];
+  recorder.hit = (on, pad) => {
+    const n = cells();
+    const nearest = padsPlayNow(key);
+    const row = rowWithHit(rowNow(), on, pad, { cycles, cells: n, nearest });
+    if (nearest) {
+      fresh.push({ pos: Math.round((on / cycles) * n) * (cycles / n), pad });
+      while (fresh.length && fresh[0].pos < on - cycles) fresh.shift();
+    }
+    if (rowAt !== null) setWidgetValue(deck, rowAt, row);
+    else recorder.row = row;
+    return row;
+  };
+  let set = padRecorders.get(key);
+  if (!set) padRecorders.set(key, (set = new Set()));
+  for (const r of set) if (r.generation !== recorder.generation) set.delete(r);
+  set.add(recorder);
+  // The take's hits in cycle `cycle`: each cell holding a pad, where the loop has it, a cell long.
+  // A drawn row's own steps carry the spans its cells light by.
+  const takeSteps = (cycle) => {
+    let on;
+    let n;
+    if (takeRow) {
+      n = takeRow.gridSize?.() ?? 0;
+      on = takeRow.stepsForCycle(0).filter((st) => st.value != null && Number.isFinite(Number(st.value)))
+        .map((st) => ({ start: st.start, value: Number(st.value), loc: st.loc }));
+    } else {
+      const parsed = parseCells(recorder.row ?? '');
+      n = parsed.length;
+      on = parsed.map((c, i) => ({ c, i })).filter(({ c }) => c.on && Number.isFinite(Number(c.token)))
+        .map(({ c, i }) => ({ start: i / n, value: Number(c.token) }));
+    }
+    if (!n || !on.length) return [];
+    const len = cycles / n;
+    const out = [];
+    for (let loop = Math.floor(cycle / cycles) - 1; loop * cycles < cycle + 1; loop++) {
+      for (const c of on) {
+        const pos = (loop + c.start) * cycles;
+        if (pos < cycle - 1e-9 || pos >= cycle + 1 - 1e-9) continue;
+        if (fresh.some((f) => f.pad === c.value && Math.abs(f.pos - pos) < 1e-6)) continue;
+        const start = Math.max(0, pos - cycle);
+        const step = { start, end: Math.min(1, start + len), value: c.value };
+        if (c.loc) step.loc = c.loc;
+        out.push(step);
+      }
+    }
+    return out;
+  };
+  const stepsForCycle = (cycle) => {
+    const own = takeSteps(cycle);
+    // A live hit of the pad the take already plays on that step is that hit, not a second one.
+    const live = (src.stepsForCycle?.(cycle) ?? []).filter((h) => !own.some((t) => t.value === h.value && Math.abs(t.start - h.start) < 1e-6));
+    return [...own, ...live].sort((a, b) => a.start - b.start);
+  };
+  const sig = new Sig(() => null, { stepsForCycle });
+  sig.widgetLive = true;
+  sig.padsKey = key;
+  return sig;
+}
 
 onButtonPress((key, on, off) => {
   keepPress(key, on, off);

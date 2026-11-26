@@ -90,6 +90,12 @@ _roll("beat", "60:0,0,2 60:4,2,2 60:1,4,2 60:4,6,2 60:0,8,2 60:0,10,2 60:4,10,2,
           <strong>Slice to notes</strong>: draw one long note over a break, right-click it, and it becomes
           one note per chop, each where its chop falls. Now the break is a rhythm you can rearrange.
         </p>
+        <p>
+          Written after a sampler, <code>.pianoroll()</code> plays the chain's source:
+          <code>s("pt_kit").i(pads(8)).pianoroll("beat")</code> plays the roll's files and the pads'
+          hits alike. Pad hits on a track with a roll are recorded and captured into it like keys,
+          each on the row of what it picked (see <a href="/docs/widgets.html#pads">drum pads</a>).
+        </p>
 
         <details>
           <summary>What the roll writes</summary>

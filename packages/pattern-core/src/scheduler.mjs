@@ -33,6 +33,7 @@ import { sliceSetIsEmpty } from './slices.mjs';
 import { resolveInputChannels } from './audio-inputs.mjs';
 import { withLiveReads } from './motion.mjs';
 import { withPressWindow } from './triggers.mjs';
+import { playsPads, withPadsNow, padPlayed } from './pads.mjs';
 import { routePlan, routeLatencies, routeControlDefault, routeItems } from './route.mjs';
 import { deviceParamSpec, unitConversion, unitPosition, unitTree, noteHz, midiHz, midiHzTree, takesHz } from './units.mjs';
 import { plainText } from './eval-errors.mjs';
@@ -1847,6 +1848,7 @@ export class Scheduler {
     this._scheduledUntilCycle = fromCycle ?? this.transport.cycleAt(this.engine.getTime());
     if (this._noteGate) this._noteGate.since = this._scheduledUntilCycle; // nothing before this played
     this._timer = setInterval(() => this._tick(), POLL_INTERVAL_MS);
+    playsPads(this, true); // a pad hit plays through here at once (see playNow)
     // The track's devices hear that it plays from the moment its first cycle does: a looper comes
     // back in on the bar, not a start lead early.
     if (typeof this.engine.setTrackRunning === 'function') {
@@ -1878,6 +1880,7 @@ export class Scheduler {
     this._running = false;
     if (this._timer) clearInterval(this._timer);
     this._timer = null;
+    playsPads(this, false);
     // And its devices that it has stopped, now: a looper plays out the pass it is on.
     if (was && typeof this.engine.setTrackRunning === 'function') this.engine.setTrackRunning(this.trackId, false, null);
     // Nothing here silences what the engine is still sounding for the track: every event already
@@ -2105,7 +2108,30 @@ export class Scheduler {
   // `nowSec` is the tick's own clock reading, passed in so every event of one tick is measured
   // against the same instant; it only matters to an EARLY time shift, which is the one thing here
   // that can ask to be scheduled in the past (see _timeShiftSec).
-  _scheduleNoteEdges(fromCycle, toCycle, nowSec = this.engine.getTime()) {
+  /**
+   * A hit of the pads at `padsKey` (see pads.mjs), played now rather than on the next step through
+   * the lookahead: the track read once more at this moment with `hits` in it, and whatever that read
+   * adds sent straight to the engine - by _scheduleNoteEdges, so the chain does to the hit exactly
+   * what it does to any event. A track that does not read these pads adds nothing.
+   */
+  playNow(padsKey, hits) {
+    if (!this._running || !this.pattern?.stepsForCycle) return;
+    withDefDeck(this.deck, () => {
+      const nowSec = this.engine.getTime();
+      const c = this.transport.cycleAt(nowSec);
+      if (!Number.isFinite(c)) return;
+      // A hair either side, so the hit's own position is inside whatever rounding it takes.
+      const from = c - 1e-9;
+      const to = c + 1e-6;
+      const id = ({ step, cycle }) => `${cycle}|${step.start}|${JSON.stringify(step.value)}|${JSON.stringify(step.cfg ?? null)}`;
+      const had = new Set([...this._songSteps(this.pattern.stepsForCycle, from, to)].map(id));
+      const steps = [...withPadsNow({ key: padsKey, pos: this._songAt(c), hits }, () => this._songSteps(this.pattern.stepsForCycle, from, to))]
+        .filter((x) => !had.has(id(x)));
+      if (steps.length) this._scheduleNoteEdges(from, to, nowSec, steps);
+    });
+  }
+
+  _scheduleNoteEdges(fromCycle, toCycle, nowSec = this.engine.getTime(), given = null) {
     if (!this.pattern.stepsForCycle) return; // top-level pattern has no note structure (e.g. a bare LFO)
     // How early the chain needs its notes (see _compensation). Everything below is worked out at
     // the time the note is HEARD; only what goes to the engine moves, at the very end.
@@ -2121,7 +2147,8 @@ export class Scheduler {
     // Read as the window being sent, so a live button's press not yet placed lands on a step this
     // window or a later one sends (see triggers.mjs). The steps are read here, before the loop.
     const window = { deck: this.deck, from: fromCycle, to: toCycle, posAt: (c) => this._songAt(c) };
-    const steps = withPressWindow(window, () => this._songSteps(this.pattern.stepsForCycle, fromCycle, toCycle));
+    // `given`: the steps of a pad hit played now (see playNow), read already.
+    const steps = given ?? withPressWindow(window, () => this._songSteps(this.pattern.stepsForCycle, fromCycle, toCycle));
     for (const { step, cycle, delta } of steps) {
       if (step.value == null) continue; // rest
       if (step.cont) continue; // tie/hold: the sounding event's onset was in an earlier step
@@ -2196,6 +2223,17 @@ export class Scheduler {
         // window, and the window's length in seconds) - that's what .log() prints, since none
         // of it can be known here: it depends on the sample file's own length.
         const info = this.engine.playSample(this.trackId, pack, cfg, onsetSec - comp, offsetSec - comp);
+        // A pad's hit is a note played by hand, as a key is: logged for the roll's record and capture.
+        if (step.hitVel !== undefined) {
+          padPlayed(this, {
+            note: Number.isFinite(cfg.note) ? cfg.note : 60,
+            index: Number.isFinite(cfg.index) ? cfg.index : null,
+            slice: Number.isFinite(cfg.slice) ? cfg.slice : null,
+            vel: step.hitVel,
+            start: this.transport.cycleAt(onsetSec),
+            end: this.transport.cycleAt(offsetSec),
+          });
+        }
         if (logAt) {
           this._logEvent(logAt[0], logAt[1], formatSampleEvent(pack, cfg, info, stepEndCycle - stepStartCycle));
         }
@@ -2210,6 +2248,9 @@ export class Scheduler {
           this._logEvent(logAt[0], logAt[1], formatNoteEvent(midiNote, vel));
         }
         if (vel <= 0) continue;
+        if (step.hitVel !== undefined) {
+          padPlayed(this, { note: midiNote, index: null, slice: null, vel: step.hitVel, start: this.transport.cycleAt(onsetSec), end: this.transport.cycleAt(offsetSec) });
+        }
         // A note marked to slide (see Sig#slide) says so; an engine that can't slide plays it plainly.
         const slide = Number(channelAt('slide', step, this.pattern.noteChannels, gridSec, this.transport.cps, songStart)) > 0;
         if (slide) this.engine.noteOn(this.trackId, midiNote, Math.min(1, vel), onsetSec - comp, { slide: true });
@@ -2393,7 +2434,9 @@ export class Scheduler {
   // stands - so a groove that says nothing about accents leaves that untouched.
   _velAt(step, onsetSec, onsetCycle) {
     const vel = channelAt('vel', step, this.pattern.noteChannels, onsetSec, this.transport.cps, onsetCycle);
-    const scale = grooveVelScale(step, this.pattern.noteChannels, onsetSec, this.transport.cps, onsetCycle, this.pattern.groove);
+    // A pad's hit scales it by how hard the pad was hit (see pads.mjs).
+    const scale = grooveVelScale(step, this.pattern.noteChannels, onsetSec, this.transport.cps, onsetCycle, this.pattern.groove)
+      * (Number.isFinite(step.hitVel) ? step.hitVel : 1);
     return scale === 1 ? vel : (vel ?? 1) * scale;
   }
 

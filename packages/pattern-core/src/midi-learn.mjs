@@ -17,12 +17,10 @@
 import { onSourceFed } from './sources.mjs';
 import { midiDeviceMatches } from './midi.mjs';
 import { learnCalls, learnFilled } from './widgets.mjs';
+// The settle window and the fine half's are the controls' learn's as well (see widget-hardware.mjs).
+import { MIDI_LEARN_SETTLE_MS, FINE_HALF_MS } from './widget-hardware.mjs';
 
-/** How long the hand has to be still before the last control it moved is learned (the desk's too). */
-export const MIDI_LEARN_SETTLE_MS = 450;
-
-// A fine half arrives this soon after its coarse half (the desk's window for the same pair).
-const FINE_HALF_MS = 60;
+export { MIDI_LEARN_SETTLE_MS };
 
 const DECKS = ['a', 'b'];
 

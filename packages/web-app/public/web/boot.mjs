@@ -284,6 +284,8 @@ export async function boot({
       if (desk?.handleMidi(device, msg)) return;
       engine.midiIn(device, msg.kind, msg.channel, msg.num, msg.value);
       if (msg.kind === 'cc') patternCore.feedMidiCC(device, msg.channel, msg.num, msg.value);
+      // ...and a key or pad to the controls in the code bound to one (see pattern-core's widget-midi.mjs).
+      else if (msg.kind === 'on' || msg.kind === 'off') patternCore.feedMidiNote(device, msg.channel, msg.num, msg.kind === 'on' ? msg.value : 0);
     },
   });
   // Clock out chosen on an earlier visit: the permission was given then, so this does not prompt.

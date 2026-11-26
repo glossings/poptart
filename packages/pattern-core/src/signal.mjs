@@ -3991,7 +3991,14 @@ export class Sig {
     // A bare control in head position (`vel("1!4").pianoroll(…)`) has no note layer of its own, so
     // there is nothing to mix WITH: the roll is simply the pattern those velocities play, which is
     // what .note()/.n() already do with a head control. See _fromHeadCtl.
-    return this.ctl ? this._swapNotes(roll) : this._mixNotes(roll);
+    if (this.ctl) return this._swapNotes(roll);
+    // Under a sampler - s("brk").slice(pads(16)).pianoroll() - the roll's notes play the chain's
+    // source, each repitched by its own pitch and taking its own file and slice: what
+    // pianoroll(...).s("brk") plays. Left as they were, their pitches were played as pack names.
+    if (this.sampler && this.samplerSrc != null) {
+      return this._mixNotes(roll._asSampler('s', this.samplerSrc, this.samplerKind ?? 'pack', 'a source'));
+    }
+    return this._mixNotes(roll);
   }
 
   /**
@@ -6004,6 +6011,8 @@ function crossMerge(baseStepsForCycle, ctlSig, stamp = null) {
         const locs = joinLocs(s, c);
         if (locs.length) step.locs = locs;
         if (stamp) stamp(step, c.value, c);
+        // How hard a pad was hit rides on with its index (see pads.mjs).
+        if (c.hitVel !== undefined) step.hitVel = c.hitVel;
         out.push(step);
         keys.push(stepKey(step));
         baseKeys.push(baseKey);

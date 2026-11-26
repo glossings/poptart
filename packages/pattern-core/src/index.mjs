@@ -10,7 +10,11 @@ export { struct, hold, seg, segment, chord } from './signal.mjs';
 export { channelAt, soundingEnd, timeShift, grooveAt, grooveVelScale, endEdgeStep, withSoundingSpan, MAX_FX_SLOTS, monitorSig, channelDefault } from './signal.mjs';
 export { steadyValue } from './signal.mjs';
 export { setPatternWarn, lfoShapes, lfoPoints, withNoteGate, withEventSpan, noteGateFromGrid, sampleEnvIR, NOTE_GATE_LOOKBACK_CYCLES } from './signal.mjs';
-export { feedMidiCC, midiInUse, midiDeviceCalls } from './midi.mjs';
+export { feedMidiCC, feedMidiNote, midiInUse, midiDeviceCalls } from './midi.mjs';
+// The controls drawn in the code that a MIDI controller moves (see widget-midi.mjs).
+export { onWidgetMidi, setWidgetLearn, bindWidget } from './widget-midi.mjs';
+// A pad's hit played on a track, for the hosts' logs of notes played by hand (see pads.mjs).
+export { onPadPlayed, padsRollNotes } from './pads.mjs';
 export { takeMidiLearns, midiLearnWaiting, MIDI_LEARN_SETTLE_MS } from './midi-learn.mjs';
 export { feedOsc, oscInUse, latestOsc, normalizeOscAddress } from './osc.mjs';
 export { setAudioInputLayout, audioInputLayout, audioInputChannelCount, resolveInputChannels } from './audio-inputs.mjs';
@@ -37,7 +41,7 @@ export { sampleSourcesOf, fittedCycles } from './sample-source.mjs';
 export { routePlan, planRefs, routeLatencies, routeSlots, isRouteControl, routeControlDefault, CROSSOVER_DEVICE, CROSSOVER_MIN_HZ, CROSSOVER_MAX_HZ } from './route.mjs';
 // The editor's inline widgets: controls drawn in the code (slider(), steps(), ...) and displays
 // drawn under it (.scope(), .punchcard(), ...) - see widgets.mjs and widget-calls.mjs.
-export { _input, _display, _at, sourceCalls, slider, knob, toggle, button, xy, steps, sliders, matrix, shiftreg, acid, SHIFTREG_BITS, scope, spectrum, waveform, imager, meter, punchcard, chroma, BACKGROUND_DISPLAYS, beginWidgets, takeWidgets, abandonWidgets, setWidgetValue, widgetValue, widgetOption, displayWindow, displayNow, PLOT_POINTS_PER_CYCLE } from './widgets.mjs';
+export { _input, _display, _at, sourceCalls, slider, knob, toggle, button, xy, pads, steps, sliders, matrix, shiftreg, acid, SHIFTREG_BITS, scope, spectrum, waveform, imager, meter, punchcard, chroma, BACKGROUND_DISPLAYS, beginWidgets, takeWidgets, abandonWidgets, setWidgetValue, widgetValue, widgetOption, displayWindow, displayNow, PLOT_POINTS_PER_CYCLE } from './widgets.mjs';
 export { findWidgetCalls, widgetCallEdits, callArgs, parseCells, toggleCell, setCellValue, randomRow, coarserRow, finerRow, randomValues, mutateRow, mutateValues, rerollValue, MUTATE_OPTION, DEVIATION_OPTION, MUTATE_LEAD_SEC, formatNumber, matrixRows, maskCode, optionsIndex, positionalArgs, optionNumber, optionEdit, optionDrop, mutateWritten, mutateEdit, widgetSize, widgetBox, sizeKeys, WIDGET_BOXES, rowSource, foldable, foldRange, cellCount, restRow, middleRow, DEFAULT_CELL_COUNT, INPUT_SIZES, DISPLAY_SIZES, FOLDED_WIDGETS, INPUT_WIDGETS, DISPLAY_WIDGETS, AUDIO_DISPLAYS, RAW_TEXT_WIDGETS, findColorCalls, findColorCallAt, colorCallEdit, findRecordCalls, recordCallEdits, recordTakeName, recordTakeEdit, findSourceCalls, sourceCallEdits, CURVES, positionOnCurve, valueOnCurve, recordTakeRowEdit } from './widget-calls.mjs';
 export { createWidgetHost, WIDGET_WINDOW, WIDGET_TAP_IDLE_MS } from './widget-host.mjs';
 // .record() on a live control: its movement, recorded and looped (see motion.mjs).

@@ -168,6 +168,17 @@ export function onButtonDown(fn) {
 }
 
 /**
+ * Where `deck`'s clock was `agoSec` seconds before now, in cycles - where a press or a pad's hit
+ * lands - or null while the deck is stopped (a press is nowhere then).
+ */
+export function pressPosition(deck, agoSec = 0) {
+  if (!clock) return null;
+  const sec = clock.now() - (Number(agoSec) > 0 ? Number(agoSec) : 0);
+  const pos = clock.cycleAt(deck, sec);
+  return Number.isFinite(pos) ? pos : null;
+}
+
+/**
  * A button went down (`down` true) or came up, `agoSec` seconds before now. Stamped on its deck's
  * clock; nothing is kept while the deck is stopped, when a press is nowhere.
  */

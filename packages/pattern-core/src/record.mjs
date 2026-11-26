@@ -260,9 +260,9 @@ export function recordingToRoll(events, roll, { window, quantize = 0, countIn = 
     const nt = {
       midi: Math.min(127, Math.max(0, Math.round(ev.note))),
       index: Number.isFinite(ev.index) ? Math.max(0, Math.round(ev.index)) : PIANOROLL_DEFAULT_INDEX,
-      // Nothing live can strike a chop - a key edge carries a note and a file - so a recorded note
-      // never slices. The key is written all the same, so every note in the app has one shape.
-      slice: PIANOROLL_DEFAULT_SLICE,
+      // A key edge carries a note and a file; a pad hit on a chopped sample carries its chop as
+      // well (see pads.mjs). The key is written all the same, so every note in the app has one shape.
+      slice: Number.isFinite(ev.slice) ? Math.max(0, Math.round(ev.slice)) : PIANOROLL_DEFAULT_SLICE,
       start: drawn,
       len: noteLen,
       full: noteLen,
