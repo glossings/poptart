@@ -133,6 +133,18 @@ Routine {
     say.("BUS", [native.log.asArray, buses.asArray]);
     unwireParamRoute.(\\t1, 0, "cutoff");
     say.("BUSFREED", buses.asArray);
+    // 6. The track's own name: itself, not a bus - wired at once, and a loop of one.
+    native.log.clear;
+    feeds.clear;
+    released.clear;
+    wireParamRoute.(\\t1, 0, "level", "t1", 0.3, 0.5);
+    0.2.wait;
+    say.("SELF", [native.log.asArray, feeds[\\t1], paramRoutes[paramRouteKey.(\\t1, 0, "level")] !? { |e| e[\\source] }]);
+    levels = trackLevels.();
+    say.("SELFLOOP", [loopEdges.asArray, levels[\\t1]]);
+    unwireParamRoute.(\\t1, 0, "level");
+    trackLevels.();
+    say.("SELFFREED", [released.asArray, loopEdges.size]);
     "DONE".postln;
     0.exit;
 }.play(AppClock);
@@ -180,4 +192,8 @@ test('a parameter route is wired, ordered, refused on a plugin and unwired as th
   assert.equal(mark('SUPERSEDED'), '[[],nil,0]');
   assert.equal(mark('BUS'), '[[[\'mapAudio\',3,200,2,0]],[\'mix\']]');
   assert.equal(mark('BUSFREED'), '[\'mix\',\'-mix\']');
+  // A track naming itself means its own output, not the bus of its name.
+  assert.equal(mark('SELF'), '[[[\'mapAudio\',4,100,0.3,0.5]],1,\'t1\']');
+  assert.equal(mark('SELFLOOP'), '[["t1|t1"],0]', 'the read closes a loop of one, and the track sits no deeper');
+  assert.equal(mark('SELFFREED'), '[[\'t1\'],0]');
 });

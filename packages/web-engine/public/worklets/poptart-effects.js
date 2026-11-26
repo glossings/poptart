@@ -9410,6 +9410,24 @@ class RecorderTap {
   }
 }
 
+// ---- src/dsp/finite.mjs ------------------------------------------
+// A sample that is not a number - an Inf or a NaN, from a feedback loop that ran away - read as a
+// safe value instead, and every finite sample as it is. The desktop does the same in its SynthDefs
+// (sc/poptart.scd's track strip and exprSynthDef).
+
+/** `v`, or `safe` when `v` is an Inf or a NaN. */
+const finiteOr = (v, safe) => (Number.isFinite(v) ? v : safe);
+
+/** Copies each channel of `input` into `output`, a non-finite sample as 0. A missing input is silence. */
+function finiteBlock(input, output) {
+  for (let c = 0; c < output.length; c++) {
+    const from = input?.[c] ?? input?.[0];
+    const to = output[c];
+    if (!from) { to.fill(0); continue; }
+    for (let n = 0; n < to.length; n++) to[n] = Number.isFinite(from[n]) ? from[n] : 0;
+  }
+}
+
 // ---- src/dsp/expr.mjs --------------------------------------------
 // Parameter expressions: the tree a `.param()` value becomes when it combines signals in a way no
 // single modulator covers - `audio("a").mul(lfo())`, two sources summed, `env().mul(lfo())`.
@@ -9432,6 +9450,7 @@ class RecorderTap {
 //   { k: 'fn', op: 'smooth', a: [x, time] } x lagged by `time` seconds both ways (see exprLag)
 
 const exprFinite = (v) => (Number.isFinite(v) ? v : 0);
+
 
 const EXPR_BINARY = Object.freeze({
   add: (a, b) => a + b,
@@ -9541,9 +9560,11 @@ function exprInputCount(tree) {
  * Compiles a tree into `(x) => value`, where `x[i]` is input i at this sample. `consts` is read
  * live, so writing new numbers into the same array changes the result without recompiling. A
  * lag keeps state, so the function is called once per sample, in order, at `sampleRate`.
- * Throws on a node it does not know, by name.
+ * A result that is not a number (an Inf or a NaN) is `safe` instead, the resting reading of the
+ * control it drives (see WebAudioEngine#_exprSafe), as on the desktop; finite results are as
+ * they are. Throws on a node it does not know, by name.
  */
-function compileExpr(tree, consts = exprConsts(tree), { sampleRate = 48000 } = {}) {
+function compileExpr(tree, consts = exprConsts(tree), { sampleRate = 48000, safe = 0 } = {}) {
   let next = 0;
   // This sample's inputs side by side, where the caller has them (see renderExpr); without them
   // each side reads as the mid.
@@ -9620,7 +9641,7 @@ function compileExpr(tree, consts = exprConsts(tree), { sampleRate = 48000 } = {
   return (x, l, r) => {
     left = l ?? null;
     right = r ?? null;
-    return exprFinite(fn(x));
+    return finiteOr(fn(x), safe);
   };
 }
 
@@ -11610,10 +11631,11 @@ registerProcessor('poptart-expr', class extends AudioWorkletProcessor {
   constructor(options) {
     super(options);
     const tree = options?.processorOptions?.tree;
+    this.safe = Number(options?.processorOptions?.safe) || 0;
     this.alive = true;
     this.consts = exprConsts(tree);
     try {
-      this.fn = compileExpr(tree, this.consts, { sampleRate });
+      this.fn = compileExpr(tree, this.consts, { sampleRate, safe: this.safe });
     } catch {
       this.fn = () => 0; // the engine compiled this tree before building the node, so it is known good
     }
@@ -11633,6 +11655,23 @@ registerProcessor('poptart-expr', class extends AudioWorkletProcessor {
     if (!this.alive) return false;
     const out = outputs[0]?.[0];
     if (out) renderExpr(this.fn, inputs, out, this.x, this.l, this.r);
+    return true;
+  }
+});
+
+// The end of every track's strip (see Track): its output as it is, except that a sample that is
+// not a number - an Inf or a NaN, from a feedback loop that ran away - is 0, so one track cannot
+// take the sum it joins down with it. The desktop's strip ends the same way.
+registerProcessor('poptart-finite', class extends AudioWorkletProcessor {
+  constructor(options) {
+    super(options);
+    this.alive = true;
+    this.port.onmessage = (event) => { if (isDispose(event.data)) this.alive = false; };
+  }
+
+  process(inputs, outputs) {
+    if (!this.alive) return false;
+    finiteBlock(inputs[0], outputs[0]);
     return true;
   }
 });

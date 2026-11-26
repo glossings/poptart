@@ -198,6 +198,10 @@ test('a capability the engine does have is forwarded as before', () => {
   mapped.setParamExpr('#1', 0, 'Osc 1 Phase', tree);
   assert.deepEqual(calls.pop(), ['setParamExpr', '#1', 0, 'Osc 1 Phase',
     { k: 'op', op: 'mul', a: [{ k: 'in', i: 0, rate: 'ar', source: '#3' }, { k: 'const', v: 0.5 }] }], 'sources are routing names');
+  // A track naming itself on its own control means its own output, not the bus of its name: its
+  // own id goes down, where the head's self-reference would go out as a bus (see above).
+  mapped.setParamExpr('#3', 0, 'Op 1 Level', tree);
+  assert.deepEqual(calls.pop()[4].a[0].source, '#3');
   mapped.clearParamExpr('#1', 0, 'Osc 1 Phase');
   assert.deepEqual(calls.pop(), ['clearParamExpr', '#1', 0, 'Osc 1 Phase']);
 });

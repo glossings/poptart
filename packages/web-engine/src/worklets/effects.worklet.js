@@ -36,6 +36,7 @@ import { SPRING, SpringProcessor } from '../devices/spring.mjs';
 import { CROSSOVER, CrossoverProcessor } from '../devices/crossover.mjs';
 import { RecorderTap } from '../devices/recorder.mjs';
 import { compileExpr, exprConsts, exprHasFollower, exprInputCount, renderExpr } from '../dsp/expr.mjs';
+import { finiteBlock } from '../dsp/finite.mjs';
 import { SongReader } from '../devices/song-reader.mjs';
 import { GrainCloud, StretchCloud, WarpCloud, grainFiles } from '../devices/grain-cloud.mjs';
 import { Reporter, isDispose, parameterDescriptorsFor, realParams } from './shared.mjs';
@@ -115,10 +116,11 @@ registerProcessor('poptart-expr', class extends AudioWorkletProcessor {
   constructor(options) {
     super(options);
     const tree = options?.processorOptions?.tree;
+    this.safe = Number(options?.processorOptions?.safe) || 0;
     this.alive = true;
     this.consts = exprConsts(tree);
     try {
-      this.fn = compileExpr(tree, this.consts, { sampleRate });
+      this.fn = compileExpr(tree, this.consts, { sampleRate, safe: this.safe });
     } catch {
       this.fn = () => 0; // the engine compiled this tree before building the node, so it is known good
     }
@@ -138,6 +140,23 @@ registerProcessor('poptart-expr', class extends AudioWorkletProcessor {
     if (!this.alive) return false;
     const out = outputs[0]?.[0];
     if (out) renderExpr(this.fn, inputs, out, this.x, this.l, this.r);
+    return true;
+  }
+});
+
+// The end of every track's strip (see Track): its output as it is, except that a sample that is
+// not a number - an Inf or a NaN, from a feedback loop that ran away - is 0, so one track cannot
+// take the sum it joins down with it. The desktop's strip ends the same way.
+registerProcessor('poptart-finite', class extends AudioWorkletProcessor {
+  constructor(options) {
+    super(options);
+    this.alive = true;
+    this.port.onmessage = (event) => { if (isDispose(event.data)) this.alive = false; };
+  }
+
+  process(inputs, outputs) {
+    if (!this.alive) return false;
+    finiteBlock(inputs[0], outputs[0]);
     return true;
   }
 });

@@ -70,7 +70,8 @@ const typed = (v) => {
   if (typeof v === 'boolean') return { type: 'i', value: v ? 1 : 0 };
   if (v instanceof Uint8Array || Buffer.isBuffer(v)) return { type: 'b', value: v };
   if (Array.isArray(v)) return { type: 'b', value: encode({ address: v[0], args: v.slice(1).map(typed) }) };
-  if (Number.isInteger(v)) return { type: 'i', value: v };
+  // An integer past 32 bits (1e30 is one) goes as a float: as an int32 it wraps, to 0 for 1e30.
+  if (Number.isInteger(v) && Math.abs(v) <= 0x7fffffff) return { type: 'i', value: v };
   if (typeof v === 'number') return { type: 'f', value: Number.isFinite(v) ? v : 0 };
   if (v == null) return { type: 'i', value: 0 };
   return { type: 's', value: String(v) };

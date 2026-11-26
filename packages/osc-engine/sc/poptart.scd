@@ -807,6 +807,11 @@ buildTrackDef = { |key|
             In.ar(panBus.max(0), 2)]);
         sig = [(mid + side) * panGains[0], (mid - side) * panGains[1]] * (chanIn.(\postgain, 1, 0.02) * 2.sqrt);
         #dryAmt, dryKr = chanIn.(\dry, 1, 0.02, both: true);
+        // A sample that is not a number - an Inf or a NaN, from a feedback loop that ran away - is
+        // 0 on its way out, so one track cannot take the sum it joins (the main mix, a bus, a
+        // reader of this track) down with it. Finite samples pass as they are; the browser's strip
+        // ends the same way (Track's guard). x - x is 0 only for a finite x.
+        sig = sig.collect { |x| Select.ar(BinaryOpUGen('==', x - x, 0), [DC.ar(0), x]) };
         ReplaceOut.kr(ctl, [faderAmt, mainAmt, deckAmt, dryKr, out, pairs]);
         Out.ar(post, sig);
         // The direct output, unless the DJ stage has taken it over (`direct` 0, see djNode).
@@ -1354,9 +1359,11 @@ reassertParamRoute = { |key, track, slot, name|
 };
 
 // Wire a track's output or a named bus onto a parameter. `rawName` resolves as a sidechain's
-// does (see wireAudio): a track first, a bus by that name otherwise, "bus:" to force a bus; a
-// track naming itself means the bus. Gain and offset ride on the route and are applied by the
-// UGen. Idempotent: a route already on the parameter is retired first.
+// does (see wireAudio): a track first, a bus by that name otherwise, "bus:" to force a bus - but a
+// track naming itself means itself, not the bus: its own output onto its own control, a loop of
+// one that trackLevels closes like any other, so it reads the block before. Gain and offset ride
+// on the route and are applied by the UGen. Idempotent: a route already on the parameter is
+// retired first.
 wireParamRoute = { |targetKey, slot, name, rawName, gain, offset|
     var k = paramRouteKey.(targetKey, slot, name);
     var token = Object.new;
@@ -1387,13 +1394,12 @@ wireParamRoute = { |targetKey, slot, name, rawName, gain, offset|
         {
             while {
                 isBusPrefix.not
-                and: { ((nameKey != targetKey and: { tracks[nameKey].isKindOf(Event) })
-                    or: { namedBuses[nameKey].notNil }).not }
+                and: { (tracks[nameKey].isKindOf(Event) or: { namedBuses[nameKey].notNil }).not }
                 and: { tries < max }
             } { 0.05.wait; tries = tries + 1 };
             // Superseded or dropped while it waited for its source.
             if (current.()) {
-                source = if (isBusPrefix or: { nameKey == targetKey }) { nil } { tracks[nameKey] };
+                source = if (isBusPrefix) { nil } { tracks[nameKey] };
                 useBus = isBusPrefix or: { source.isKindOf(Event).not and: { namedBuses[nameKey].notNil } };
                 entry = (targetKey: targetKey, slot: slot, name: name, gain: gain, offset: offset, source: nil, busName: nil);
                 case
@@ -1677,7 +1683,7 @@ exprSynthDef = { |defName, tree, outKind, rates|
         // chan nil: an audio input reads as its pair's mid, (L + R) / 2. 0 or 1: inside an envelope
         // follower's input, which is walked once per side for its linked peak - that side alone.
         var c = 0, walk, v, hasLag, chan;
-        var audio;
+        var audio, safe, finite;
         // A lag - the envelope follower (op "env") or smooth() - is computed at audio rate whatever
         // its inputs are, so a tree with one is an audio-rate def.
         hasLag = { |node|
@@ -1778,6 +1784,12 @@ exprSynthDef = { |defName, tree, outKind, rates|
         v = walk.(tree);
         // A tree of constants alone is a number, not a signal.
         if (v.isNumber) { v = DC.perform(if (audio) { \ar } { \kr }, v) };
+        // A value that is not a number - an Inf or a NaN, from a feedback loop that ran away or
+        // arithmetic past the float range - is the control's resting reading, `safe`, instead
+        // (see installExpr); every finite value passes as it is. x - x is 0 only for a finite x.
+        safe = \safe.kr(0);
+        finite = BinaryOpUGen('==', v - v, 0);
+        v = if (audio) { Select.ar(finite, [K2A.ar(safe), v]) } { Select.kr(finite, [safe, v]) };
         if (audio) {
             switch(outKind,
                 \device, { Out.ar(out, [v, v]) },
@@ -1813,13 +1825,24 @@ installExpr = { |key, track, slot, name, json|
             var said = declared.detect { |in| in[\i] == i } !? { |in| in[\rate] };
             if ((said == \ar) or: { f.notNil and: { f[\ar] >= 0 } }) { \ar } { \kr };
         });
-        var shape, consts, inputs, constArgs, existing, defName, out, synth, entry, resting;
+        var shape, consts, inputs, constArgs, existing, defName, out, synth, entry, resting, safe;
         // A channel control with audio in its expression is driven per sample, as the browser
         // drives it (see chanIn): \channelAr, an audio bus. Otherwise a control bus, as before.
         outKind = case
             { target[\kind] == \channel } { if (target[\audio] and: { rates.includes(\ar) }) { \channelAr } { \channel } }
             { target[\audio] } { \device }
             { \plugin };
+        // What the control reads while the expression has no finite value (see exprSynthDef): a
+        // level goes quiet at 0, pan and bend sit at center, and a control whose 0 is not at rest
+        // - width, a crossover, the grain size and rate, the bend range - is at its resting value.
+        // A device's or plugin's control reads 0. The browser's engine makes the same choice.
+        safe = if (target[\kind] == \channel) {
+            var n = name.asString;
+            case
+            { (n == "width") or: { n == "grainsize" } or: { n == "grainrate" } or: { n == "bendrange" }
+                or: { n.findRegexp("^xo[0-9]+$").notEmpty } } { channelDefault.(n) }
+            { 0 };
+        } { 0 };
         shape = exprShape.(tree) ++ "|" ++ outKind ++ "|" ++ rates.join(",");
         consts = exprConsts.(tree).asArray;
         inputs = exprInputs.(tree).asArray;
@@ -1843,7 +1866,7 @@ installExpr = { |key, track, slot, name, json|
                 out = case { outKind == \device } { Bus.audio(server, 2) } { outKind == \channelAr } { Bus.audio(server, 1) } { Bus.control(server, 1) };
                 // Before the chain: after every modulator feeding it (they go at the head of the
                 // group) and before the device that reads it.
-                synth = Synth(defName, [\out, out] ++ constArgs ++ exprFeedArgs.(track, slot, name, inputs),
+                synth = Synth(defName, [\out, out, \safe, safe] ++ constArgs ++ exprFeedArgs.(track, slot, name, inputs),
                     target: track[\chain], addAction: \addBefore);
                 nodeOwns.(synth.nodeID, "the expression on '" ++ name ++ "'");
                 // The control it drives was polled until now: that ramp goes.

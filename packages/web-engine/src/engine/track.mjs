@@ -140,6 +140,22 @@ const ROUTE_CONTROL = /^(rl|rp|xo)\d+$/;
 const CROSSOVER_REST = (1000 - 20) / (20000 - 20);
 
 /**
+ * What a channel control reads while the expression driving it has no finite value (an Inf or a
+ * NaN): a level goes quiet at 0, pan and bend sit at center, and a control whose 0 is not at rest
+ * - width, a crossover, the grain size and rate, the bend range - is at its resting value. The
+ * desktop makes the same choice (installExpr in sc/poptart.scd).
+ */
+export function channelSafe(name) {
+  switch (name) {
+    case 'width': return 1;
+    case 'grainsize': return 0.08;
+    case 'grainrate': return 20;
+    case 'bendrange': return 2;
+    default: return /^xo\d+$/.test(name) ? CROSSOVER_REST : 0;
+  }
+}
+
+/**
  * How long a set-by-value takes to reach its target. Long enough not to click, short enough to
  * feel instant.
  *
@@ -246,7 +262,14 @@ export class Slot {
 }
 
 export class Track {
-  constructor(ctx, id, master, registry, desk = null) {
+  /**
+   * `makeGuard`, when given, makes the node the strip ends on (the 'poptart-finite' processor): the
+   * track's output as it is, except that a sample that is not a number - an Inf or a NaN, from a
+   * feedback loop that ran away - is 0, so one track cannot take the master, a bus or a reader of
+   * it down with it. The desktop's strip ends the same way. Without one the strip ends straight
+   * on the panner, as a rig with no worklets has it.
+   */
+  constructor(ctx, id, master, registry, desk = null, { makeGuard = null } = {}) {
     this.ctx = ctx;
     this.id = id;
     this.registry = registry;
@@ -326,7 +349,13 @@ export class Track {
     this.sideInv.connect(this.panR);
     this.panL.connect(this.merge, 0, 0);
     this.panR.connect(this.merge, 0, 1);
-    this.merge.connect(this.panner);
+    this.guard = makeGuard?.() ?? null;
+    if (this.guard) {
+      this.merge.connect(this.guard);
+      this.guard.connect(this.panner);
+    } else {
+      this.merge.connect(this.panner);
+    }
 
     // THE DJ STAGE, the desktop's order: trim, the three-band isolator, the one-knob filter, and
     // then - on the direct path only - the stem's fader and its deck's crossfader gain. The cue
@@ -1248,5 +1277,9 @@ export class Track {
       this.split.disconnect();
       this.dryGain.disconnect();
     } catch { /* already detached */ }
+    if (this.guard) {
+      try { this.guard.disconnect(); } catch { /* already detached */ }
+      try { this.guard.port?.postMessage?.({ kind: 'dispose' }); } catch { /* no port to tell */ }
+    }
   }
 }

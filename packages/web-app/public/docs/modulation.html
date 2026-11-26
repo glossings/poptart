@@ -165,6 +165,13 @@ bell: note("&lt;c3 eb3&gt;").synth("Wavetable").param("Osc 1 Phase Rand", 0).ads
           Turning a patched control's knob in its device window moves the resting point, the number in
           the last <code>.add()</code>.
         </p>
+        <p>
+          A track can name itself. Its own output patched onto one of its own controls is feedback: here
+          the drone frequency-modulates itself, and a bigger <code>.mul()</code> makes it rougher. The
+          track hears itself one audio block late, as two tracks reading each other do.
+        </p>
+        <pre data-run><code>drone: note("c2").synth("FM").legato()
+  .param("Op 1 Level", audio("drone").mul(0.3).add(0.5)).postgain(0.4)</code></pre>
 
         <h2 id="following">Following a level</h2>
         <p>

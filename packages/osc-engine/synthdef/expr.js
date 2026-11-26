@@ -207,6 +207,11 @@ function buildExprSynthDef(defName, tree, outKind, rates, warn = () => {}) {
     let v = walk(tree);
     // A tree of constants alone is a number, not a signal.
     if (typeof v === 'number') v = audio ? DC.ar(v) : DC.kr(v);
+    // A value that is not a number (an Inf or a NaN) is the control's resting reading, `safe`,
+    // instead; every finite value passes as it is. x - x is 0 only for a finite x.
+    const safe = kr('safe', 0);
+    const finite = G.BinaryOpUGen.new('==', sub(v, v), 0);
+    v = audio ? Select.ar(finite, [K2A.ar(safe), v]) : Select.kr(finite, [safe, v]);
     if (audio) {
       if (outKind === 'device') Out.ar(c.out, [v, v]);
       else if (outKind === 'channelAr') Out.ar(c.out, v);

@@ -13,7 +13,8 @@
 // What this guards: (1) the closures compile; (2) bus writers sit above their readers and a
 // reader that writes on sits above ITS readers (the group-into-reverb shape); (3) a track source
 // counts like a bus; (4) a feedback pair terminates with a sensible answer instead of recursing
-// forever; (5) a track still being built is skipped; (6) the level groups grow to the depth.
+// forever; (5) a track still being built is skipped; (6) the level groups grow to the depth;
+// (7) a track patched by its own output is a loop of one, read through a copy of the block before.
 //
 // Like the other *-sclang tests, the source under test is lifted out of the shipped poptart.scd
 // and run in a real sclang; skipped (not failed) where sclang can't run.
@@ -79,14 +80,19 @@ tracks[\\a] = mkTrack.(nil);
 tracks[\\b] = mkTrack.(nil);
 sidechainByTarget[\\a_0] = route.(\\a, \\b, nil);
 sidechainByTarget[\\b_0] = route.(\\b, \\a, nil);
+// a track whose own output is patched onto one of its own controls
+tracks[\\drone] = mkTrack.(nil);
+paramRoutes[\\drone_level] = (targetKey: \\drone, source: \\drone, bus: 100);
 
 {
     var levels = trackLevels.();
     [\\kick, \\hat, \\drums, \\master, \\verb].do { |k| (k.asString ++ "<" ++ levels[k] ++ ">").postln };
     ("BUILDING<" ++ levels[\\building].isNil ++ ">").postln;
     ("LOOP<" ++ [levels[\\a], levels[\\b]].sort.asString ++ ">").postln;
+    ("SELF<" ++ [levels[\\drone], loopEdges.includes("drone|drone")].asString ++ ">").postln;
     reorderTracks.();
     ("GROUPS<" ++ levelGroups.size ++ ">").postln;
+    ("SELFCOPY<" ++ [paramRoutes[\\drone_level][\\fbBus].notNil, paramRoutes[\\drone_level][\\fbFeeder].defName].asString ++ ">").postln;
     0.exit;
 }.value;
 )
@@ -121,4 +127,6 @@ test('tracks are ordered by how deep their reads go', (t) => {
   assert.equal(said('BUILDING'), 'true', 'a pending track has no place yet');
   assert.equal(said('LOOP'), '[0,1]', 'a feedback pair is broken at one edge, not recursed');
   assert.equal(said('GROUPS'), '3', 'one level group per depth, made as the depth appears');
+  assert.equal(said('SELF'), '[0,true]', 'a track reading itself closes a loop of one and sits no deeper');
+  assert.equal(said('SELFCOPY'), '[true,poptart_busread]', 'and its patch reads a copy of the block before');
 });

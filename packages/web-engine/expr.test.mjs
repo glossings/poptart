@@ -84,6 +84,14 @@ test('an unknown node is refused by name', () => {
   assert.throws(() => compileExpr({ k: 'what' }), /what/);
 });
 
+test('a result with no finite value reads as the resting value it is given; a finite one, however big, as it is', () => {
+  const inf = op('mul', c(1e200), c(1e200));
+  assert.equal(compileExpr(inf)([]), 0, 'a level, or a device\'s control, goes to 0');
+  assert.equal(compileExpr(inf, undefined, { safe: 1 })([]), 1, 'width rests at 1');
+  assert.equal(compileExpr(op('sub', inf, inf), undefined, { safe: 1 })([]), 1, 'a NaN too');
+  assert.equal(compileExpr(op('mul', c(1e30), c(1e8)))([]), 1e38, 'nothing caps a finite value');
+});
+
 // ---- the engine ------------------------------------------------------------------------------
 
 /** A Wavetable on `lead` and two tracks to patch from. */
@@ -137,6 +145,21 @@ test('env times lfo: both modulators feed inputs, and the envelope is gated by t
   const before = env.target.calls.length;
   engine.noteOn('lead', 60, 1, 0);
   assert.ok(env.target.calls.length > before, 'a note opens it');
+});
+
+test('each expression is told what its control reads while it has no finite value, as the desktop tells its synth', () => {
+  const { engine } = patchRig();
+  const tree = op('mul', src(0, 'a'), c(100));
+  const safeOf = (slot, name) => {
+    engine.setParamExpr('lead', slot, name, tree);
+    return engine.exprs.get('lead').get(`${slot}:${name}`).node.options.processorOptions.safe;
+  };
+  assert.equal(safeOf(0, 'Osc 1 Phase'), 0, "a device's control");
+  assert.equal(safeOf(-1, 'gain'), 0, 'a level goes quiet');
+  assert.equal(safeOf(-1, 'postgain'), 0);
+  assert.equal(safeOf(-1, 'pan'), 0, 'pan sits at center');
+  assert.equal(safeOf(-1, 'width'), 1, 'width rests at 1');
+  assert.equal(safeOf(-1, 'xo1'), (1000 - 20) / (20000 - 20), 'a crossover at its 1 kHz');
 });
 
 test('a value for an input that arrives before its expression is kept and wired when it lands', () => {

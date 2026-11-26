@@ -36,7 +36,9 @@ function lift() {
   assert.ok(from > 0 && to > from, 'the param expression section is not where this test expects it in poptart.scd');
   // No server answers here, so there is nothing to sync with.
   // The span crosses section blocks (`{` ... `}.value;`), cut through mid-block: their lines go.
-  return src.slice(from, to).replace(/server\.sync;/g, '').replace(/^(\{|\}\.value;)$/gm, '');
+  // What an expression synth is made with is kept in lastArgs, for the resting value it carries.
+  return src.slice(from, to).replace(/server\.sync;/g, '').replace(/^(\{|\}\.value;)$/gm, '')
+    .replace('synth = Synth(defName, [', 'synth = Synth(defName, lastArgs = [');
 }
 
 const MOCK_CLASS = `
@@ -77,7 +79,7 @@ var exprDefUse = Dictionary.new, exprDefSerial = 0, exprDefDone, freeDefsLater; 
 var server, tracks, awaitLoaded, resolveParamIndex, channelDefault, nodeOwns;
 var wireParamRoute, unwireParamRoute, dropRamp, freeModulatorLater;
 var leafRampSec = 0.03; // a polled input's ramp time - see leafRampTime in sc/poptart.scd
-var wired = List.new, unwired = List.new, freed = List.new, native, plugin, t1, t2, say, e, first, order;
+var wired = List.new, unwired = List.new, freed = List.new, native, plugin, t1, t2, say, e, first, order, lastArgs;
 server = Server(\\poptartPETest, NetAddr("127.0.0.1", 57998));
 exprDefs = Dictionary.new;
 exprQueue = IdentityDictionary.new;
@@ -91,7 +93,7 @@ tracks = IdentityDictionary.new;
 tracks[\\t1] = t1; tracks[\\t2] = t2;
 awaitLoaded = { |track, slot| true };
 resolveParamIndex = { |info, name| info[name.asSymbol] };
-channelDefault = { |name| 0 };
+channelDefault = { |name| if (name == "width") { 1 } { 0 } };
 nodeOwns = { |id, what| };
 wireParamRoute = { |key, slot, name, src, gain, offset| wired.add([key, slot, name, src]) };
 unwireParamRoute = { |key, slot, name| unwired.add([key, slot, name]) };
@@ -137,6 +139,14 @@ Routine {
     exprRun.(\\t1, 0, "level", { order.add(3) });
     0.5.wait;
     say.("ORDER", [order.asArray, exprQueue.size]);
+    // 9. What each control reads while its expression has no finite value: a device's 0, a
+    // level's 0 (not its resting 1), width's resting 1.
+    installExpr.(\\t1, t1, 0, "cutoff", ${q(TREE_SHAPE)});
+    say.("SAFEDEVICE", lastArgs[2..3]);
+    installExpr.(\\t1, t1, -1, "gain", ${q(TREE_SHAPE)});
+    say.("SAFEGAIN", lastArgs[2..3]);
+    installExpr.(\\t1, t1, -1, "width", ${q(TREE_SHAPE)});
+    say.("SAFEWIDTH", lastArgs[2..3]);
     "DONE".postln;
     0.exit;
 }.play(AppClock);
@@ -181,4 +191,7 @@ test('expressions install, update in place, rebuild on a new shape, feed their l
   assert.strictEqual(tag(out, 'PLUGIN'), "['plugin', ['get', 'map']]");
   assert.strictEqual(tag(out, 'PLUGCLEAR'), "[['unmap', 3], ['set', 3, 0.25]]");
   assert.strictEqual(tag(out, 'ORDER'), '[[1, 2, 3], 0]');
+  assert.strictEqual(tag(out, 'SAFEDEVICE'), "['safe', 0]");
+  assert.strictEqual(tag(out, 'SAFEGAIN'), "['safe', 0]", 'a level goes quiet');
+  assert.strictEqual(tag(out, 'SAFEWIDTH'), "['safe', 1]", 'width rests at 1');
 });

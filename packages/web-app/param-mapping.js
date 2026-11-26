@@ -122,8 +122,9 @@ class MappedEngine {
     // A track reading its OWN label - `delay: audio("delay")` - means the bus of that name, not
     // itself (both engines say so; a track feeding its own input is nothing). Resolved to its id
     // the self-reference is lost: sclang would look for a bus called "#2" and find none. Said as
-    // a bus outright, so the engine neither waits for a track of that name nor warns. Audio only:
-    // a MIDI route has no bus to mean, and is left as it was.
+    // a bus outright, so the engine neither waits for a track of that name nor warns. Audio into
+    // a track only: a MIDI route has no bus to mean, and audio onto a control means the track's own
+    // output (see setParamExpr), so both are left as they were.
     if (audio && from != null && id === from) return `bus:${str}`;
     return id;
   }
@@ -376,7 +377,9 @@ class MappedEngine {
   // paramExprs answers in the scheduler's own spelling and an unchanged one isn't sent again.
   setParamExpr(trackId, slot, name, tree) {
     const resolve = (node) => {
-      if (node.k === 'in' && node.source != null) return { ...node, source: this._trackRef(node.source, trackId, true) };
+      // Not as audio: a track naming itself here means its own output, which both engines read a
+      // block late, not the bus of its name - so its own id goes down, as any other track's does.
+      if (node.k === 'in' && node.source != null) return { ...node, source: this._trackRef(node.source, trackId) };
       return Array.isArray(node.a) ? { ...node, a: node.a.map(resolve) } : node;
     };
     let sent = resolve(tree);

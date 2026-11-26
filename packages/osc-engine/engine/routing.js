@@ -224,7 +224,9 @@ function install(E) {
   };
 
   // Wire a track's output or a named bus onto a parameter. `rawName` resolves as a sidechain's does
-  // (see wireAudio). Gain and offset ride on the route and are applied by the UGen. Idempotent: a
+  // (see wireAudio), except that a track naming itself means itself, not the bus: its own output
+  // onto its own control, a loop of one that trackLevels closes like any other, so it reads the
+  // block before. Gain and offset ride on the route and are applied by the UGen. Idempotent: a
   // route already on the parameter is retired first.
   E.wireParamRoute = (targetKey, slot, name, rawName, gain, offset) => {
     const k = E.paramRouteKey(targetKey, slot, name);
@@ -255,14 +257,14 @@ function install(E) {
       let tries = 0;
       const max = Math.trunc(5 / 0.05);
       while (!isBusPrefix
-        && !((nameKey !== targetKey && E.isTrack(E.tracks.get(nameKey))) || E.namedBuses.get(nameKey) != null)
+        && !(E.isTrack(E.tracks.get(nameKey)) || E.namedBuses.get(nameKey) != null)
         && tries < max) {
         await E.wait(0.05);
         tries += 1;
       }
       // Superseded or dropped while it waited for its source.
       if (!current()) return;
-      const source = isBusPrefix || nameKey === targetKey ? null : E.tracks.get(nameKey);
+      const source = isBusPrefix ? null : E.tracks.get(nameKey);
       const useBus = isBusPrefix || (!E.isTrack(source) && E.namedBuses.get(nameKey) != null);
       let entry = { targetKey, slot, name, gain, offset, source: null, busName: null };
       if (E.isTrack(source)) {

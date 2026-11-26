@@ -142,7 +142,7 @@ test('expression defs: one per shape, constants and inputs in walk order', () =>
   assert.deepStrictEqual(b.inputs, [{ i: 1, source: null, rate: null }]);
   assert.deepStrictEqual(b.rates, ['kr', 'kr']);
   assert.strictEqual(b.shape, 'add(i1,map:lin(c))|plugin|kr,kr');
-  assert.deepStrictEqual(b.meta.controls, ['out', 'k1', 'c0', 'c1', 'c2']);
+  assert.deepStrictEqual(b.meta.controls, ['out', 'k1', 'c0', 'c1', 'c2', 'safe'], 'and the value a non-finite result reads as');
   assert.ok(a.name.length <= 31);
   // an audio driver already on input 0 reads it at audio rate
   assert.deepStrictEqual(S.exprRates({ k: 'in', i: 0 }, (i) => i === 0), ['ar']);
@@ -150,4 +150,13 @@ test('expression defs: one per shape, constants and inputs in walk order', () =>
   const warned = [];
   S.exprDef({ k: 'op', op: 'nope', a: [{ k: 'const', v: 1 }, { k: 'const', v: 2 }] }, { warn: (m) => warned.push(m) });
   assert.strictEqual(warned.length, 1);
+});
+
+test("an expression's constants reach the server whole: an integer past 32 bits goes as a float", () => {
+  const { typed } = require('../server/server.js');
+  assert.deepStrictEqual(typed(7), { type: 'i', value: 7 });
+  assert.deepStrictEqual(typed(-0x80000000 + 1), { type: 'i', value: -0x7fffffff });
+  // As an int32, 1e30 wrapped to 0: an expression of 1e30 * 1e30 read 0 instead of no number.
+  assert.deepStrictEqual(typed(1e30), { type: 'f', value: 1e30 });
+  assert.deepStrictEqual(typed(2 ** 31), { type: 'f', value: 2 ** 31 });
 });

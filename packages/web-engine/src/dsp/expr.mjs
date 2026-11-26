@@ -20,6 +20,8 @@
 
 const exprFinite = (v) => (Number.isFinite(v) ? v : 0);
 
+import { finiteOr } from './finite.mjs';
+
 export const EXPR_BINARY = Object.freeze({
   add: (a, b) => a + b,
   sub: (a, b) => a - b,
@@ -128,9 +130,11 @@ export function exprInputCount(tree) {
  * Compiles a tree into `(x) => value`, where `x[i]` is input i at this sample. `consts` is read
  * live, so writing new numbers into the same array changes the result without recompiling. A
  * lag keeps state, so the function is called once per sample, in order, at `sampleRate`.
- * Throws on a node it does not know, by name.
+ * A result that is not a number (an Inf or a NaN) is `safe` instead, the resting reading of the
+ * control it drives (see WebAudioEngine#_exprSafe), as on the desktop; finite results are as
+ * they are. Throws on a node it does not know, by name.
  */
-export function compileExpr(tree, consts = exprConsts(tree), { sampleRate = 48000 } = {}) {
+export function compileExpr(tree, consts = exprConsts(tree), { sampleRate = 48000, safe = 0 } = {}) {
   let next = 0;
   // This sample's inputs side by side, where the caller has them (see renderExpr); without them
   // each side reads as the mid.
@@ -207,7 +211,7 @@ export function compileExpr(tree, consts = exprConsts(tree), { sampleRate = 4800
   return (x, l, r) => {
     left = l ?? null;
     right = r ?? null;
-    return exprFinite(fn(x));
+    return finiteOr(fn(x), safe);
   };
 }
 

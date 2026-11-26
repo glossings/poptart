@@ -11,6 +11,7 @@
 
 import { FakeNode, FakeParam } from './fake-context.mjs';
 import { denormalize } from './src/descriptor.mjs';
+import { finiteBlock } from './src/dsp/finite.mjs';
 
 const QUANTUM = 128;
 
@@ -120,6 +121,14 @@ export function renderFake(ctx, node, { frames, inject = new Map(), output = 0, 
   const rendered = new Map();
   const worklet = (n) => {
     if (rendered.has(n)) return rendered.get(n);
+    // The end of every track's strip (see Track): its input as it is, a non-finite sample as 0.
+    if (n.processorName === 'poptart-finite') {
+      const x = inputOf(n, 0, 2);
+      const out = [zeros(), zeros()];
+      finiteBlock(x, out);
+      rendered.set(n, [out]);
+      return [out];
+    }
     const device = devices[n.processorName];
     if (!device) throw new Error(`renderFake has no processor for ${n.processorName}`);
     const impl = device.make(sr);

@@ -155,6 +155,8 @@ function stripDef() {
     const panned = [mul(add(mid, side), panGains[0]), mul(sub(mid, side), panGains[1])];
     sig = mul(panned, mul(chanIn(def, 'postgain', 1, 0.02), SQRT2));
     const [dryAmt, dryKr] = chanIn(def, 'dry', 1, 0.02, null, null, null, null, true);
+    // A sample that is not a number (an Inf or a NaN) is 0 on its way out; finite ones pass.
+    sig = sig.map((x) => Select.ar(G.BinaryOpUGen.new('==', sub(x, x), 0), [DC.ar(0), x]));
     ReplaceOut.kr(c.ctl, [faderAmt, mainAmt, deckAmt, dryKr, c.out, c.pairs]);
     Out.ar(c.post, sig);
     Out.ar(directBus(c.out, c.pairs), mul(sig, mul(mul(mul(mul(faderAmt, deckAmt), mainAmt), dryAmt), c.direct)));

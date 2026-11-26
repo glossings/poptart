@@ -6,7 +6,8 @@
 // of its own choosing. So the edge that closes each loop, chosen as the desktop chooses it (a
 // depth-first walk upstream from each track in turn, where an edge back onto the walk closes the
 // loop), gets a DelayNode set to 0. Both then make it one render quantum, the browser's block:
-// Firefox by holding a delay in a loop to that minimum, Chrome by breaking the loop there.
+// Firefox by holding a delay in a loop to that minimum, Chrome by breaking the loop there. A track
+// whose own output drives one of its controls is a loop of one edge, delayed the same way.
 //
 // A vertex is `t:<track id>` or `b:<bus name>`; null is a source outside the graph (a hardware
 // input), which can close no loop.

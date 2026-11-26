@@ -94,6 +94,13 @@ function install(E) {
     if (target.kind === 'channel') outKind = target.audio && rates.includes('ar') ? 'channelAr' : 'channel';
     else if (target.audio) outKind = 'device';
     else outKind = 'plugin';
+    // What the control reads while the expression has no finite value (see exprSynthDef): a level
+    // goes quiet at 0, pan and bend sit at center, and a control whose 0 is not at rest - width, a
+    // crossover, the grain size and rate, the bend range - is at its resting value. A device's or
+    // plugin's control reads 0. The browser's engine makes the same choice.
+    const n = String(name);
+    const safe = target.kind === 'channel'
+      && (['width', 'grainsize', 'grainrate', 'bendrange'].includes(n) || /^xo[0-9]+$/.test(n)) ? E.channelDefault(n) : 0;
     const shape = `${E.exprShape(tree)}|${outKind}|${rates.join(',')}`;
     const consts = E.exprConsts(tree);
     const inputs = E.exprInputs(tree);
@@ -120,7 +127,7 @@ function install(E) {
         const out = outKind === 'device' ? Bus.audio(S, 2) : outKind === 'channelAr' ? Bus.audio(S, 1) : Bus.control(S, 1);
         // Before the chain: after every modulator feeding it (they go at the head of the group) and
         // before the device that reads it.
-        const synth = Synth.new(S, defName, ['out', out.index, ...constArgs, ...E.exprFeedArgs(track, slot, name, inputs)],
+        const synth = Synth.new(S, defName, ['out', out.index, 'safe', safe, ...constArgs, ...E.exprFeedArgs(track, slot, name, inputs)],
           track.chain, 'addBefore');
         E.nodeOwns?.(synth.nodeID, `the expression on '${name}'`);
         // The control it drives was polled until now: that ramp goes.

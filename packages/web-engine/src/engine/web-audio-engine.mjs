@@ -33,7 +33,7 @@ import { MidiRoutes } from './midi-routes.mjs';
 import { detectOnsets, monoOf, planSample, sliceEntryFor } from './sample-plan.mjs';
 import { isSliceGrid, assumedFitNote } from '../../../osc-engine/slice-grid-core.mjs';
 import { EnvConnection, FeedConnection, LatchConnection, LfoConnection } from './modulators.mjs';
-import { GRAIN_CHANNEL_FIELDS, SUPPORTED_CHANNELS, Track, rampParam } from './track.mjs';
+import { GRAIN_CHANNEL_FIELDS, SUPPORTED_CHANNELS, Track, channelSafe, rampParam } from './track.mjs';
 import { DeskAudio } from './desk-audio.mjs';
 import { SongPlayer } from './song-player.mjs';
 import { RouteGraph } from './route-graph.mjs';
@@ -376,7 +376,7 @@ export class WebAudioEngine {
   createTrack(trackId, initial = null) {
     let track = this.tracks.get(trackId);
     if (!track) {
-      track = new Track(this.ctx, trackId, this.master, this.registry, this.desk);
+      track = new Track(this.ctx, trackId, this.master, this.registry, this.desk, { makeGuard: () => this._makeGuard() });
       // A .bands() crossover: the engine's own device, never a slot of the track's chain.
       track.makeCrossover = () => this._buildDevice(CROSSOVER);
       this.tracks.set(trackId, track);
@@ -389,6 +389,28 @@ export class WebAudioEngine {
       for (const [name, value] of Object.entries(initial)) track.setChannel(name, value, now, now);
     }
     return track;
+  }
+
+  /**
+   * The node a track's strip ends on, which reads a sample that is not a number as 0 (see Track),
+   * or null where there are no worklets to make it with - a rig with none - or the effects
+   * worklet is not loaded, which is said once.
+   */
+  _makeGuard() {
+    if (!this.AudioWorkletNodeCtor) return null;
+    try {
+      return new this.AudioWorkletNodeCtor(this.ctx, 'poptart-finite', {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        outputChannelCount: [2],
+        channelCount: 2,
+        channelCountMode: 'explicit',
+        channelInterpretation: 'speakers',
+      });
+    } catch (err) {
+      this._warnOnce('finite-guard', `[web-engine] a track's output guard needs the effects worklet, which is not loaded (${err?.message ?? err}), so a track whose feedback runs away can silence the mix.`);
+      return null;
+    }
   }
 
   /**
@@ -1829,7 +1851,9 @@ export class WebAudioEngine {
         channelCount: exprHasFollower(tree) ? 2 : 1,
         channelCountMode: 'explicit',
         channelInterpretation: 'speakers',
-        processorOptions: { tree },
+        // A result that is not a number reads as the control's resting value (see channelSafe);
+        // a device's control reads 0, as the desktop's does.
+        processorOptions: { tree, safe: slot === -1 ? channelSafe(name) : 0 },
       });
     } catch (err) {
       this._warnOnce(`expr-build:${trackId}:${rec.key}`, `[web-engine] the value given to "${name}" needs the effects worklet, which is not loaded (${err?.message ?? err}), so it is left where it was.`);
@@ -2037,6 +2061,17 @@ export class WebAudioEngine {
     return explicit && found == null ? null : this.buses.get(bare) ?? null;
   }
 
+  /**
+   * The node a waiting route's name resolves to. Into the chain or a sidechain, a track naming
+   * itself means the bus of that name (see _sourceNode); onto a control it means the track itself,
+   * its own output a block late (the route graph delays the edge, as on any loop), as the desktop
+   * reads it.
+   */
+  _routeSource(key, name) {
+    const [kind, reader] = key.split('|');
+    return this._sourceNode(name, kind === 'expr' ? null : reader);
+  }
+
   /** The vertex a source node is in the route graph: a track's output or a bus. */
   _vertexOf(node) {
     for (const [id, track] of this.tracks) if (track.panner === node) return `t:${id}`;
@@ -2061,7 +2096,7 @@ export class WebAudioEngine {
    */
   _route(key, name, wire, warnKey, warning) {
     this._waiting.delete(key);
-    const from = this._sourceNode(name, key.split('|')[1]);
+    const from = this._routeSource(key, name);
     if (from) {
       wire(from);
       return;
@@ -2077,7 +2112,7 @@ export class WebAudioEngine {
   /** Wires every waiting route whose source has arrived. */
   _wakeRoutes() {
     for (const [key, waiting] of [...this._waiting]) {
-      const from = this._sourceNode(waiting.name, key.split('|')[1]);
+      const from = this._routeSource(key, waiting.name);
       if (!from) continue;
       this._waiting.delete(key);
       waiting.wire(from);

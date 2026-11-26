@@ -110,6 +110,43 @@ test('a parameter route is wired, ordered, refused on a plugin and unwired as th
   assert.deepEqual(buses, ['mix', '-mix']);
 });
 
+test("a track's own output onto its own control is a loop of one, read a block late", async () => {
+  const { E, sent } = fakeEngine({ sections: ['tracks', 'routing', 'loads', 'ids', ...(paramsSection ? ['params'] : [])] });
+  E.dropRamp = () => {};
+  E.paramTarget ??= (track, slot, name, index) => ({
+    kind: 'control', index: index ?? 4, audio: true,
+    mapAudio: (bus, gain = 1, offset = 0) => track.controllers.get(slot).mapAudio(index ?? 4, bus, gain, offset),
+    unmapAudio: () => track.controllers.get(slot).unmapAudio(index ?? 4),
+  });
+  const feeds = new Map();
+  const released = [];
+  E.acquireSourceFeed = (key) => { feeds.set(key, (feeds.get(key) ?? 0) + 1); return 100; };
+  E.releaseSourceFeed = (key) => released.push(key);
+  const native = mockCtl(true);
+  E.tracks.set('drone', { ...mkTrack(native, 'FM', 1), ramps: new Map() });
+
+  // Its own name, which means the track itself here, not the bus of that name - and at once,
+  // without waiting out a bus that nobody writes.
+  await E.wireParamRoute('drone', 0, 'level', 'drone', 0.3, 0.5);
+  const entry = E.paramRoutes.get(E.paramRouteKey('drone', 0, 'level'));
+  assert.equal(entry.source, 'drone');
+  assert.equal(feeds.get('drone'), 1, "the track's own output is offered on its feed, as for any reader");
+  assert.deepEqual([...E.loopEdges], ['drone|drone'], 'the read closes a loop of its own');
+  assert.ok(entry.fbBus, 'so it goes through a copy of the block before');
+  const reader = sent.find((m) => m[0] === '/s_new' && m[1] === 'poptart_busread');
+  const arg = (name) => reader[reader.indexOf(name) + 1];
+  assert.deepEqual([arg('out'), arg('in'), arg('fb')], [entry.fbBus.index, 100, 1]);
+  assert.deepEqual(native.log.at(-1), ['mapAudio', 4, entry.fbBus.index, 0.3, 0.5], 'the control reads that copy, with the gain and offset it rode in on');
+  assert.equal(E.trackLevels().get('drone'), 0, 'and the track sits no deeper for reading itself');
+
+  E.unwireParamRoute('drone', 0, 'level');
+  assert.deepEqual(released, ['drone']);
+  assert.ok(sent.some((m) => m[0] === '/n_free' && m[1] === entry.fbFeeder.nodeID), 'the copy goes with the route');
+  assert.equal(E.paramRoutes.size, 0);
+  E.trackLevels();
+  assert.deepEqual([...E.loopEdges], []);
+});
+
 test('the refusal on a plugin is said once, not on every apply', async () => {
   const { E } = fakeEngine();
   E.paramTarget = () => ({ kind: 'control', index: 3, audio: false, mapAudio: null });

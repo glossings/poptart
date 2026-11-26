@@ -22,7 +22,8 @@ const log = (text) => post({ op: 'log', text });
 const typed = (v) => {
   if (v && typeof v === 'object' && 'type' in v) return v;
   if (typeof v === 'string') return { type: 's', value: v };
-  if (Number.isInteger(v)) return { type: 'i', value: v };
+  // An integer past 32 bits (1e30 is one) goes as a float: as an int32 it wraps, to 0 for 1e30.
+  if (Number.isInteger(v) && Math.abs(v) <= 0x7fffffff) return { type: 'i', value: v };
   return { type: 'f', value: Number(v) };
 };
 
