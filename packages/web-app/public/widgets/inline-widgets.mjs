@@ -33,7 +33,8 @@ import * as M from './widget-math.mjs';
 import { editOutsideHistory } from './history-rebase.mjs';
 
 const INLINE_KINDS = new Set(['slider', 'knob', 'toggle', 'button', 'meter']);
-const HARDWARE = new Set(['slider', 'knob', 'toggle', 'button', 'xy', 'pads']); // what a MIDI controller moves
+const HARDWARE = new Set(['slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'matrix', 'sliders']); // what a MIDI controller moves
+const TRACED = new Set(['steps', 'matrix', 'sliders']); // learned by tracing a rectangle on the controller
 
 // The typing keyboard's keys for pads(), bottom row first, as a drum controller lays its pads out:
 // pad 0 is z, pad 15 is 4. Fewer pads use fewer rows, from the bottom.
@@ -87,6 +88,9 @@ let learning = null;
 // What learn asks the hand to move, by the kind of control waiting.
 const MOVE_WHAT = {
   pads: 'the first pad',
+  steps: 'the pad for its first cell',
+  matrix: 'the pad for its first cell (top row, left)',
+  sliders: 'the knob for its first bar',
   slider: 'a knob or fader',
   knob: 'a knob or fader',
   xy: 'an xy pad or two knobs',
@@ -126,7 +130,10 @@ function loadCss() {
  * given, is the color a track is drawn in across the app; without it a track takes its .color()
  * or its name's own from the palette. `listenHardware(fn)` hears the MIDI that moves the controls
  * (`{ type, device, channel, num, value }`, see pattern-core's widget-midi.mjs) until the function
- * it returns is called; `say(text)` puts learn mode's prompts where a person reads them.
+ * it returns is called; `say(text)` puts learn mode's prompts where a person reads them, and
+ * `say(text, 'done')` says learn mode is over (with nothing to say when `text` is empty).
+ * `trackOfAt(index)` is the label of the track whose block holds that document index, or null:
+ * what a control bound to a controller is lit in (see bindingColors).
  */
 export function createInlineWidgets({
   cm,
@@ -140,6 +147,7 @@ export function createInlineWidgets({
   gridChanged = null,
   trackColor = null,
   listenHardware = null,
+  trackOfAt = null,
   say = null,
   onPadsKeys = null,
   doc = typeof document !== 'undefined' ? document : null,
@@ -312,7 +320,7 @@ export function createInlineWidgets({
       const v = M.literalNumber(positional.text);
       if (v !== null) return v;
     } else {
-      const written = at.opts && new RegExp(`(?:^|[{,\\s])${key}\\s*:`).test(calls.maskCode(at.opts.text).masked);
+      const written = at.opts && new RegExp(`(?:^|[{,\\s])${key}\\s*:`).test(calls.optionsMask(at.opts.text));
       if (!written) return null;
       const v = calls.optionNumber(at.opts.text, key);
       if (v !== null) return v;
@@ -1180,6 +1188,13 @@ export function createInlineWidgets({
         push(w, next);
         w.dirty = true;
       };
+      // A pad on a controller: a click on its cell (see hardware below).
+      w.hw = {
+        count: () => calls.parseCells(row().text).length,
+        flip: (i) => setCell(i, !calls.parseCells(row().text)[i]?.on),
+        press() {},
+        release() {},
+      };
       onDrag(box, {
         down: (e) => {
           const i = cellIndex(e.target);
@@ -1254,6 +1269,26 @@ export function createInlineWidgets({
         s.write(next);
         push(w, next);
         w.dirty = true;
+      };
+      // A knob on a controller: its bar dragged (see hardware below).
+      w.hw = {
+        count: () => calls.parseCells(state().text).length,
+        position: (i) => {
+          const s = state();
+          const v = Number(calls.parseCells(s.text)[i]?.token);
+          return Number.isFinite(v) ? M.positionOf(v, s.min, s.max) : 0;
+        },
+        move: (i, p) => {
+          const s = state();
+          if (!calls.parseCells(s.text)[i]) return;
+          const next = calls.setCellValue(s.text, i, valAt(s, p), M.decimalsFor(s.min, s.max));
+          if (next === s.text) return;
+          s.write(next);
+          push(w, next);
+          w.dirty = true;
+        },
+        press() {},
+        release() {},
       };
       w.randomize = async () => {
         const deviation = await optionAt(w, calls.DEVIATION_OPTION, cyclePos());
@@ -1391,6 +1426,26 @@ export function createInlineWidgets({
         if (!edits.length || !writeQuietly(edits)) return;
         push(w, value);
         w.dirty = true;
+      };
+      // A pad on a controller: a click on its cell, the cells counted in reading order (see hardware below).
+      const cellOf = (item) => {
+        let k = item;
+        const rows = rowsNow();
+        for (let r = 0; r < rows.length; r++) {
+          const n = calls.parseCells(rows[r].text).length;
+          if (k < n) return { r, c: k, on: !!calls.parseCells(rows[r].text)[k]?.on };
+          k -= n;
+        }
+        return null;
+      };
+      w.hw = {
+        count: () => rowsNow().reduce((sum, r) => sum + calls.parseCells(r.text).length, 0),
+        flip: (item) => {
+          const at = cellOf(item);
+          if (at) toggleAt(at.r, at.c, !at.on);
+        },
+        press() {},
+        release() {},
       };
       const hit = (target) => {
         const cell = target?.closest?.('.iw-cell');
@@ -2322,6 +2377,15 @@ export function createInlineWidgets({
     const f = { kind, at: null, entry: {}, mark: null, input: true, inline: false, folded: true, dirty: true };
     f.el = BUILDERS[kind](f);
     f.el.classList.add('iw', `iw-${kind}`, 'iw-fold');
+    // While learning, a press on the row picks it to learn (see build's).
+    if (HARDWARE.has(kind)) {
+      f.el.addEventListener('pointerdown', (e) => {
+        if (!learning || e.button !== 0) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        learnControl(f);
+      }, true);
+    }
     f.el.title = f.el.title || kind;
     f.marker = () => f.mark;
     // Mutation set from the editor menu, so a drawn row never has to be opened onto its text.
@@ -2331,6 +2395,8 @@ export function createInlineWidgets({
       f.mark = mark;
       mark.poptartWidget = f;
       folds.push(f);
+      // A fold is drawn anew after each evaluation: its ring, if it is bound, with it.
+      queueMicrotask(() => bindingColors());
       try { f.render(); } catch { /* a call half-typed */ }
       f.dirty = false;
       ensureLoop();
@@ -2719,6 +2785,16 @@ export function createInlineWidgets({
 
   // ---------------------------------------------------------------------------- the frame loop
 
+  // Draws a control again, and tells CodeMirror when that changed its size: the line it sits in is
+  // measured again, so the text after it - and the cursor in it - are drawn where they now are. A
+  // control in the line that grows or shrinks unannounced leaves the cursor drawn at its old place,
+  // among characters it is no longer beside.
+  function renderMeasured(w, mark) {
+    const before = mark ? [w.el?.offsetWidth, w.el?.offsetHeight] : null;
+    try { w.render?.(); } catch { /* a call half-typed */ }
+    if (mark && (w.el?.offsetWidth !== before[0] || w.el?.offsetHeight !== before[1])) mark.changed?.();
+  }
+
   function frame() {
     rafId = 0;
     pruneFolds();
@@ -2736,7 +2812,7 @@ export function createInlineWidgets({
       if (w.gone) continue;
       if (w.dirty && !w.resizing) {
         w.dirty = false;
-        try { w.render?.(); } catch { /* a call half-typed */ }
+        renderMeasured(w, w.widgetMark);
       }
       w.tick?.(pos, running);
       if (w.draw && (running || w.drawnStill !== true)) {
@@ -2748,7 +2824,7 @@ export function createInlineWidgets({
     for (const f of folds) {
       if (f.dirty && !f.resizing) {
         f.dirty = false;
-        try { f.render(); } catch { /* a call half-typed */ }
+        renderMeasured(f, f.mark);
       }
       // A fold's cells light as they sound once the call is playing - evaluated, and its deck running.
       f.tick?.(pos, running && keyOf(f) != null);
@@ -2821,15 +2897,27 @@ export function createInlineWidgets({
   // control here or on the other deck is bound to, or every one while learning.
 
   // What moves a control: what its call said when evaluated, or what was learned since.
-  const bindingOf = (w) => (w.bind !== undefined ? w.bind : w.entry?.opts?.hardware ?? null);
+  // Bindings learned since the last evaluation, by the call's key: a row's fold is drawn anew when
+  // its call changes, so what was learned is kept with the call rather than with what draws it.
+  const learned = new Map();
+  const bindingOf = (w) => {
+    const at = keyOf(w);
+    if (at != null && learned.has(at)) return learned.get(at);
+    return (w.folded ? keyEntryOf(w)?.entry?.opts?.hardware : w.entry?.opts?.hardware) ?? null;
+  };
 
   const hand = {
-    controls: () => widgets
-      .filter((w) => !w.gone && w.hw && HARDWARE.has(w.kind) && bindingOf(w))
-      .map((w) => ({ key: w, kind: w.kind, bind: bindingOf(w) })),
+    // A row's binding counts its items as the code has them now, cells added or taken since.
+    // ...all but the one being traced: its pads are saying where it is, not clicking it.
+    controls: () => [...widgets, ...folds]
+      .filter((w) => !w.gone && w.hw && HARDWARE.has(w.kind) && bindingOf(w) && !(learning?.tracing != null && learning.tracing === keyOf(w)))
+      .map((w) => {
+        const bind = bindingOf(w);
+        return { key: w, kind: w.kind, bind: bind.grid && w.hw.count ? { ...bind, count: w.hw.count() } : bind };
+      }),
     position: (w, axis) => w.hw.position?.(axis) ?? 0,
     move: (w, axis, p) => w.hw.move?.(axis, p),
-    flip: (w) => w.hw.flip(),
+    flip: (w, item) => w.hw.flip(item),
     press: (w) => w.hw.press(),
     release: (w) => w.hw.release(),
     light: (w, pad, on) => w.hw.light?.(pad, on),
@@ -2851,10 +2939,41 @@ export function createInlineWidgets({
       driver = null;
     }
     driver?.sync();
+    bindingColors();
   }
 
-  function learnSay(text) {
-    learning?.say?.(text);
+  // Each control bound to a controller, in its track's color: ringed so on screen (theme's colors,
+  // no size change - see inline-widgets.css), and lit so on the controller - the colors go to the
+  // host, which lights the pads (see pattern-core's widget-lights.mjs). A control in no track's
+  // block keeps a neutral ring, and its pads light white. Sent only when they change.
+  let sentColors = '';
+  function bindingColors() {
+    const colors = {};
+    for (const w of [...widgets, ...folds]) {
+      if (w.gone || !w.el) continue;
+      const bound = HARDWARE.has(w.kind) && !!bindingOf(w);
+      w.el.classList.toggle('iw-bound', bound);
+      if (!bound) {
+        w.el.style.removeProperty('--iw-bound');
+        continue;
+      }
+      const start = startOf(w);
+      const label = start && trackOfAt ? trackOfAt(cm.indexFromPos(start)) : null;
+      const color = label && trackColor ? trackColor(label) : null;
+      if (color) w.el.style.setProperty('--iw-bound', color);
+      else w.el.style.removeProperty('--iw-bound');
+      const at = keyOf(w);
+      if (at != null) colors[at] = color ?? null;
+    }
+    const text = JSON.stringify(colors);
+    if (text === sentColors) return;
+    sentColors = text;
+    Promise.resolve(api('POST', '/api/widgets/learn', { deck, colors })).catch(() => {});
+  }
+
+  // `level`: 'prompt' asks for the next thing to do, 'ok' says one went through.
+  function learnSay(text, level = 'prompt') {
+    learning?.say?.(text, level);
   }
 
   // Learn: click a control, move the hardware, and the binding is written into the call. It stays
@@ -2886,11 +3005,14 @@ export function createInlineWidgets({
     doc?.body.classList.remove('iw-learn');
     win?.removeEventListener('keydown', escLearn, true);
     Promise.resolve(api('POST', '/api/widgets/learn', { on: false })).catch(() => {});
-    if (said) was.say?.('learn off');
+    was.say?.(said ? 'learn off' : '', 'done');
   }
 
   function escLearn(e) {
-    if (e.key !== 'Escape') return;
+    if (e.key !== 'Escape' || e.repeat) return;
+    // An Escape that closes something open - the right-click menu learn is often started from, a
+    // dialog - is that thing's, not the end of learning.
+    if (doc?.querySelector('.ctx-menu:not(.hidden), .dir-picker-backdrop:not(.hidden)')) return;
     e.preventDefault();
     e.stopPropagation();
     learning?.stopFor(true);
@@ -2903,24 +3025,87 @@ export function createInlineWidgets({
     learning.w?.el?.classList.remove('iw-learning');
     learning.w = w;
     w.el?.classList.add('iw-learning');
-    learnSay(w.kind === 'pads' ? 'learn pads() - hit the first pad' : `learn ${w.kind}() - move ${MOVE_WHAT[w.kind]}`);
+    learnSay(w.kind === 'pads' ? 'learn pads() - hit the first pad'
+      : TRACED.has(w.kind) ? `learn ${w.kind}() - ${w.kind === 'sliders' ? 'turn' : 'press'} ${MOVE_WHAT[w.kind]}`
+        : `learn ${w.kind}() - move ${MOVE_WHAT[w.kind]}`);
     const mine = learning;
+    // A row of cells or bars: traced on the controller, each press written as it comes.
+    if (TRACED.has(w.kind) && calls.traceHardware) {
+      // Each press rewrites the call, and a row's fold is drawn anew when its call changes shape
+      // (the cells fold alone once there are options beside them) - so the trace follows the CALL,
+      // by a bookmark at its name, and finds whichever control draws it now.
+      const start = startOf(w);
+      const mark = start ? cm.setBookmark(start, { insertLeft: false }) : null;
+      const current = () => {
+        const at = mark?.find();
+        if (!at) return null;
+        const idx = cm.indexFromPos(at);
+        return [...widgets, ...folds].find((x) => !x.gone && x.kind === w.kind && startOf(x) && cm.indexFromPos(startOf(x)) === idx) ?? null;
+      };
+      mine.w = w;
+      mine.tracing = keyOf(w);
+      const trace = calls.traceHardware(w.kind, w.hw?.count?.() ?? 1, {
+        say: learnSay,
+        write: (opts, label, device) => {
+          const now = current();
+          // Its key and its count first: the write redraws the fold, and the one written through is
+          // gone after it.
+          const at = now ? keyOf(now) : null;
+          const count = now?.hw?.count?.();
+          if (learning !== mine || !now || !writeBinding(now, opts)) return;
+          bindLearned(now, opts, device, at, count, true);
+          if (mine.w !== now) {
+            mine.w?.el?.classList.remove('iw-learning');
+            mine.w = now;
+          }
+          // the fold drawn for the new text comes a moment later: ring that one
+          setTimeout(() => { if (learning === mine && mine.w) current()?.el?.classList.add('iw-learning'); }, 0);
+          learnSay(`${w.kind}() follows ${label}`, 'ok');
+        },
+        done: () => {
+          mark?.clear();
+          traced(mine.tracing);
+          if (learning !== mine) return;
+          mine.tracing = null;
+          mine.learner = null;
+          for (const x of [w, current(), mine.w]) x?.el?.classList.remove('iw-learning');
+          mine.w = null;
+          learnSay(`${w.kind}() is traced - click another control, or esc to finish`, 'prompt');
+        },
+      });
+      learning.learner = { midi: (msg) => trace.midi(msg), stop: () => { mark?.clear(); traced(mine.tracing); mine.tracing = null; trace.stop(); } };
+      return;
+    }
     learning.learner = calls.learnHardware(w.kind, {
       step: learnSay,
-      done: (opts, label) => {
+      done: (opts, label, device) => {
         if (learning !== mine) return;
         mine.learner = null;
         mine.w = null;
         w.el?.classList.remove('iw-learning');
         if (!writeBinding(w, opts)) return;
-        // Live at once, here and on the host; the next evaluation reads it from the call.
-        w.bind = calls.hardwareBinding(w.kind, opts, { count: w.entry?.value });
-        const at = keyOf(w);
-        if (at != null) Promise.resolve(api('POST', '/api/widgets/learn', { deck, at, bind: w.bind })).catch(() => {});
-        syncHardware();
-        learnSay(`${w.kind}() follows ${label} - click another control, or esc to finish`);
+        bindLearned(w, opts, device);
+        learnSay(`${w.kind}() follows ${label} - click another control, or esc to finish`, 'prompt');
       },
     });
+  }
+
+  // A learned binding, live at once, here and on the host - with the device it came from, where its
+  // lights go back to; the next evaluation reads it from the call.
+  // `tracing`: a row learn is tracing, which the controller lights in learn's color until it is done.
+  function bindLearned(w, opts, device, at = keyOf(w), count = TRACED.has(w.kind) ? w.hw?.count?.() : w.entry?.value, tracing = false) {
+    const b = calls.hardwareBinding(w.kind, opts, { count });
+    if (at != null) learned.set(at, b);
+    const body = { deck, at, bind: b && { ...b, device } };
+    if (tracing) body.tracing = true;
+    if (at != null) Promise.resolve(api('POST', '/api/widgets/learn', body)).catch(() => {});
+    syncHardware();
+    return b;
+  }
+
+  // A trace over: the row's own lights again (see bindLearned's `tracing`).
+  function traced(at) {
+    if (at != null) Promise.resolve(api('POST', '/api/widgets/learn', { deck, at, tracing: false })).catch(() => {});
   }
 
   // The binding written into the call's options object - the one it had replaced, the rest as
@@ -2930,7 +3115,11 @@ export function createInlineWidgets({
     if (!at || at.parsed.close < 0) return false;
     const o = calls.optionsIndex(w.kind, at.parsed.args);
     const obj = o >= 0 ? at.parsed.args[o] : null;
-    const text = calls.withBinding(obj?.text ?? '{}', opts);
+    // A kind whose binding has an object of its own gets that object written whole, and nothing
+    // else of its options touched (see pattern-core's MIDI_KEYED).
+    const text = calls.MIDI_KEYED?.has(w.kind)
+      ? calls.withBinding(obj?.text ?? '{}', { [calls.MIDI_OPTION]: calls.midiObjectText(opts) }, [calls.MIDI_OPTION])
+      : calls.withBinding(obj?.text ?? '{}', opts);
     const last = at.parsed.args[at.parsed.args.length - 1];
     const [from, to, insert] = obj
       ? [obj.from, obj.to, text]
@@ -3141,7 +3330,6 @@ export function createInlineWidgets({
         old.at = entry.at;
         old.entry = entry;
         old.value = undefined;
-        old.bind = undefined; // the call says what moves it now
         old.dirty = true;
         old.drawnStill = false;
         next.push(old);
@@ -3153,6 +3341,7 @@ export function createInlineWidgets({
     }
     for (const w of widgets) if (!keep.has(w)) destroy(w);
     widgets = next;
+    learned.clear(); // the call says what moves it now
     backs = nextBacks;
     if (bg) bg.still = false;
     adoptData(report);
@@ -3225,12 +3414,13 @@ export function createInlineWidgets({
      * learn }`, `learn()` picking it to learn - turning learn mode on - or null.
      */
     learnableAt(target) {
-      const w = widgets.find((x) => !x.gone && HARDWARE.has(x.kind) && x.hw && x.el?.contains(target));
+      const w = [...widgets, ...folds].find((x) => !x.gone && HARDWARE.has(x.kind) && x.hw && x.el?.contains(target));
       return w ? { kind: w.kind, learn: () => learnControl(w) } : null;
     },
     get folds() { return folds; },
     /** A track's color changed: the displays drawn once while stopped are drawn again in it. */
     recolor() {
+      bindingColors(); // a control's ring and its pads wear the new color too
       for (const w of widgets) w.drawnStill = false;
       if (bg) bg.still = false;
       ensureLoop();

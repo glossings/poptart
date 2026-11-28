@@ -67,6 +67,20 @@ body.iw-learn .iw-pads.iw-learning .iw-pad-grid {
   box-shadow: 0 0 0 2px #c678dd;
   animation: iw-learn 0.9s ease-in-out infinite alternate;
 }
+/* ...and a row of cells or bars, which has no border of its own to change: an outline round it. */
+body.iw-learn .iw-fold.iw-steps .iw-cells,
+body.iw-learn .iw-fold.iw-matrix .iw-matrix,
+body.iw-learn .iw-fold.iw-sliders .iw-bars {
+  cursor: crosshair;
+  outline: 1px dashed #c678dd;
+  outline-offset: 2px;
+}
+body.iw-learn .iw-fold.iw-learning .iw-cells,
+body.iw-learn .iw-fold.iw-learning .iw-matrix,
+body.iw-learn .iw-fold.iw-learning .iw-bars {
+  outline-style: solid;
+  animation: iw-learn 0.9s ease-in-out infinite alternate;
+}
 @keyframes iw-learn {
   from { box-shadow: 0 0 0 1px #c678dd; }
   to { box-shadow: 0 0 0 3px #c678dd; }
@@ -491,4 +505,21 @@ body.iw-resizing * {
   border-color: var(--accent);
   color: var(--accent);
   font-weight: 700;
+}
+
+/* A control bound to a controller, ringed in its track's color (--iw-bound, set by the editor), the
+   way its pads are lit; a neutral ring for one in no track. An outline and a soft shadow, so nothing
+   moves. Learn's own ring stands in for it while learn is on. */
+body:not(.iw-learn) .CodeMirror-widget .iw-bound.iw-slider,
+body:not(.iw-learn) .CodeMirror-widget .iw-bound.iw-knob,
+body:not(.iw-learn) .CodeMirror-widget .iw-bound.iw-toggle,
+body:not(.iw-learn) .CodeMirror-widget .iw-bound.iw-button,
+body:not(.iw-learn) .iw-bound.iw-xy .iw-pad,
+body:not(.iw-learn) .iw-bound.iw-pads .iw-pad-grid,
+body:not(.iw-learn) .iw-bound.iw-steps .iw-cells,
+body:not(.iw-learn) .iw-bound.iw-matrix .iw-matrix,
+body:not(.iw-learn) .iw-bound.iw-sliders .iw-bars {
+  outline: 1px solid color-mix(in srgb, var(--iw-bound, var(--text-dim)) 75%, transparent);
+  outline-offset: 2px;
+  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--iw-bound, var(--text-dim)) 45%, transparent));
 }

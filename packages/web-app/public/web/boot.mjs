@@ -240,7 +240,7 @@ export async function boot({
   const prebakeDefs = new Map();
   // Packs a pattern reads in from a repository with samples(): kept in the same store as the
   // rest, so a repository's listing and its files come down once per browser.
-  // The editor's console hears samples() through the host's poll (see host.mjs, drainNotes): a
+  // The editor's status line hears samples() through the host's poll (see host.mjs, drainNotes): a
   // download finishing or a collision happens between evaluations, not inside one.
   const notes = [];
   const note = (m) => {
@@ -248,15 +248,15 @@ export async function boot({
     (m.level === 'warn' ? warn : say)(m.text);
     if (notes.length > 200) notes.splice(0, notes.length - 200);
   };
-  // The engine's warnings (a device named where it cannot go) reach the editor's console, as the
-  // desktop engine's do.
+  // The engine's warnings (a device named where it cannot go) reach the editor's status line, as
+  // the desktop engine's do.
   engine.warn = (text) => note({ level: 'warn', text });
   // Userland warnings (a pattern asking for something that no longer exists keeps playing - see
-  // pattern-core's "Warnings, not exceptions") reach the editor's console the way the desktop's
-  // do, with the position of the code that gave them when a block's builders were running.
+  // pattern-core's "Warnings, not exceptions") reach the editor's status line the way the
+  // desktop's do, with the position of the code that gave them when a block's builders were running.
   patternCore.setPatternWarn((line, where) => note(where
-    ? { level: 'info', text: patternCore.withPosition(line, where), where }
-    : { level: 'info', text: line }));
+    ? { level: 'warn', text: patternCore.withPosition(line, where), where }
+    : { level: 'warn', text: line }));
   const remotePacks = createRemotePacks({
     fetchImpl,
     store,
@@ -288,6 +288,27 @@ export async function boot({
       else if (msg.kind === 'on' || msg.kind === 'off') patternCore.feedMidiNote(device, msg.channel, msg.num, msg.kind === 'on' ? msg.value : 0);
     },
   });
+  // The lights of the controls bound to a controller's notes, sent back to that controller on its
+  // own output, whatever the desk's talk-back is set to (see pattern-core's widget-lights.mjs).
+  // A playhead light changes when its step is heard: at the step's time on the audio clock, plus
+  // the time the audio takes to leave the device, as the browser reports it.
+  patternCore.createWidgetLights((device, list) => midi.sendTo(device, list.map(([ch, num, vel]) => ['note', ch - 1, num, vel])), {
+    // A controller that takes exact colors is sent them in its own message (see controller-modes.mjs).
+    sendSysex: (device, bytes) => { midi.sendSysex(device, bytes).catch(() => {}); },
+    now: () => context.currentTime,
+    latency: () => (context.baseLatency || 0) + (context.outputLatency || 0),
+  });
+  // A grid controller with a programmer mode is switched into it while controls are bound to its
+  // notes, and back when nothing is - or the page goes away (see pattern-core's controller-modes.mjs).
+  // Only once there is MIDI access: listing the outputs never asks for it.
+  const controllerModes = patternCore.createControllerModes({
+    outputs: async () => (midi.enabled ? midi.outputs() : []),
+    send: (name, bytes) => midi.sendSysex(name, bytes),
+    say: (text, level) => note({ level: level === 'warn' ? 'warn' : 'info', text }),
+  });
+  globalThis.__poptartControllerModes = () => controllerModes.sync(patternCore.programmerModeWanted());
+  midi.onOutputsChanged(() => globalThis.__poptartControllerModes());
+  globalThis.addEventListener?.('pagehide', () => controllerModes.release());
   // Clock out chosen on an earlier visit: the permission was given then, so this does not prompt.
   if (midi.available && midi.clockWanted) midi.enable().catch((err) => warn(err.message));
 
@@ -328,7 +349,12 @@ export async function boot({
   // loads as a plain script before this runs; a page without it suggests nothing.
   /* global BUILDERS, METHODS */
   const apiNames = () => (typeof BUILDERS !== 'undefined' && typeof METHODS !== 'undefined' ? { builder: BUILDERS, method: METHODS } : null);
-  const evaluator = createEvaluator({ patternCore, engine, transport, prebakeDefs, log: say, remotePacks, desk, parse: acorn?.parse ?? null, names: apiNames });
+  // Its lines reach the editor as the desktop server's do: a warning on the status line, the rest
+  // in the developer console.
+  const evaluator = createEvaluator({
+    patternCore, engine, transport, prebakeDefs, log: (line, level) => note({ level: level ?? 'info', text: line }),
+    remotePacks, desk, parse: acorn?.parse ?? null, names: apiNames,
+  });
   desk.attach(evaluator);
   await desk.restore();
   if (!isolated) await musicLibrary.restore();
@@ -483,7 +509,7 @@ export async function boot({
 
   const host = createHost({
     patternCore, engine, transport, evaluator, storage, samples, outputs, midi, inputs,
-    drainNotes: () => notes.splice(0).map((m) => (m.fix || m.where || m.level === 'warn' ? m : m.text)),
+    drainNotes: () => notes.splice(0).map((m) => (m.fix || m.where || (m.level && m.level !== 'info') ? m : m.text)),
     slicing: { detectOnsets: webEngine.detectOnsets, monoOf: webEngine.monoOf },
     prebake,
     catalog: webEngine.catalog,

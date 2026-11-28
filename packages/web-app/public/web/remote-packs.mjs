@@ -447,7 +447,7 @@ export function createRemotePacks({ fetchImpl, store = null, samples, onPacks = 
     samples.register(changed, e.find);
     onPacks(changed);
     const files = changed.reduce((n, m) => n + m.files.length, 0);
-    say(`samples: ${e.title} - ${changed.length} pack${changed.length === 1 ? '' : 's'}, ${files} files (${changed.slice(0, 8).map((m) => m.id).join(', ')}${changed.length > 8 ? ', …' : ''})`);
+    tell({ level: 'ok', text: `samples: ${e.title} - ${changed.length} pack${changed.length === 1 ? '' : 's'}, ${files} files (${changed.slice(0, 8).map((m) => m.id).join(', ')}${changed.length > 8 ? ', …' : ''})` });
     if (e.truncated) warn(`[samples] ${e.title} is larger than one listing holds - only the first ${files} files are in its packs`);
     for (const [from, names] of taken) sayTaken(e, from, names);
   }

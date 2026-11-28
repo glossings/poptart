@@ -16,6 +16,7 @@
 // Nothing here knows about Sig: signal.mjs asks for edges and steps, widgets.mjs feeds presses.
 
 import { parseCells, toggleCell, restRow } from './widget-calls.mjs';
+import { probeSafe } from './row-probe.mjs';
 
 /** Steps per cycle a trigger lands on when the call names no grid: sixteenths. */
 export const TRIGGER_GRID = 16;
@@ -304,9 +305,11 @@ export function createTriggerCounter(count, period = null) {
       return loops * sumCycles(count, 0, period) + sumCycles(count, loops * period, c);
     };
   }
-  const up = [0]; // up[i]: triggers in cycles [0, i)
-  const down = [0]; // down[i]: triggers in cycles [-i, 0)
+  // up[i]: triggers in cycles [0, i); down[i]: triggers in cycles [-i, 0). Counted apart for a
+  // probed read, which fills a row's rests in (see row-probe.mjs).
+  const counts = probeSafe(() => ({ up: [0], down: [0] }));
   return (c) => {
+    const { up, down } = counts();
     if (c >= 0) {
       while (up.length <= c) up.push(up[up.length - 1] + count(up.length - 1));
       return up[c];

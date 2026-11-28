@@ -3014,6 +3014,45 @@ class OscEngine {
     this._send('/poptart/midiOut', flat);
   }
 
+  /**
+   * A system-exclusive message - `bytes`, F0 to F7 - to the MIDI destination named `dest`, exactly
+   * as getMidiDestinations() names it, or else to one of the device whose input is named so (as the
+   * MIDI feed reports it), at once. What switches a grid controller into the mode it
+   * takes lights in (see pattern-core's controller-modes.mjs). Nothing when there is no such
+   * destination.
+   */
+  midiSysexTo(dest, bytes) {
+    if (!dest || !bytes?.length) return;
+    this._send('/poptart/midiSysexTo', [String(dest), ...bytes.map((b) => Number(b) & 0xff)]);
+  }
+
+  /**
+   * Seconds from a note's time to it leaving the audio device: one block of the server's, as it
+   * boots (POPTART_BLOCK_SIZE at POPTART_SAMPLE_RATE, see poptart.scd). The device's own output
+   * latency is not reported to poptart, so it is not in here. What the lights on a controller are
+   * delayed by, to change when a step is heard (see pattern-core's widget-lights.mjs).
+   */
+  outputLatency() {
+    const block = Number(process.env.POPTART_BLOCK_SIZE) || 256;
+    const rate = Number(process.env.POPTART_SAMPLE_RATE) || 48000;
+    return block / rate;
+  }
+
+  /**
+   * Short messages to the output of the device whose INPUT is named `device` (a name as the MIDI
+   * feed reports it): `[[kind, channel, num, value], ...]` as midiOut takes them. Independent of the
+   * desk's talk-back port - what the controls drawn in the code light on the controller they are
+   * bound to (see pattern-core's widget-lights.mjs). Nothing when that device has no output.
+   */
+  midiOutTo(device, messages) {
+    if (!device || !messages?.length) return;
+    const flat = [String(device)];
+    for (const [kind, channel, num, value] of messages) {
+      flat.push(kind === 'note' ? 1 : 0, Number(channel) | 0, Number(num) | 0, Math.round(Number(value) || 0));
+    }
+    this._send('/poptart/midiOutTo', flat);
+  }
+
   // Route a device's live performance stream (notes/velocity/bend/aftertouch/raw CC) to the
   // track's instrument, entirely engine-side - live playing never goes through the lookahead
   // scheduler. channel 0 = all channels. Device names match by case-insensitive substring.

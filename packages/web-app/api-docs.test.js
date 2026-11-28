@@ -146,7 +146,7 @@ test('the row widgets\' documented keys are the ones the evaluation reads, and o
     for (const kind of ['steps', 'sliders', 'matrix', 'shiftreg']) {
       for (const key of Object.keys(OPTION_DOCS[kind])) {
         const cells = kind === 'matrix' ? { bd: 'x .' } : 'x .';
-        core._input([0, -1], kind, cells, { [key]: 0.5 });
+        core._input([0, -1], kind, cells, { [key]: key === 'midi' ? { [kind === 'sliders' ? 'cc' : 'note']: 36 } : 0.5 });
       }
     }
   } finally {
@@ -171,7 +171,7 @@ test('every option-taking call\'s documented keys are ones its call takes', asyn
       for (const key of Object.keys(OPTION_DOCS[kind])) core.note('c3')._display(0, kind, { [key]: 1 });
     }
     for (const kind of ['slider', 'knob', 'toggle', 'button', 'xy', 'pads']) {
-      for (const key of Object.keys(OPTION_DOCS[kind])) core._input([0, -1], kind, kind === 'pads' ? 8 : 0.5, { [key]: key === 'curve' ? 'pow' : key === 'cc' && kind === 'xy' ? [1, 2] : 1 });
+      for (const key of Object.keys(OPTION_DOCS[kind])) core._input([0, -1], kind, kind === 'pads' ? 8 : 0.5, { [key]: key === 'curve' ? 'pow' : key === 'midi' ? (kind === 'xy' ? { cc: [1, 2] } : kind === 'slider' || kind === 'knob' ? { cc: 1 } : { note: 1 }) : 1 });
     }
     for (const kind of ['sine', 'saw', 'isaw', 'tri', 'square', 'perlin']) core[kind](Object.fromEntries(Object.keys(OPTION_DOCS[kind]).map((k) => [k, 0.5])));
     core.rand({ seed: 1 });

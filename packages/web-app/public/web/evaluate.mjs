@@ -220,9 +220,11 @@ export function createEvaluator({ patternCore, engine, transport, prebakeDefs = 
     engine.setCharacter?.({ ...s });
   }
 
-  const say = (line) => {
+  // `level` 'warn' for a line about the code that went differently than it reads (the editor's
+  // status line shows it); without one it is for the developer console only.
+  const say = (line, level) => {
     eventLog.push(line);
-    if (log) log(line);
+    if (log) log(line, level);
   };
 
   /**
@@ -453,7 +455,7 @@ export function createEvaluator({ patternCore, engine, transport, prebakeDefs = 
             throw new Error('must evaluate to a pattern (e.g. n("0 2 3").scale("F minor").synth("Wavetable"))');
           }
           if (!isPattern && !setupValue && b.kind === 'anon') {
-            say(`[blocks] a $: block makes no sound (${b.code.trim().split('\n')[0].slice(0, 40)}) - $: is for a track you didn't name; setup needs no label at all`);
+            say(`[blocks] a $: block makes no sound (${b.code.trim().split('\n')[0].slice(0, 40)}) - $: is for a track you didn't name; setup needs no label at all`, 'warn');
           }
           return { ...b, sig: value };
         } catch (err) {
@@ -526,7 +528,7 @@ export function createEvaluator({ patternCore, engine, transport, prebakeDefs = 
       const spans = patternCore.arrangementSpans(clips);
       const labels = new Set(built.map((b) => b.label));
       for (const label of spans.keys()) {
-        if (!labels.has(label)) say(`[arrange] no block called ${JSON.stringify(label)} - its clips play nothing`);
+        if (!labels.has(label)) say(`[arrange] no block called ${JSON.stringify(label)} - its clips play nothing`, 'warn');
       }
       const regions = arrangements.flatMap((a) => patternCore.arrangementLoops(a.clips, a.opts));
       const nowCycle = deckClock.cycleAt(engine.getTime());
@@ -535,7 +537,7 @@ export function createEvaluator({ patternCore, engine, transport, prebakeDefs = 
       const loops = loopsDefault(deck, d.loopsOn, regions, songEnd);
       if (loops !== d.loopsOn) {
         d.loopsOn = loops;
-        if (desk?.on?.()) say(`[arrange] deck ${deck.toUpperCase()} is one loop over its whole length, so its regions stay armed - carve it into parts to play it through`);
+        if (desk?.on?.()) say(`[arrange] deck ${deck.toUpperCase()} is one loop over its whole length, so its regions stay armed - carve it into parts to play it through`, 'warn');
       }
       // The clock is a function of the regions alone, so painting clips keeps it and changed
       // regions rebuild it where the old one stands.
@@ -606,7 +608,7 @@ export function createEvaluator({ patternCore, engine, transport, prebakeDefs = 
     for (const b of active) if (b.monitored) b.sig = patternCore.monitorSig(b.sig);
     const cued = active.filter((b) => b.monitored).map((b) => b.label);
     if (cued.length && !desk?.cueRouted?.()) {
-      say(`[${cued.join(', ')}] M plays to the headphone cue, and no cue output is set in the audio settings - not heard`);
+      say(`[${cued.join(', ')}] M plays to the headphone cue, and no cue output is set in the audio settings - not heard`, 'warn');
     }
 
     // Tracks whose label disappeared, or that are now muted or un-soloed, stop - within THIS deck

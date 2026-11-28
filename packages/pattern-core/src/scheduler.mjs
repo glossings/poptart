@@ -34,6 +34,8 @@ import { resolveInputChannels } from './audio-inputs.mjs';
 import { withLiveReads } from './motion.mjs';
 import { withPressWindow } from './triggers.mjs';
 import { playsPads, withPadsNow, padPlayed } from './pads.mjs';
+import { probedRows, withRowProbe, rowStep } from './row-probe.mjs';
+import { stepLocs } from './mini.mjs';
 import { routePlan, routeLatencies, routeControlDefault, routeItems } from './route.mjs';
 import { deviceParamSpec, unitConversion, unitPosition, unitTree, noteHz, midiHz, midiHzTree, takesHz } from './units.mjs';
 import { plainText } from './eval-errors.mjs';
@@ -2004,6 +2006,7 @@ export class Scheduler {
         // which is exactly the note that was being eaten (see poptart.scd's waitForLoad).
         this._schedulePresetSwaps(this._scheduledUntilCycle, targetCycle);
         this._scheduleNoteEdges(this._scheduledUntilCycle, targetCycle, nowSec);
+        this._probeRows(this._scheduledUntilCycle, targetCycle);
         this._scheduleShapeSwaps(this._scheduledUntilCycle, targetCycle);
         this._scheduleRateChanges(this._scheduledUntilCycle, targetCycle);
         this._scheduledUntilCycle = targetCycle;
@@ -2129,6 +2132,39 @@ export class Scheduler {
         .filter((x) => !had.has(id(x)));
       if (steps.length) this._scheduleNoteEdges(from, to, nowSec, steps);
     });
+  }
+
+  /**
+   * Where the rows a controller shows are, over the window just sent (see row-probe.mjs): the track
+   * read once more with those rows' cells all filled in, and each event carrying a cell's span
+   * reported with its time - the time this window's notes were given, by the same clock. Reads only;
+   * nothing is sent to the engine.
+   */
+  _probeRows(fromCycle, toCycle) {
+    const rows = probedRows().filter((r) => r.deck === this.deck);
+    if (!rows.length || !this.pattern?.stepsForCycle) return;
+    const cellOf = new Map();
+    for (const r of rows) for (const [a, b, item] of r.spans) cellOf.set(`${a}|${b}`, { key: r.key, item });
+    if (!cellOf.size) return;
+    let steps;
+    try {
+      steps = withRowProbe(new Set(rows.map((r) => r.key)), () => [...this._songSteps(this.pattern.stepsForCycle, fromCycle, toCycle)]);
+    } catch {
+      return; // the tick says what is wrong with the pattern
+    }
+    // At the time it is HEARD: a chain that is late by design has its notes sent early, and heard here.
+    for (const { step, cycle, delta } of steps) {
+      if (step.value == null || step.cont) continue;
+      const seen = new Set();
+      for (const loc of stepLocs(step)) {
+        const hit = cellOf.get(`${loc[0]}|${loc[1]}`);
+        if (!hit || seen.has(hit.key)) continue;
+        seen.add(hit.key);
+        const start = this.transport.secAt(cycle + step.start - delta);
+        const end = this.transport.secAt(cycle + step.end - delta);
+        rowStep(hit.key, hit.item, start, end);
+      }
+    }
   }
 
   _scheduleNoteEdges(fromCycle, toCycle, nowSec = this.engine.getTime(), given = null) {

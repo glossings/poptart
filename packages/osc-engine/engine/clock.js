@@ -233,6 +233,51 @@ function install(E) {
     }
   });
 
+  // Short messages to the output of the device an input belongs to, by the input's name as the
+  // MIDI feed reports it: the destination of that very name, or else one of the same device - the
+  // lights of the controls in the code, apart from the desk's talk-back port (sclang's
+  // '/poptart/midiOutTo' does the same). Each name's output is found once and kept; one that
+  // finds none is looked for again on the next message.
+  const outFor = new Map();
+  const findOutFor = (name) => {
+    const dests = E.midiIO.destinations();
+    let dest = dests.find((d) => fullName(d) === name);
+    if (!dest) {
+      const src = E.midiIO.sources().find((s) => fullName(s) === name);
+      if (src) dest = dests.find((d) => d.device === src.device);
+    }
+    return dest ?? null;
+  };
+  E.on('/poptart/midiOutTo', async (msg) => {
+    const name = String(msg[1]);
+    if (!(await E.midiEnable())) return;
+    let out = outFor.get(name);
+    if (!out) {
+      const dest = findOutFor(name);
+      if (!dest) return;
+      out = E.midiOutTo(dest, 0);
+      outFor.set(name, out);
+    }
+    for (let i = 2; i <= msg.length - 4; i += 4) {
+      const kind = Math.trunc(msg[i]);
+      const chan = Math.trunc(msg[i + 1]);
+      const num = clip(Math.trunc(msg[i + 2]));
+      const val = clip(Math.trunc(msg[i + 3]));
+      if (kind === 1) out.noteOn(chan, num, val); else out.control(chan, num, val);
+    }
+  });
+
+  // A system-exclusive message to the destination of this exact name, at once (sclang's
+  // '/poptart/midiSysexTo' does the same): what switches a grid controller into the mode it takes
+  // lights in (see pattern-core's controller-modes.mjs).
+  E.on('/poptart/midiSysexTo', async (msg) => {
+    const name = String(msg[1]);
+    if (!(await E.midiEnable())) return;
+    // A destination's name, or an input's: then one of that input's device (see findOutFor).
+    const dest = findOutFor(name);
+    if (dest) E.midiIO.send(dest.uid, msg.slice(2).map((b) => Math.trunc(b) & 0xff), null);
+  });
+
   E.on('/poptart/getMidiDestinations', async (msg) => {
     const requestId = msg[1];
     if (await E.midiEnable()) await E.midiIO.list(); // re-read, so gear plugged in since is offered too

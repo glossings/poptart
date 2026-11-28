@@ -247,13 +247,34 @@ test('the input feed forwards ccs and both note edges to Node', async (t) => {
   io.fakeIn(SRC.uid, 0x90, 36, 64);
   io.fakeIn(SRC.uid, 0x90, 36, 0);
   io.fakeIn(SRC.uid, 0x80, 37, 50);
-  await until(() => told.filter((m) => m.address === '/poptart/midiIn').length >= 4);
+  // A grid controller's pads send pressure while held: never forwarded, so never a note or a press.
+  io.fakeIn(SRC.uid, 0xA0, 36, 90);
+  io.fakeIn(SRC.uid, 0xD0, 90, 0);
+  io.fakeIn(SRC.uid, 0xB2, 8, 0); // a marker: everything before it has been handled
+  await until(() => told.filter((m) => m.address === '/poptart/midiIn').length >= 5);
   assert.deepEqual(told.filter((m) => m.address === '/poptart/midiIn').map((m) => m.args), [
     ['Fake Keys Port 1', 3, 7, 1, 'cc'],
     ['Fake Keys Port 1', 1, 36, 64 / 127, 'note'],
     ['Fake Keys Port 1', 1, 36, 0, 'note'],
     ['Fake Keys Port 1', 1, 37, 0, 'note'],
+    ['Fake Keys Port 1', 3, 8, 0, 'cc'],
   ]);
+});
+
+test('midiOutTo writes to the output of the device an input belongs to, whatever the talk-back is set to', async (t) => {
+  const grid = { uid: 501, device: 'Fake Grid', name: 'MIDI Out' };
+  const gridIn = { uid: 502, device: 'Fake Grid', name: 'MIDI In' };
+  const io = new MidiIO({ backend: 'fake', serverPort: SERVER_PORT, fakeDevices: { sources: [grid], destinations: [DST, gridIn] } });
+  const fe = fakeEngine({ sections: ['tracks', 'routing', 'loads', 'ids', 'midi', 'clock'], config: { midiIO: io, server: { port: SERVER_PORT } } });
+  const devSent = [];
+  io.onSent((m) => { if (m.op === 'fakeSent') devSent.push(m); });
+  t.after(async () => { fe.E.stop(); await io.close(); });
+  fe.E.dispatch('/poptart/midiOutTo', ['Fake Grid MIDI Out', 1, 0, 36, 21, 1, 0, 37, 3]);
+  fe.E.dispatch('/poptart/midiOutTo', ['Nothing Here', 1, 0, 36, 21]);
+  await until(() => devSent.length >= 2);
+  await wait(50);
+  assert.deepEqual(devSent.map((m) => [m.uid, ...m.bytes]), [[502, 0x90, 36, 21], [502, 0x90, 37, 3]]);
+  assert.equal(fe.E.feedbackOut ?? null, null, 'the desk\'s talk-back is untouched');
 });
 
 test('OSC input: the port opens, every message is told to Node, and osc() drives its parameter', async (t) => {

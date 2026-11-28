@@ -33,7 +33,7 @@ entry here when its TODO.md line goes.
     more, alone) is written in the fork's vst/PluginFactory.cpp, unbuilt and unreleased; it
     needs a build per platform, a release, and the new pin in osc-engine/setup.js.
 
-[ ] Remember the small UI state across desktop launches: console open/closed, the settings
+[ ] Remember the small UI state across desktop launches: the settings
     pane's tab, and friends. localStorage is trustworthy now that the desktop port is fixed -
     sweep the toggles that still reset and give each a stored twin. (Quantize and sync already
     survive deck loads server-side, per deck, in-memory - deckSongPrefs.)

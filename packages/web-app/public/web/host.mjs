@@ -652,6 +652,7 @@ export function createHost({
       // the language knows it was written.
       if (midi && !midi.enabled && patternCore.midiInUse?.()) engine.onMidiWanted?.();
       reportMidiNames().catch(() => {});
+      globalThis.__poptartControllerModes?.(); // a grid controller in its programmer mode while notes are bound to it
       return result;
     },
 
@@ -694,8 +695,12 @@ export function createHost({
     // MIDI input, which here is the browser's prompt, once.
     'POST /api/widgets/learn': async (body) => {
       if (body?.bind !== undefined) patternCore.bindWidget(body?.deck === 'b' ? 'b' : 'a', Number(body?.at), body.bind);
+      if (body?.tracing !== undefined) patternCore.traceWidget(body?.deck === 'b' ? 'b' : 'a', Number(body?.at), !!body.tracing);
+      // { colors }: each bound control's track color, by where its call is - what its pads are lit in.
+      if (body?.colors !== undefined) patternCore.setWidgetColors(body?.deck === 'b' ? 'b' : 'a', body.colors);
       if (body?.on !== undefined) patternCore.setWidgetLearn(!!body.on);
       if ((body?.on || body?.bind) && midi && !midi.enabled) engine.onMidiWanted?.();
+      if (body?.on !== undefined) globalThis.__poptartControllerModes?.();
       return { ok: true };
     },
     // A row option written as a signal, read as the row's pass begins (see widget-host.mjs's option).

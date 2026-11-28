@@ -16,6 +16,16 @@ const DECKS = ['a', 'b'];
 const binds = { a: new Map(), b: new Map() }; // deck -> at -> binding
 let learning = false;
 const listeners = new Set();
+// The device each binding was last moved from, by what it binds (see sig), so it outlives the
+// evaluations that rebuild the binding: where its lights go back to (see widget-lights.mjs).
+const devices = new Map();
+// The pads keys held down on the controller now: `${deck}:${at}` -> Set of pads.
+const padsHeld = new Map();
+let generation = 0; // counts changes to the bindings, so the lights send their whole state again
+const tracing = new Set(); // `${deck}:${at}` of the rows being traced by learn: lit in its color
+const colors = { a: new Map(), b: new Map() }; // deck -> at -> the "#rrggbb" of the track it is in, or null
+
+const sig = (b) => `${b.kind}|${b.grid ? b.type : b.note != null ? 'note' : 'cc'}|${b.first ?? b.note ?? b.cc?.[0]}|${b.channel ?? 0}`;
 
 /**
  * The controls `deck`'s evaluation drew with a binding: `[{ at, bind }]`, replacing the last
@@ -24,6 +34,7 @@ const listeners = new Set();
 export function setWidgetBindings(deck, list) {
   const d = deck === 'b' ? 'b' : 'a';
   binds[d] = new Map(list.filter((x) => x.bind).map((x) => [Number(x.at), x.bind]));
+  generation++;
   // Any device: a control follows the knob on whichever controller it is turned on.
   if (binds[d].size) registerMidiDevice('');
 }
@@ -31,15 +42,65 @@ export function setWidgetBindings(deck, list) {
 /** A binding just learned, live at once: the next evaluation reads it from the call. */
 export function bindWidget(deck, at, bind) {
   const d = deck === 'b' ? 'b' : 'a';
+  generation++;
   if (bind && (bind.cc || bind.note != null)) {
     binds[d].set(Number(at), bind);
+    if (bind.device) devices.set(sig(bind), String(bind.device));
     registerMidiDevice('');
   } else binds[d].delete(Number(at));
+}
+
+/**
+ * Every binding to notes now, for the lights: `[{ deck, at, bind, device }]`, `device` the one it
+ * was last moved from (null until it has been), and `generation`, which changes with the bindings.
+ */
+export function noteBindings() {
+  const out = [];
+  for (const d of DECKS) {
+    for (const [at, bind] of binds[d]) {
+      const notes = bind.grid ? bind.type === 'note' : bind.note != null;
+      if (notes) out.push({ deck: d, at, bind, device: devices.get(sig(bind)) ?? null, tracing: tracing.has(`${d}:${at}`), color: colors[d].get(at) ?? null });
+    }
+  }
+  return out;
+}
+
+export const bindingsGeneration = () => generation;
+
+/** Whether a grid controller should be in its programmer mode: learn is on, or a control is bound to notes (see controller-modes.mjs). */
+export function programmerModeWanted() {
+  if (learning) return true;
+  return DECKS.some((d) => [...binds[d].values()].some((b) => (b.grid ? b.type === 'note' : b.note != null)));
+}
+
+/** The pads of the pads at `key` held down on the controller now. */
+export const padsHeldOn = (key) => padsHeld.get(key) ?? new Set();
+
+/**
+ * The color each bound control's track is drawn in, by where its call is: `{ [at]: "#rrggbb" | null }`
+ * - the editor's, which works the colors out for the whole app - replacing what `deck` had.
+ */
+export function setWidgetColors(deck, map) {
+  const d = deck === 'b' ? 'b' : 'a';
+  colors[d] = new Map(Object.entries(map ?? {}).map(([at, c]) => [Number(at), typeof c === 'string' ? c : null]));
+  generation++;
+}
+
+/** The row at `at` on `deck` is being traced by learn (`on`), or no longer is. */
+export function traceWidget(deck, at, on) {
+  const key = `${deck === 'b' ? 'b' : 'a'}:${Number(at)}`;
+  if (on) tracing.add(key);
+  else tracing.delete(key);
+  generation++;
 }
 
 /** The editor is learning (every message goes to it) or has stopped. */
 export function setWidgetLearn(on) {
   learning = !!on;
+  if (!learning && tracing.size) {
+    tracing.clear(); // learn ended mid-trace: the row's own lights again
+    generation++;
+  }
   if (learning) registerMidiDevice('');
 }
 
@@ -56,7 +117,17 @@ function forward(msg) {
     for (const [at, b] of binds[d]) {
       if (!hardwareMatches(b, msg)) continue;
       bound = true;
-      if (b.count && msg.type === 'note' && msg.value > 0) padHit(`${d}:${at}`, msg.num - b.note, msg.value);
+      if (msg.device != null) devices.set(sig(b), String(msg.device));
+      if (b.kind === 'pads' && msg.type === 'note') {
+        const key = `${d}:${at}`;
+        const pad = msg.num - b.note;
+        let held = padsHeld.get(key);
+        if (!held) padsHeld.set(key, (held = new Set()));
+        // A hit is a pad going down: a note-on for one already down is not another hit.
+        if (msg.value > 0 && !held.has(pad)) padHit(key, pad, msg.value);
+        if (msg.value > 0) held.add(pad);
+        else held.delete(pad);
+      }
     }
   }
   if (!listeners.size || (!learning && !bound)) return;

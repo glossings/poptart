@@ -4394,6 +4394,54 @@ OSCdef(\poptartMidiOut, { |msg|
     };
 }, '/poptart/midiOut');
 
+// Short messages to the output of the device an input belongs to, by the input's name as the MIDI
+// feed reports it ("<device> <port>", see midiNameForUid): the destination of that very name, or
+// else one of the same device. Its own outputs, kept apart from the desk's talk-back port, so the
+// controls in the code light the controller they are bound to whatever the desk is set to. Each
+// name's output is found once and kept; one that finds none is looked for again on the next message.
+{
+var outFor = Dictionary.new;
+var findOut = { |name|
+    var dest = MIDIClient.destinations.detect { |d| midiDestName.(d) == name };
+    var src;
+    if (dest.isNil) {
+        src = MIDIClient.sources.detect { |e| (e.device.asString ++ " " ++ e.name.asString) == name };
+        src !? { dest = MIDIClient.destinations.detect { |d| d.device.asString == src.device.asString } };
+    };
+    dest !? { MIDIOut(0, dest.uid).latency_(0) };
+};
+OSCdef(\poptartMidiOutTo, { |msg|
+    var name = msg[1].asString, out;
+    midiEnable.();
+    out = outFor[name] ?? { var o = findOut.(name); o !? { outFor[name] = o }; o };
+    out !? { |o|
+        (2, 6 .. msg.size - 4).do { |i|
+            var kind = msg[i].asInteger, chan = msg[i + 1].asInteger;
+            var num = msg[i + 2].asInteger.clip(0, 127), val = msg[i + 3].asInteger.clip(0, 127);
+            if (kind == 1) { o.noteOn(chan, num, val) } { o.control(chan, num, val) };
+        };
+    };
+}, '/poptart/midiOutTo');
+}.value;
+
+// A system-exclusive message, at once: [name, byte, byte, ...] from F0 to F7, to the destination
+// of this exact name (as getMidiDestinations names it), or else - the name being an input's, as the
+// MIDI feed reports it - to one of that input's device. What switches a grid controller into the
+// mode it takes lights in, and lights it in exact colors (see pattern-core's controller-modes.mjs).
+OSCdef(\poptartMidiSysexTo, { |msg|
+    var name = msg[1].asString, dest, src, bytes;
+    midiEnable.();
+    dest = MIDIClient.destinations.detect { |d| midiDestName.(d) == name };
+    if (dest.isNil) {
+        src = MIDIClient.sources.detect { |e| (e.device.asString ++ " " ++ e.name.asString) == name };
+        src !? { dest = MIDIClient.destinations.detect { |d| d.device.asString == src.device.asString } };
+    };
+    dest !? {
+        bytes = Int8Array.newFrom(msg.copyRange(2, msg.size - 1).collect { |b| b.asInteger.bitAnd(255) });
+        MIDIOut(0, dest.uid).latency_(0).sysex(bytes);
+    };
+}, '/poptart/midiSysexTo');
+
 OSCdef(\poptartGetMidiDestinations, { |msg|
     var requestId = msg[1];
     midiEnable.();

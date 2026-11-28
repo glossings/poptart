@@ -14,6 +14,11 @@ test('the three messages poptart reads are parsed; the rest are not', () => {
   assert.deepEqual(parseMidi([0xb0, 12, 127]), { kind: 'cc', channel: 1, num: 12, value: 1 });
   assert.equal(parseMidi([0xf8]), null);
   assert.equal(parseMidi([0xe0, 0, 64]), null);
+  // A grid controller's pads: pressure while held is never a note, nor a press.
+  assert.equal(parseMidi([0xa0, 36, 90]), null, 'poly aftertouch');
+  assert.equal(parseMidi([0xd0, 90]), null, 'channel aftertouch');
+  assert.equal(parseMidi([0xf0, 0x00, 0x20, 0x29, 0xf7]), null, 'sysex');
+  assert.equal(parseMidi([0xfe]), null, 'active sensing');
 });
 
 /** A fake MIDI system: one input, one output, and the permission asked for counted. */

@@ -7,6 +7,7 @@
 // it is modeled as exactly that - plain data + closures, with no event object system and no
 // separate continuous and discrete models to reconcile.
 
+import { probeSafe } from './row-probe.mjs';
 import { warningWhere } from './eval-errors.mjs';
 import { parseMini, getStepsForCycle, warpSteps, stepLocs, joinLocs, withLocs, DIVISION_LABEL } from './mini.mjs';
 import {
@@ -427,8 +428,9 @@ export class Sig {
     const base = this.stepsForCycle;
     const channels = this.noteChannels;
     const sampler = this.sampler;
-    const done = new Map(); // cycle -> the steps fn gave back, phases relative to that cycle
+    const doneNow = probeSafe(() => new Map()); // cycle -> the steps fn gave back, phases relative to that cycle
     const worked = (cycle) => {
+      const done = doneNow();
       if (done.has(cycle)) return done.get(cycle);
       const shown = base(cycle).filter((s) => s.value != null).map((s) => eventOf(s, cycle, channels, sampler));
       let got;
@@ -3020,7 +3022,9 @@ export class Sig {
   elongate(lengths) {
     const base = this.stepsForCycle;
     if (!base) throw new Error('[signal] .elongate() holds the steps of a pattern, e.g. n("0 2 4 7").elongate("1 4 1 2")');
-    const stepsForCycle = elongateSteps(base, toSignal(lengths));
+    // Its line is remembered as it is laid: a probed read lays a line of its own (see row-probe.mjs).
+    const lines = probeSafe(() => elongateSteps(base, toSignal(lengths)));
+    const stepsForCycle = (cycle) => lines()(cycle);
     return new Sig((t, cps, pos) => sampleViaSteps(stepsForCycle, t, cps, pos), { stepsForCycle, ...this._meta() });
   }
 
@@ -3444,8 +3448,9 @@ export class Sig {
     // Each cycle is led once and remembered, chaining from the last chord of the cycle before - so
     // what played is what the next cycle leads from. A cycle asked for out of order looks back a
     // few cycles and leads forward from there.
-    const memo = new Map();
+    const memoNow = probeSafe(() => new Map());
     const led = (cycle, depth) => {
+      const memo = memoNow();
       if (memo.has(cycle)) return memo.get(cycle);
       const before = depth < LEAD_LOOKBACK ? led(cycle - 1, depth + 1).last : null;
       let prev = before?.out ?? null;
@@ -3546,8 +3551,9 @@ export class Sig {
     };
     // Everything here is deterministic in the cycle, and the lookback walks re-ask for the same
     // cycles constantly (each note query walks BITE_LOOKBACK cycles of events) - memoized.
-    const eventCache = new Map();
+    const eventCacheNow = probeSafe(() => new Map());
     const events = (cycle) => {
+      const eventCache = eventCacheNow();
       if (!eventCache.has(cycle)) eventCache.set(cycle, biteEventsFor(idxSig, cycle, layoutAt(cycle)));
       return eventCache.get(cycle);
     };

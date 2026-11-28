@@ -73,6 +73,19 @@ const API_NAMES = { builder: API_BUILDERS, method: API_METHODS };
 const DEFAULT_CPS = 0.5; // 120 bpm at 4 beats/cycle - overridable from code via setbpm()
 
 let patternCore = null; // loaded via dynamic import() since it's an ESM package
+let widgetLights = null; // the controls' lights on their controllers (see the engine's start)
+// Grid controllers switched into their programmer mode while controls are bound to their notes
+// (pattern-core's controller-modes.mjs), through whichever engine is up. Synced on learn and on
+// every evaluation, and switched back when the server stops.
+let controllerModes = null;
+function syncControllerModes() {
+  controllerModes ??= patternCore.createControllerModes({
+    outputs: async () => (engine ? (await engine.getMidiDestinations()) ?? [] : []),
+    send: (name, bytes) => engine?.midiSysexTo(name, bytes),
+    say: (text, level) => eventLogQueue.push(level === 'warn' ? { level: 'warn', text: `[midi] ${text}` } : `[midi] ${text}`),
+  });
+  return controllerModes.sync(patternCore.programmerModeWanted()).catch(() => {});
+}
 let engine = null; // raw OscEngine (introspection/record endpoints talk to this directly)
 let mappedEngine = null; // alias + unit-conversion wrapper (see param-mapping.js) - what the scheduler drives
 let engineError = null;
@@ -206,7 +219,7 @@ function noteProtoOwnership(deck) {
     const prev = protoOwners.get(prop);
     if (prev && prev.value === value) continue;
     if (prev && prev.deck !== deck) {
-      eventLogQueue.push(`[deck] Signal.prototype.${prop} is defined by both decks' code - deck ${deck}'s later definition now wins for both`);
+      eventLogQueue.push({ level: 'warn', text: `[deck] Signal.prototype.${prop} is defined by both decks' code - deck ${deck}'s later definition now wins for both` });
     }
     protoOwners.set(prop, { deck, value });
   }
@@ -1429,7 +1442,7 @@ function followTrackRenames(deck, blocks, fresh) {
       rekeyTrack(old.key, cands[0].key);
       console.log(`[poptart] ${old.key} is ${cands[0].key} now - its track went with the name`);
     } else if ([...autoPinDirty.values()].some((d) => d.trackId === old.key)) {
-      eventLogQueue.push(`[${old.key}] is gone from the code with plugin edits not yet written into it - undo brings the track back with them`);
+      eventLogQueue.push({ level: 'warn', text: `[${old.key}] is gone from the code with plugin edits not yet written into it - undo brings the track back with them` });
     }
   }
 }
@@ -2071,8 +2084,8 @@ function mixMidiSwitchSaw(device, channel, num, value, kind) {
   // Every position seen once, in the order the sweep reached them.
   if (!sw.seen.some((x) => x.key === state.key)) {
     sw.seen.push({ ...state, device, channel });
-    eventLogQueue.push(`[midi] switch position ${sw.seen.length}: ${midiSay(channel, num, kind)}`
-      + (state.kind === 'cc' ? ` = ${state.raw}` : ''));
+    eventLogQueue.push({ level: 'prompt', step: 'fx-switch', text: `[midi] switch position ${sw.seen.length}: ${midiSay(channel, num, kind)}`
+      + (state.kind === 'cc' ? ` = ${state.raw}` : '') });
   }
   // The sweep ends when the hand stops, not when the count is reached: a switch flicked past the
   // far position and back would otherwise be learned from the overshoot.
@@ -2116,7 +2129,7 @@ function mixMidiSwitchFinish(reason = null) {
     if (targets.includes(target)) continue;
     if (!seen.some((x) => midiSame(m, x.device, x.channel, x.num, x.kind))) continue;
     delete settings.mixMidi[target];
-    eventLogQueue.push(`[midi] ${target} was on one of those positions - unbound`);
+    eventLogQueue.push({ level: 'warn', text: `[midi] ${target} was on one of those positions - unbound` });
   }
   const learned = targets.map((target, i) => {
     const at = seen[i];
@@ -2246,9 +2259,9 @@ function handleMixMidi(device, channel, num, value, kind) {
         .find(([, m]) => midiSame(m, device, channel, num, 'cc'));
       if (stuck && !midi14Warned.has(stuck[0])) {
         midi14Warned.add(stuck[0]);
-        eventLogQueue.push(`[midi] ${stuck[0]} is bound to ${midiSay(channel, num, 'cc')}, which is the FINE `
+        eventLogQueue.push({ level: 'warn', text: `[midi] ${stuck[0]} is bound to ${midiSay(channel, num, 'cc')}, which is the FINE `
           + `half of cc ${num - MIDI_14_LSB} on this control - that is why it jumps. Re-learn it: arm midi, `
-          + `alt+click ${stuck[0]}'s control to unbind, then click it and move the hardware again`);
+          + `alt+click ${stuck[0]}'s control to unbind, then click it and move the hardware again` });
       }
     }
   }
@@ -2277,9 +2290,9 @@ function handleMixMidi(device, channel, num, value, kind) {
       const now = Date.now();
       if (now - (mixMidiSaid.get(id) ?? 0) > 3000) {
         mixMidiSaid.set(id, now);
-        eventLogQueue.push(`[midi] ${midiSay(channel, num, kind)} already drives `
+        eventLogQueue.push({ level: 'prompt', step: 'midi-learn', text: `[midi] ${midiSay(channel, num, kind)} already drives `
           + `${taken.join(' and ')} - alt+click ${taken.length > 1 ? 'those controls' : 'that control'} `
-          + `to unbind ${taken.length > 1 ? 'them' : 'it'}, or use another control for ${target}`);
+          + `to unbind ${taken.length > 1 ? 'them' : 'it'}, or use another control for ${target}` });
       }
       return true;
     }
@@ -2327,8 +2340,8 @@ function mixMidiDrive(target, value) {
   if (!MIX_MIDI_TARGETS.has(target)) {
     if (!mixMidiLastErr.has(target)) {
       mixMidiLastErr.set(target, 'unknown target');
-      eventLogQueue.push(`[midi] "${target}" is not a control this version has - that binding is `
-        + 'being ignored. Re-learn it, or clear it from settings.json');
+      eventLogQueue.push({ level: 'warn', text: `[midi] "${target}" is not a control this version has - that binding is `
+        + 'being ignored. Re-learn it, or clear it from settings.json' });
     }
     return;
   }
@@ -2342,7 +2355,7 @@ function mixMidiDrive(target, value) {
     const said = err?.message ?? String(err);
     if (mixMidiLastErr.get(target) !== said) {
       mixMidiLastErr.set(target, said);
-      eventLogQueue.push(`[midi] ${target}: ${said}`);
+      eventLogQueue.push({ level: 'warn', text: `[midi] ${target}: ${said}` });
     }
   }
 }
@@ -2387,7 +2400,7 @@ function mixMidiApply(target, value) {
       // Stepping the chain list loads code off disk, so it is the one fx pad that is async.
       // Its own reporting: a rejection here must not reach the MIDI listener unhandled.
       mixFxStep(target === 'fxnext' ? 1 : -1)
-        .catch((err) => eventLogQueue.push(`[midi] ${target}: ${err?.message ?? err}`));
+        .catch((err) => eventLogQueue.push({ level: 'warn', text: `[midi] ${target}: ${err?.message ?? err}` }));
     }
     return;
   }
@@ -3160,7 +3173,7 @@ async function fxLoadChain(name) {
   // slot the chain loaded, which is the unit's output.
   const { code: hydrated, missing } = await blobs.hydrate(String(chain.code ?? ''));
   if (missing?.length) {
-    eventLogQueue.push(`[fx] chain "${name}": ${missing.length} pinned plugin state(s) are gone from the store - those plugins load at their defaults`);
+    eventLogQueue.push({ level: 'warn', text: `[fx] chain "${name}": ${missing.length} pinned plugin state(s) are gone from the store - those plugins load at their defaults` });
   }
   const code = chain.knobWet === false ? hydrated : `${hydrated}.wet(fx1)`;
   const sigs = { a: fxBuildSig('a', code), b: fxBuildSig('b', code) }; // both first - see above
@@ -3231,7 +3244,7 @@ function fxMirrorEdit(key) {
   clearTimeout(fxCaptureTimer);
   fxCaptureTimer = setTimeout(() => {
     fxCaptureTimer = null;
-    fxPinState(deck).catch((err) => eventLogQueue.push(`[fx] pinning the edit failed: ${err?.message ?? err}`));
+    fxPinState(deck).catch((err) => eventLogQueue.push({ level: 'error', text: `[fx] pinning the edit failed: ${err?.message ?? err}` }));
   }, 800);
   return true;
 }
@@ -3916,7 +3929,7 @@ function applyLinkSetting(enabled) {
     onError: (err) => {
       // eslint-disable-next-line no-console
       console.warn(`[poptart] link: ${err.message}`);
-      eventLogQueue.push(`[link] the session peer stopped (${err.message}) - switch Link off and on to rejoin`);
+      eventLogQueue.push({ level: 'warn', text: `[link] the session peer stopped (${err.message}) - switch Link off and on to rejoin` });
       linkHandle = null;
       linkState.peers = 0;
       linkNotify();
@@ -4534,7 +4547,7 @@ function wireEngine() {
   };
   // The wrapper's own warnings (a word given to a plugin parameter) go where pattern warnings go.
   mappedEngine.warn = (line) => {
-    eventLogQueue.push(line);
+    eventLogQueue.push({ level: 'warn', text: line });
     if (eventLogQueue.length > EVENT_LOG_MAX) eventLogQueue.splice(0, eventLogQueue.length - EVENT_LOG_MAX);
   };
   // ...and so do the engine's (a device named where it cannot go), as the browser engine's do.
@@ -4641,6 +4654,18 @@ function wireEngine() {
   engine.onMidiNoteIn = (trackId, note, vel, isOn) => handleMidiNoteIn(trackLabel(trackId), note, vel, isOn);
   // ...and the notes a pads() hit played on a track, the same way (see pattern-core's pads.mjs).
   patternCore.onPadPlayed((label, ev) => pushLiveEvent(label, liveEventOfPad(ev)));
+  // The lights of the controls bound to a controller's notes, sent back to that controller - on its
+  // own output, whatever the desk's talk-back is set to (see pattern-core's widget-lights.mjs).
+  // One for the server's life: it sends through whichever engine is up.
+  widgetLights ??= patternCore.createWidgetLights((device, list) => {
+    try { engine?.midiOutTo?.(device, list.map(([ch, num, vel]) => ['note', ch - 1, num, vel])); } catch { /* engine between restarts */ }
+  }, {
+    // A controller that takes exact colors is sent them in its own message (see controller-modes.mjs).
+    sendSysex: (device, bytes) => { try { engine?.midiSysexTo?.(device, bytes); } catch { /* engine between restarts */ } },
+    // The schedulers' clock, and how long after a note's time it is heard (see widget-lights.mjs).
+    now: () => engine?.getTime() ?? Date.now() / 1000,
+    latency: () => engine?.outputLatency?.() ?? 0,
+  });
   // Plugin-GUI knob gestures - what conf capture writes into the code.
   engine.onParamAutomated = (trackId, slot, name, index, value) => handleParamAutomated(trackLabel(trackId), slot, name, index, value);
   // Any edit inside a plugin's own window - what auto-pin captures back into the code.
@@ -4750,19 +4775,20 @@ async function init() {
   // The devices' ranges and curves, for values written in their units ("3x", "800hz").
   patternCore.registerDeviceParams(nativeDevices());
   // Sig#log() event lines go to the browser, not this terminal: the editor drains the queue on
-  // its existing 500ms poll (see POST /api/pluginEdits) and prints each line in the in-app
-  // console, which mirrors it to devtools. Livecoding happens in the browser, so that's where a
-  // debug line is actually read - and the server's stdout stays a log of the server.
+  // its existing 500ms poll (see POST /api/pluginEdits) and prints each line in the developer
+  // console (a plain string never reaches the status line - see client.js's logLine). Livecoding
+  // happens in the browser, so that's where a debug line is actually read - and the server's
+  // stdout stays a log of the server.
   patternCore.setEventLogger((line) => {
     eventLogQueue.push(line);
     if (eventLogQueue.length > EVENT_LOG_MAX) eventLogQueue.splice(0, eventLogQueue.length - EVENT_LOG_MAX);
   });
   // Userland warnings ride the same queue for the same reason: a pattern that asks for something
   // that no longer exists keeps playing (see pattern-core's "Warnings, not exceptions"), so the
-  // only way the player learns about it is a line in the console they're already watching.
+  // only way the player learns about it is a warning on the status line they're already watching.
   // A warning given while a block's builders run says where in the buffer (see eval-errors.mjs).
   patternCore.setPatternWarn((line, where) => {
-    eventLogQueue.push(where ? { text: patternCore.withPosition(line, where), where } : line);
+    eventLogQueue.push(where ? { level: 'warn', text: patternCore.withPosition(line, where), where } : { level: 'warn', text: line });
     if (eventLogQueue.length > EVENT_LOG_MAX) eventLogQueue.splice(0, eventLogQueue.length - EVENT_LOG_MAX);
   });
   installClipsResolver(); // how a clips() track reads its own row of the arrangement, from now on
@@ -4965,7 +4991,7 @@ function setgroove(shape, depth) {
 // all the same, so a pattern written in the browser opens and plays on the desktop with one line
 // in the console instead of an error.
 function samples(source, _prefix) {
-  eventLogQueue.push(`[samples] samples(${JSON.stringify(String(source ?? ''))}) reads packs in the browser build only - on the desktop a pack is a folder in the samples folder`);
+  eventLogQueue.push({ level: 'warn', text: `[samples] samples(${JSON.stringify(String(source ?? ''))}) reads packs in the browser build only - on the desktop a pack is a folder in the samples folder` });
 }
 
 // The builders the HOST provides (as opposed to pattern-core's), bound alongside BUILDER_NAMES in
@@ -8262,7 +8288,7 @@ const routes = {
           // make none is worth saying out loud rather than erroring: setup belongs at column 0 with
           // no label at all, and the buffer plays perfectly well either way.
           if (!isPattern && !setupValue && b.kind === 'anon') {
-            eventLogQueue.push(`[blocks] a $: block makes no sound (${b.code.trim().split('\n')[0].slice(0, 40)}) - $: is for a track you didn't name; setup needs no label at all`);
+            eventLogQueue.push({ level: 'warn', text: `[blocks] a $: block makes no sound (${b.code.trim().split('\n')[0].slice(0, 40)}) - $: is for a track you didn't name; setup needs no label at all` });
           }
           return { ...b, sig: value };
         } catch (err) {
@@ -8398,7 +8424,7 @@ const routes = {
       const spans = patternCore.arrangementSpans(clips);
       const labels = new Set(built.map((b) => b.label));
       for (const label of spans.keys()) {
-        if (!labels.has(label)) eventLogQueue.push(`[arrange] no block called ${JSON.stringify(label)} - its clips play nothing`);
+        if (!labels.has(label)) eventLogQueue.push({ level: 'warn', text: `[arrange] no block called ${JSON.stringify(label)} - its clips play nothing` });
       }
       const regions = arrangements.flatMap((a) => patternCore.arrangementLoops(a.clips, a.opts));
       const nowCycle = transport ? clockOf(deck).cycleAt(engine ? engine.getTime() : transport.getTime()) : 0;
@@ -8409,7 +8435,7 @@ const routes = {
       const loops = deckLoopsDefault(deck, deckLoopsOn[deck], regions, songEnd);
       if (loops !== deckLoopsOn[deck]) {
         deckLoopsOn[deck] = loops;
-        eventLogQueue.push(`[arrange] deck ${deck.toUpperCase()} is one loop over its whole length, so its regions stay armed - carve it into parts to play it through`);
+        eventLogQueue.push({ level: 'warn', text: `[arrange] deck ${deck.toUpperCase()} is one loop over its whole length, so its regions stay armed - carve it into parts to play it through` });
       }
       // The clock is a function of the regions alone - where the song ends is not part of where
       // the playhead is - so painting clips keeps it, and changed regions rebuild it in place.
@@ -8523,7 +8549,7 @@ const routes = {
     if (activeCue == null) {
       const cued = active.filter((b) => b.monitored).map((b) => b.label);
       if (cued.length) {
-        eventLogQueue.push(`[${cued.join(', ')}] M plays to the headphone cue, and no cue output is set in the audio settings - not heard`);
+        eventLogQueue.push({ level: 'warn', text: `[${cued.join(', ')}] M plays to the headphone cue, and no cue output is set in the audio settings - not heard` });
       }
     }
 
@@ -8596,7 +8622,7 @@ const routes = {
       // are held and never read (signal.mjs's samplerPending): the track plays its synth. Said
       // once per evaluation, since nothing else would.
       if (!b.sig.sampler && b.sig.samplerPending) {
-        eventLogQueue.push(`[${key}] ${Object.keys(b.sig.samplerPending).join('/')} set but nothing in the chain plays a sample - add .s("pack") (or .se()/.sr()/.sp())`);
+        eventLogQueue.push({ level: 'warn', text: `[${key}] ${Object.keys(b.sig.samplerPending).join('/')} set but nothing in the chain plays a sample - add .s("pack") (or .se()/.sr()/.sp())` });
       }
       mappedEngine.setChain(tid, [b.sig.instrument, ...b.sig.fxChain]);
       // With swap mode on, an incoming stem starts GATED OUT (fader 0) whenever the OTHER deck
@@ -8672,6 +8698,7 @@ const routes = {
     // use (a cc signal inside arithmetic), whose JS-side sampling needs the /poptart/midiIn
     // feed. Idempotent, so re-sending every eval is fine.
     if (patternCore.midiInUse()) engine.enableMidi();
+    syncControllerModes(); // a grid controller in its programmer mode while notes are bound to it
     // Same for osc(): the native path (setParamOSC) opens the input port itself; a Tier-1-only
     // osc signal needs the /poptart/oscIn feed. Idempotent too.
     if (patternCore.oscInUse()) engine.enableOsc();
@@ -8999,10 +9026,15 @@ const routes = {
   // Either wants MIDI input running.
   'POST /api/widgets/learn': async (body) => {
     if (body?.bind !== undefined) patternCore.bindWidget(body?.deck === 'b' ? 'b' : 'a', Number(body?.at), body.bind);
+    // { tracing }: a row being traced, lit in learn's color as its shape grows (see widget-lights.mjs).
+    if (body?.tracing !== undefined) patternCore.traceWidget(body?.deck === 'b' ? 'b' : 'a', Number(body?.at), !!body.tracing);
+    // { colors }: each bound control's track color, by where its call is - what its pads are lit in.
+    if (body?.colors !== undefined) patternCore.setWidgetColors(body?.deck === 'b' ? 'b' : 'a', body.colors);
     if (body?.on !== undefined) patternCore.setWidgetLearn(!!body.on);
     if (body?.on || body?.bind) {
       try { engine?.enableMidi(); } catch { /* no engine yet; the next evaluation asks again */ }
     }
+    if (body?.on !== undefined) syncControllerModes();
     return { status: 200, body: { ok: true } };
   },
 
@@ -9247,7 +9279,7 @@ const routes = {
   // Draining on read means a
   // slot the editor already wrote isn't written again; a slot edited since is still pending
   // capture and arrives on a later poll. `logs` rides along on the same drain - the .log() event
-  // lines fired since the last poll, in order, for the in-app console.
+  // lines fired since the last poll, in order, and the warnings and prompts for the status line.
   'POST /api/pluginEdits': async (body) => {
     // `flush: true` means the editor is about to write the buffer out somewhere it matters -
     // saving, exporting, copying a share link - so a plugin edit still held back gets captured
@@ -11449,6 +11481,8 @@ function shutdown(reason) {
   // eslint-disable-next-line no-console
   console.log(`[poptart] ${reason} - stopping the engine`);
   setTimeout(() => process.exit(0), 8000).unref();
+  // A grid controller left in its programmer mode cannot reach its own settings: switched back first.
+  try { controllerModes?.release(); } catch { /* best effort */ }
   Promise.resolve(engine?.stop()).finally(() => process.exit(0));
 }
 process.on('SIGINT', () => shutdown('interrupted'));
@@ -11474,7 +11508,7 @@ for (const [event, label] of [['uncaughtException', 'uncaught error'], ['unhandl
     const detail = err?.stack ?? String(err);
     // eslint-disable-next-line no-console
     console.error(`[poptart] ${label} (the server is staying up):\n${detail}`);
-    eventLogQueue.push(`${label}: ${err?.message ?? String(err)} - see the terminal for the full trace`);
+    eventLogQueue.push({ level: 'error', text: `${label}: ${err?.message ?? String(err)} - see the terminal for the full trace` });
     if (eventLogQueue.length > EVENT_LOG_MAX) eventLogQueue.splice(0, eventLogQueue.length - EVENT_LOG_MAX);
   });
 }

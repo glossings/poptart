@@ -184,7 +184,7 @@ test('a rename that also changed the body, or two blocks that could be it, is le
   h.followTrackRenames('a', [{ key: 'bass', body: 'x' }], false);
   h.followTrackRenames('a', [{ key: 'sub', body: 'y' }], false);
   assert.deepEqual(h.deps.rekeyed, []);
-  assert.match(h.deps.eventLogQueue.join('\n'), /\[bass\] is gone from the code with plugin edits not yet written/);
+  assert.match(h.deps.eventLogQueue.map((l) => l.text ?? l).join('\n'), /\[bass\] is gone from the code with plugin edits not yet written/);
 
   const two = harness({ dirty: [] });
   two.deps.trackIds.set('bass', '#1');

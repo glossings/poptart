@@ -54,6 +54,9 @@ export function createWebMidi({
   let clockTimer = null;
   let wanted = readPref(prefs);
   let feedbackOut = null;       // the MIDIOutput the DJ desk's lamps and meters go to
+  let sysexAccess = null;       // access that may send system-exclusive messages, once asked for
+  let sysexPending = null;
+  const outputsChanged = new Set();
 
   const available = typeof requestAccess === 'function';
 
@@ -69,6 +72,7 @@ export function createWebMidi({
         access.onstatechange = (e) => {
           if (e.port?.type === 'input' && e.port.state === 'connected') listen(e.port);
           if (e.port?.type === 'output' && wanted && !clockOut) pointClock(wanted);
+          if (e.port?.type === 'output' && e.port.state === 'connected') for (const fn of outputsChanged) fn();
         };
         if (wanted) pointClock(wanted);
         return access;
@@ -211,6 +215,61 @@ export function createWebMidi({
     }
   }
 
+  /**
+   * Messages to the output of the device whose INPUT is named `inputName`, now: `[[kind, channel
+   * (0-15), num, value (0-127)], ...]` as feedback takes them. Its own output, apart from the desk's
+   * talk-back - what the controls drawn in the code light on the controller they are bound to (see
+   * pattern-core's widget-lights.mjs). Nothing without MIDI access or an output of that device.
+   */
+  function sendTo(inputName, messages) {
+    if (!access || !messages?.length) return;
+    const out = outputFor(inputName);
+    if (!out) return;
+    for (const [kind, channel, num, value] of messages) {
+      const status = (kind === 'cc' ? 0xb0 : 0x90) | (channel & 0x0f);
+      try { out.send([status, num & 0x7f, Math.max(0, Math.min(127, Math.round(value)))]); } catch { return; }
+    }
+  }
+
+  // The output of an input's device: the input's own port (the same id or name), or else one of the
+  // same maker whose name is the input's with "in" and "out" set aside.
+  function outputFor(inputName) {
+    const outs = [...access.outputs.values()].filter((p) => p.state !== 'disconnected');
+    const name = String(inputName ?? '');
+    const input = [...access.inputs.values()].find((p) => p.name === name);
+    const bare = (n) => String(n ?? '').toLowerCase().replace(/\b(in|out|input|output)\b/g, ' ').replace(/\s+/g, ' ').trim();
+    return outs.find((p) => p.name === name)
+      ?? outs.find((p) => bare(p.name) === bare(name) && (!input || (p.manufacturer ?? '') === (input.manufacturer ?? '')))
+      ?? null;
+  }
+
+  /**
+   * A system-exclusive message - `bytes`, F0 to F7 - to the output of this exact name. The browser
+   * asks for leave to send these apart from plain MIDI (its own prompt), so it is asked for here, the
+   * first time one is sent; refused, this throws, saying so.
+   */
+  async function sendSysex(name, bytes) {
+    if (!sysexAccess) {
+      if (!available) throw new Error('this browser has no MIDI');
+      sysexPending ??= Promise.resolve(requestAccess({ sysex: true })).then((a) => { sysexAccess = a; return a; }, (err) => {
+        sysexPending = null;
+        throw new Error(`the browser would not allow it to send controller setup messages (sysex) - ${err?.message ?? err}`);
+      });
+      await sysexPending;
+    }
+    // The output of this exact name, or else the one belonging to the input of this name.
+    const outs = [...sysexAccess.outputs.values()].filter((p) => p.state !== 'disconnected');
+    const exact = outs.find((p) => p.name === name);
+    const out = exact ?? (access ? outputFor(name) : null);
+    (out && outs.find((p) => p.id === out.id || p.name === out.name))?.send(bytes);
+  }
+
+  /** `fn()` when an output is connected - a controller plugged in. Returns the unsubscribe. */
+  function onOutputsChanged(fn) {
+    outputsChanged.add(fn);
+    return () => outputsChanged.delete(fn);
+  }
+
   /** Points clock out at a destination by a fragment of its name, or turns it off. */
   async function setClock(fragment) {
     const want = fragment ? String(fragment).trim() : null;
@@ -251,6 +310,9 @@ export function createWebMidi({
     clockState,
     setFeedback,
     feedback,
+    sendTo,
+    sendSysex,
+    onOutputsChanged,
     /** Whether a clock is wanted from a previous visit - the host asks for access at boot then. */
     get clockWanted() { return !!wanted; },
     dispose() { stopClock(); },

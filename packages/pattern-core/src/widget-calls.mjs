@@ -14,7 +14,7 @@
 // The curve a knob() or slider() turns on, shared with the editor that draws it.
 export { CURVES, positionOnCurve, valueOnCurve } from './curves.mjs';
 // A MIDI controller moving the controls, and learning which one does: the editor drives them.
-export { HARDWARE_KINDS, HARDWARE_OPTIONS, BINDING_KEYS, HARDWARE_RELEASE_MS, hardwareBinding, hardwareMatches, driveHardware, learnHardware, withBinding } from './widget-hardware.mjs';
+export { HARDWARE_KINDS, HARDWARE_OPTIONS, BINDING_KEYS, HARDWARE_RELEASE_MS, GRID_KINDS, MIDI_OPTION, MIDI_KEYED, MIDI_KEYS, OLD_BINDING_KEYS, bindingOptions, midiObjectText, hardwareBinding, hardwareMatches, gridNumber, gridItem, driveHardware, learnHardware, traceHardware, withBinding } from './widget-hardware.mjs';
 // acid()'s row and the randomize that throws it, which the editor runs with the same code.
 export { ACID_KNOBS, ACID_DEFAULT_STEPS, acidLoop, setAcidLoop, acidKnob, throwAcidRow, newAcidSeed, parseAcidRow, acidNotes, mutateAcidRow, setAcidStep, acidToken } from './acid.mjs';
 
@@ -738,9 +738,28 @@ export function positionalArgs(kind, args) {
   return o < 0 ? args : args.filter((_, i) => i !== o);
 }
 
-/** The number an options object's text gives `key` (`{ size: 48 }` -> 48), or null. */
+/**
+ * An options object's text with its strings, comments and everything nested in it blanked out,
+ * keeping its length: only its own keys are left to find. The `width` of `{ midi: { width: 8 } }`
+ * is the binding's, not the drawn width.
+ */
+export function optionsMask(text) {
+  const masked = maskCode(String(text ?? '')).masked;
+  let depth = 0;
+  let out = '';
+  for (const ch of masked) {
+    const opens = ch === '{' || ch === '[' || ch === '(';
+    const closes = ch === '}' || ch === ']' || ch === ')';
+    if (closes) depth--;
+    out += depth > 1 ? ' ' : ch;
+    if (opens) depth++;
+  }
+  return out;
+}
+
+/** The number an options object's text gives `key` (`{ size: 48 }` -> 48), or null. Its own keys only. */
 export function optionNumber(text, key) {
-  const m = new RegExp(`(?:^|[{,\\s])${key}\\s*:\\s*([-+]?(?:\\d+\\.?\\d*|\\.\\d+))`).exec(maskCode(String(text ?? '')).masked);
+  const m = new RegExp(`(?:^|[{,\\s])${key}\\s*:\\s*([-+]?(?:\\d+\\.?\\d*|\\.\\d+))`).exec(optionsMask(text));
   if (!m) return null;
   const v = Number(m[1]);
   return Number.isFinite(v) ? v : null;
@@ -757,7 +776,7 @@ export function optionEdit(kind, parsed, key, value) {
   const o = optionsIndex(kind, parsed.args);
   if (o >= 0) {
     const arg = parsed.args[o];
-    const { masked } = maskCode(arg.text);
+    const masked = optionsMask(arg.text);
     const m = new RegExp(`((?:^|[{,\\s])${key}\\s*:\\s*)([-+]?(?:\\d+\\.?\\d*|\\.\\d+))`).exec(masked);
     if (m) {
       const from = arg.from + m.index + m[1].length;
@@ -789,7 +808,7 @@ export function optionDrop(kind, parsed, key) {
   const o = optionsIndex(kind, parsed.args);
   if (o < 0) return null;
   const arg = parsed.args[o];
-  const { masked } = maskCode(arg.text);
+  const masked = optionsMask(arg.text);
   const m = new RegExp(`(^|[{,\\s])(${key}\\s*:\\s*[-+]?(?:\\d+\\.?\\d*|\\.\\d+))`).exec(masked);
   if (!m) return null;
   let from = m.index + m[1].length;
@@ -819,7 +838,7 @@ export function mutateWritten(kind, parsed) {
   }
   const o = optionsIndex(kind, parsed.args);
   const text = o >= 0 ? parsed.args[o].text : null;
-  if (!text || !new RegExp(`(?:^|[{,\\s])${MUTATE_OPTION}\\s*:`).test(maskCode(text).masked)) return { value: null };
+  if (!text || !new RegExp(`(?:^|[{,\\s])${MUTATE_OPTION}\\s*:`).test(optionsMask(text))) return { value: null };
   const v = optionNumber(text, MUTATE_OPTION);
   return v === null ? { driven: true } : { value: v };
 }

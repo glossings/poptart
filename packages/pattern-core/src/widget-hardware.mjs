@@ -31,20 +31,108 @@ const PICKUP_NEAR = 0.02;
 const XY_TOGETHER_MS = 150;
 
 /** The controls hardware can move. */
-export const HARDWARE_KINDS = Object.freeze(['slider', 'knob', 'toggle', 'button', 'xy', 'pads']);
+export const HARDWARE_KINDS = Object.freeze(['slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'matrix', 'sliders']);
 
-/** The options that say what moves a control - what a learn replaces in the call. */
-export const BINDING_KEYS = Object.freeze(['cc', 'note', 'channel']);
+/**
+ * The rows of cells a controller's grid moves, item by item: steps() and matrix() cells by notes,
+ * sliders() bars by CCs. Item k - a step, a matrix cell in reading order, a bar - is number
+ * `first + (k % width) + floor(k / width) * row` (see gridNumber).
+ */
+export const GRID_KINDS = Object.freeze(['steps', 'matrix', 'sliders']);
 
-/** The hardware options each control reads. */
-export const HARDWARE_OPTIONS = Object.freeze({
+/**
+ * The option every control's binding is written under - `knob(0.5, { midi: { cc: 74 } })`,
+ * `steps("x . x .", { midi: { note: 36, width: 4 } })` - apart from how the control is drawn
+ * (`{ size }`, `{ width, height }`). Learn writes this object whole, and the editor folds it.
+ */
+export const MIDI_OPTION = 'midi';
+export const MIDI_KEYED = Object.freeze(new Set(HARDWARE_KINDS));
+
+/** The keys of a `{ midi }` object, by kind. */
+export const MIDI_KEYS = Object.freeze({
   slider: ['cc', 'channel', 'pickup'],
   knob: ['cc', 'channel', 'pickup'],
   xy: ['cc', 'channel', 'pickup'],
   toggle: ['note', 'cc', 'channel'],
   button: ['note', 'cc', 'channel'],
   pads: ['note', 'channel'],
+  steps: ['note', 'width', 'row', 'channel'],
+  matrix: ['note', 'width', 'row', 'channel'],
+  sliders: ['cc', 'width', 'row', 'channel', 'pickup'],
 });
+
+/** The options a learn replaces in a call: its `{ midi }` object. */
+export const BINDING_KEYS = Object.freeze([MIDI_OPTION]);
+
+/**
+ * The keys a binding used to be written with, straight in the options object. Said once, pointing
+ * at `{ midi }`, rather than read.
+ */
+export const OLD_BINDING_KEYS = Object.freeze(['cc', 'note', 'channel', 'pickup']);
+
+/** Where a control's binding is written in its options: its `{ midi }` object. */
+export function bindingOptions(kind, opts) {
+  if (!opts || typeof opts !== 'object') return null;
+  return MIDI_KEYED.has(kind) ? opts[MIDI_OPTION] ?? null : opts;
+}
+
+/** A binding as the text of a `{ midi }` object: `{ note: 81, width: 8, row: -10 }`. */
+export function midiObjectText(opts) {
+  return `{ ${Object.entries(opts).map(([k, v]) => `${k}: ${optionText(v)}`).join(', ')} }`;
+}
+
+/** The hardware options each control reads: its `{ midi }` object. */
+export const HARDWARE_OPTIONS = Object.freeze(Object.fromEntries(HARDWARE_KINDS.map((k) => [k, [MIDI_OPTION]])));
+
+const isGrid = (kind) => GRID_KINDS.includes(kind);
+
+/** The number item `k` of a grid binding answers to (see GRID_KINDS). */
+export function gridNumber(bind, k) {
+  return bind.first + (k % bind.across) + Math.floor(k / bind.across) * bind.row;
+}
+
+/** Which item of a grid binding `num` is, or -1: the first of its `count` items with that number. */
+export function gridItem(bind, num, count = bind.count) {
+  if (!midiNumber(num)) return -1; // an item numbered past 0 to 127 has no number
+  for (let k = 0; k < count; k++) if (gridNumber(bind, k) === num) return k;
+  return -1;
+}
+
+// A grid binding: `{ grid: true, type, first, across, row, count, channel, pickup }`, with `note` or
+// `cc` holding the first number as well, as the other kinds' bindings do.
+function gridBinding(kind, o, { num, warn, count }) {
+  const type = kind === 'sliders' ? 'cc' : 'note';
+  const n = Math.max(1, Number(count) || 1);
+  const first = num(o[type]);
+  if (!midiNumber(first)) {
+    warn(`[widgets] ${kind}({ midi: { ${type} } }) is a number from 0 to 127 - { midi: { ${type}: 36 } }`);
+    return null;
+  }
+  const b = { grid: true, type, first, across: n, row: null, count: n, channel: null, pickup: false, note: null, cc: null };
+  if (type === 'cc') b.cc = [first];
+  else b.note = first;
+  if (o.width != null) {
+    const a = num(o.width);
+    if (Number.isInteger(a) && a >= 1) b.across = a;
+    else warn(`[widgets] ${kind}({ midi: { width } }) is a whole number from 1: how many of its ${type === 'cc' ? 'bars' : 'cells'} one row of the controller holds`);
+  }
+  b.row = b.across;
+  if (o.row != null) {
+    const r = num(o.row);
+    if (Number.isInteger(r)) b.row = r;
+    else warn(`[widgets] ${kind}({ midi: { row } }) is a whole number: how far the numbers move from one row to the next`);
+  }
+  if (o.channel != null) {
+    const ch = num(o.channel);
+    if (Number.isInteger(ch) && ch >= 1 && ch <= 16) b.channel = ch;
+    else warn(`[widgets] ${kind}({ midi: { channel } }) is from 1 to 16`);
+  }
+  if (o.pickup != null && type === 'cc') b.pickup = !!o.pickup;
+  const out = [];
+  for (let k = 0; k < n; k++) if (!midiNumber(gridNumber(b, k))) out.push(k);
+  if (out.length) warn(`[widgets] ${kind}({ midi: { ${type}: ${first} } }) puts ${out.length === 1 ? `item ${out[0]}` : `${out.length} of its items`} past 0 to 127 - ${out.length === 1 ? 'it has' : 'they have'} no ${type}`);
+  return b;
+}
 
 const isGate = (kind) => kind === 'toggle' || kind === 'button' || kind === 'pads';
 const midiNumber = (v) => Number.isInteger(v) && v >= 0 && v <= 127;
@@ -54,9 +142,27 @@ const midiNumber = (v) => Number.isInteger(v) && v >= 0 && v <= 127;
  * pickup }`, or null when it names no hardware. `o` is the options object as evaluated, `num(x)` a
  * value as a plain number (NaN when it is none), `warn(text)` says what is wrong with one - it is
  * left out and the rest still bind. Pads take `count` as well: their notes are `note` up, one a pad.
+ * steps(), matrix() and sliders() take it too: how many items the grid has; their `o` is their
+ * `{ midi }` object (see bindingOptions and gridBinding).
  */
 export function hardwareBinding(kind, o, { num = Number, warn = () => {}, count = null } = {}) {
-  if (!o || !HARDWARE_OPTIONS[kind] || (o.cc == null && o.note == null)) return null;
+  if (!MIDI_KEYS[kind] || o == null) return null;
+  const example = MIDI_KEYS[kind][0] === 'cc' ? 'cc: 74' : 'note: 36';
+  if (typeof o !== 'object' || Array.isArray(o)) {
+    warn(`[widgets] ${kind}({ midi }) is an object, like { midi: { ${example} } }`);
+    return null;
+  }
+  for (const k of Object.keys(o)) {
+    if (!MIDI_KEYS[kind].includes(k)) warn(`[widgets] ${kind}({ midi }) has no ${JSON.stringify(k)} (it has ${MIDI_KEYS[kind].join(', ')})`);
+  }
+  if (o.cc == null && o.note == null) {
+    if (Object.keys(o).length) warn(`[widgets] ${kind}({ midi }) says nothing to follow - like { midi: { ${example} } }`);
+    return null;
+  }
+  if (isGrid(kind)) {
+    const g = gridBinding(kind, o, { num, warn, count });
+    return g && { ...g, kind };
+  }
   const b = { cc: null, note: null, channel: null, pickup: false };
   if (kind === 'pads') b.count = Math.max(1, Number(count) || 1);
   if (o.cc != null) {
@@ -65,27 +171,27 @@ export function hardwareBinding(kind, o, { num = Number, warn = () => {}, count 
     if (list.length === want && list.every(midiNumber)) b.cc = list;
     else {
       warn(kind === 'xy'
-        ? `[widgets] xy({ cc }) is two numbers from 0 to 127, x then y - { cc: [12, 13] }`
-        : `[widgets] ${kind}({ cc }) is a number from 0 to 127 - { cc: 74 }`);
+        ? `[widgets] xy({ midi: { cc } }) is two numbers from 0 to 127, x then y - { midi: { cc: [12, 13] } }`
+        : `[widgets] ${kind}({ midi: { cc } }) is a number from 0 to 127 - { midi: { cc: 74 } }`);
     }
   }
   if (o.note != null) {
     const n = num(o.note);
-    if (!isGate(kind)) warn(`[widgets] ${kind}({ note }) is for a button, a toggle or pads - a ${kind} takes { cc }`);
-    else if (kind === 'pads' && midiNumber(n) && n + b.count - 1 > 127) warn(`[widgets] pads({ note: ${n} }) runs past note 127 with ${b.count} pads - the pads past it have no note`);
+    if (!isGate(kind)) warn(`[widgets] ${kind}({ midi: { note } }) is for a button, a toggle or pads - a ${kind} takes { cc }`);
+    else if (kind === 'pads' && midiNumber(n) && n + b.count - 1 > 127) warn(`[widgets] pads({ midi: { note: ${n} } }) runs past note 127 with ${b.count} pads - the pads past it have no note`);
     else if (midiNumber(n)) b.note = n;
-    else warn(`[widgets] ${kind}({ note }) is a number from 0 to 127 - { note: 36 }`);
+    else warn(`[widgets] ${kind}({ midi: { note } }) is a number from 0 to 127 - { midi: { note: 36 } }`);
   }
   if (o.channel != null) {
     const ch = num(o.channel);
     if (Number.isInteger(ch) && ch >= 1 && ch <= 16) b.channel = ch;
-    else warn(`[widgets] ${kind}({ channel }) is from 1 to 16`);
+    else warn(`[widgets] ${kind}({ midi: { channel } }) is from 1 to 16`);
   }
   if (o.pickup != null) {
-    if (isGate(kind)) warn(`[widgets] ${kind}({ pickup }) is for a knob, a slider or a pad`);
+    if (isGate(kind)) warn(`[widgets] ${kind}({ midi: { pickup } }) is for a knob, a slider or a pad`);
     else b.pickup = !!o.pickup;
   }
-  return b.cc || b.note != null ? b : null;
+  return b.cc || b.note != null ? { ...b, kind } : null;
 }
 
 /**
@@ -95,6 +201,7 @@ export function hardwareBinding(kind, o, { num = Number, warn = () => {}, count 
 export function hardwareMatches(bind, msg) {
   if (!bind || !msg) return false;
   if (bind.channel && bind.channel !== msg.channel) return false;
+  if (bind.grid) return msg.type === bind.type && gridItem(bind, msg.num) >= 0;
   if (msg.type === 'note') {
     if (bind.note == null) return false;
     return bind.count ? msg.num >= bind.note && msg.num < bind.note + bind.count : bind.note === msg.num;
@@ -110,7 +217,7 @@ export function hardwareMatches(bind, msg) {
  *   controls()          every control with a binding: `[{ key, kind, bind }]`
  *   position(key, axis) where the control is now, 0 to 1 along its range (its curve's position)
  *   move(key, axis, p)  set one axis to position p, written and heard as a drag is
- *   flip(key)           a toggle's click
+ *   flip(key, item)     a toggle's click; a steps() or matrix() cell's, `item` in reading order
  *   press(key)          a button going down, or a knob taken hold of
  *   release(key)        the hand letting go - a button coming up, a knob gone quiet
  *   light(key, pad, on) one of pads()' pads lit while its key is down (the host plays the hit)
@@ -122,7 +229,7 @@ export function driveHardware(hand, { setTimer = setTimeout, clearTimer = clearT
 
   const stateOf = (key) => {
     let s = states.get(key);
-    if (!s) states.set(key, (s = { grabbed: false, timer: null, down: false, caught: [], lastP: [], setP: [] }));
+    if (!s) states.set(key, (s = { grabbed: false, timer: null, down: false, caught: [], lastP: [], setP: [], held: new Set() }));
     return s;
   };
 
@@ -180,6 +287,24 @@ export function driveHardware(hand, { setTimer = setTimeout, clearTimer = clearT
     for (const { key, kind, bind } of hand.controls()) {
       if (!hardwareMatches(bind, msg)) continue;
       const s = stateOf(key);
+      // A cell: its pad pressed is a click on it. A bar: its knob moves it as a knob moves a knob.
+      if (bind.grid) {
+        const item = gridItem(bind, msg.num);
+        if (bind.type === 'note') {
+          // A press is a pad going down: a note-on for one already down (sent again, or on a second
+          // port of the same controller) is not another click, and a release clicks nothing.
+          if (msg.value > 0 && !s.held.has(item)) hand.flip(key, item);
+          if (msg.value > 0) s.held.add(item);
+          else s.held.delete(item);
+          continue;
+        }
+        const p = Math.min(1, Math.max(0, msg.value));
+        if (bind.pickup && !pickedUp(key, s, item, p)) continue;
+        turned(key, s);
+        hand.move(key, item, p);
+        s.setP[item] = hand.position(key, item);
+        continue;
+      }
       // Pads: the host has played the hit already (see widget-midi.mjs); the hand lights the pad.
       if (kind === 'pads') {
         hand.light?.(key, msg.num - bind.note, msg.value > 0);
@@ -240,11 +365,12 @@ export function learnHardware(kind, { step = () => {}, done, setTimer = setTimeo
 
   const withChannel = (opts, ch) => (ch === 1 ? opts : { ...opts, channel: ch });
 
+  let device = null; // the device the learned control is on: where its lights go back to
   const finish = (opts, label) => {
     if (finished) return;
     finished = true;
     stop();
-    done(opts, label);
+    done(opts, label, device);
   };
 
   function settled() {
@@ -301,6 +427,7 @@ export function learnHardware(kind, { step = () => {}, done, setTimer = setTimeo
     if (msg.type === 'cc' && isGate(kind) && msg.value <= 0 && candidate?.num !== msg.num) return;
     if (!burst.some((m) => m.msg.type === msg.type && m.msg.num === msg.num && m.msg.channel === msg.channel)) burst.push({ msg, at: t });
     candidate = msg;
+    device = msg.device ?? device;
     if (timer != null) clearTimer(timer);
     timer = setTimer(settled, MIDI_LEARN_SETTLE_MS);
   }
@@ -313,8 +440,126 @@ export function learnHardware(kind, { step = () => {}, done, setTimer = setTimeo
   return { midi, stop: () => { finished = true; stop(); } };
 }
 
+/**
+ * Learn by tracing, for a grid of `count` items (see GRID_KINDS): the first pad pressed is item 0,
+ * the second the last of the first row, the third the last item of all - the far corner. Each
+ * press writes what it has learned so far at once (`write(opts, label)`), and what is not pressed
+ * yet keeps its default: one press is a row of consecutive numbers, two are rows that carry
+ * straight on (`write(opts, label, device)`, the device the first press came from). `say(text)` asks for the next press or says what did not fit; a press that does
+ * not fit keeps what was written, and the press after it starts the trace again. `done()` once
+ * every item has its number.
+ *
+ * A row runs left to right in rising numbers: a second press lower than the first is not a row
+ * this reads. Rows may run either way - up the controller or down it (a negative `row`) - but not
+ * into each other.
+ *
+ * Pads are pressed, so they count at once. A knob is a press once the hand has been still for the
+ * settle window - the last one turned, the fine half of a high-resolution pair passed over - as
+ * every learn reads one (see learnHardware).
+ */
+export function traceHardware(kind, count, { say = () => {}, write, done = () => {}, setTimer = setTimeout, clearTimer = clearTimeout, now = () => Date.now() } = {}) {
+  const type = kind === 'sliders' ? 'cc' : 'note';
+  const n = Math.max(1, Number(count) || 1);
+  const what = type === 'cc' ? (n === 1 ? 'bar' : 'bars') : (n === 1 ? 'cell' : 'cells');
+  const press = type === 'cc' ? 'turn' : 'press';
+  const thing = type === 'cc' ? 'knob' : 'pad';
+  const coarseSeen = new Map();
+  let candidate = null;
+  let timer = null;
+  let first = null; // { num, channel, device }
+  let second = null;
+  let finished = false;
+  const down = new Set(); // "channel|num" of the pads down now: a press is one going down
+
+  const optsOf = (across = n, row = across) => {
+    const o = { [type]: first.num };
+    if (across !== n) o.width = across;
+    if (row !== across) o.row = row;
+    if (first.channel !== 1) o.channel = first.channel;
+    return o;
+  };
+  const again = (why) => {
+    first = null;
+    second = null;
+    say(`${why} - ${press} the first ${thing} again`);
+  };
+
+  function pressed(num, channel, device = null) {
+    if (!first) {
+      first = { num, channel, device };
+      write(optsOf(), `${type} ${num}`, device);
+      if (n === 1) return finish();
+      say(`${press} the last ${thing} of the first row`);
+      return;
+    }
+    if (!second) {
+      // The same pad again is a row of one: a column.
+      if (num < first.num) return again(`${type} ${num} is before ${first.num}: a row runs left to right in rising numbers`);
+      const across = num - first.num + 1;
+      if (across > n) return again(`a row of ${across} is more than the ${n} ${what}`);
+      if (n % across) return again(`${n} ${what} do not make whole rows of ${across}`);
+      second = num;
+      write(optsOf(across), `${type} ${first.num} to ${num}`, first.device);
+      if (across === n) return finish();
+      say(`${press} the last ${thing} (the far corner)`);
+      return;
+    }
+    const across = second - first.num + 1;
+    const rows = n / across;
+    const d = num - second;
+    if (d % (rows - 1)) return again(`${rows} rows from ${second} do not end on ${num}`);
+    const row = d / (rows - 1);
+    if (Math.abs(row) < across) return again(`rows ${row} apart would overlap rows of ${across}`);
+    write(optsOf(across, row), `${type} ${first.num}, ${across} a row, rows ${row} apart`, first.device);
+    finish();
+  }
+
+  function finish() {
+    finished = true;
+    if (timer != null) clearTimer(timer);
+    timer = null;
+    done();
+  }
+
+  function midi(msg) {
+    if (finished || !msg || msg.type !== type) return;
+    if (type === 'note') {
+      // Only a pad going down is a press: a note-on for one already down (sent again while it is
+      // held, or on a second port of the same controller) is not, nor is its release.
+      const pad = `${msg.channel}|${msg.num}`;
+      if (msg.value > 0) {
+        if (down.has(pad)) return;
+        down.add(pad);
+        pressed(msg.num, msg.channel, msg.device ?? null);
+      } else down.delete(pad);
+      return;
+    }
+    const t = now();
+    const key = (cc) => `${msg.device ?? ''}|${msg.channel}|${cc}`;
+    if (msg.num < 32) coarseSeen.set(key(msg.num), t);
+    else if (msg.num < 64 && t - (coarseSeen.get(key(msg.num - 32)) ?? -Infinity) <= FINE_HALF_MS) return;
+    candidate = msg;
+    if (timer != null) clearTimer(timer);
+    timer = setTimer(() => {
+      timer = null;
+      const got = candidate;
+      candidate = null;
+      if (got && !finished) pressed(got.num, got.channel, got.device ?? null);
+    }, MIDI_LEARN_SETTLE_MS);
+  }
+
+  return {
+    midi,
+    stop() {
+      finished = true;
+      if (timer != null) clearTimer(timer);
+      timer = null;
+    },
+  };
+}
+
 // An option's value as written: a list, a string, or anything up to , } or space.
-const OPTION_VALUE = String.raw`(?:\[[^\]]*\]|'[^']*'|"[^"]*"|[^,}\s]+)`;
+const OPTION_VALUE = String.raw`(?:\{[^}]*\}|\[[^\]]*\]|'[^']*'|"[^"]*"|[^,}\s]+)`;
 
 /** A learned option's value as code text: `12`, `[12, 13]`. */
 const optionText = (v) => (Array.isArray(v) ? `[${v.join(', ')}]` : String(v));
@@ -323,9 +568,9 @@ const optionText = (v) => (Array.isArray(v) ? `[${v.join(', ')}]` : String(v));
  * The options object `objText` (`{ size: 40, cc: 3 }`) with the binding `opts` written in: every
  * BINDING_KEYS key it had taken out, then `opts`' keys added, the rest as written.
  */
-export function withBinding(objText, opts) {
+export function withBinding(objText, opts, keys = BINDING_KEYS) {
   let text = String(objText ?? '{}').trim();
-  for (const k of BINDING_KEYS) {
+  for (const k of keys) {
     text = text.replace(new RegExp(String.raw`([{,])\s*${k}\s*:\s*${OPTION_VALUE}\s*(,?)`), (_m, lead, comma) => (lead === '{' ? '{' : comma ? ',' : ''));
   }
   const inner = text.replace(/^\{/, '').replace(/\}$/, '').trim().replace(/,\s*$/, '').replace(/^,\s*/, '');

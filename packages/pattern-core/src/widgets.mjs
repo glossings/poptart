@@ -21,9 +21,10 @@ import { Sig, mini, channelAt, soundingEnd, timeShift, warnPattern, noteLiveRead
 import { CURVES } from './curves.mjs';
 import { songSteps } from './arrange.mjs';
 import { notePress, forgetPresses } from './triggers.mjs';
-import { HARDWARE_OPTIONS, hardwareBinding } from './widget-hardware.mjs';
+import { HARDWARE_OPTIONS, OLD_BINDING_KEYS, MIDI_OPTION, hardwareBinding, bindingOptions } from './widget-hardware.mjs';
 import { setWidgetBindings } from './widget-midi.mjs';
 import { configurePads, forgetPads, isPads, padHit, padSteps } from './pads.mjs';
+import { rowProbed } from './row-probe.mjs';
 import { ACID_DEFAULT_STEPS, ACID_ACCENT_VEL, ACID_PLAIN_VEL, throwAcidRow, newAcidSeed, parseAcidRow, acidNotes, acidLoop } from './acid.mjs';
 import {
   INPUT_WIDGETS, DISPLAY_WIDGETS, AUDIO_DISPLAYS, INPUT_SIZES, DISPLAY_SIZES, WIDGET_BOXES,
@@ -159,6 +160,31 @@ export function setWidgetValue(deck, at, value, lit = undefined, agoSec = 0) {
   if (!Number.isFinite(v)) return false;
   values.set(key, v);
   return true;
+}
+
+/**
+ * Where each cell of the steps() or matrix() at `at` on `deck` is written in the document, as the
+ * spans its steps carry: `[[from, to, item], ...]`, `item` in reading order (a matrix's rows in
+ * turn). Empty when the call's text has no place there (a row written as a count, not yet written out).
+ */
+export function rowCellSpans(deck, at) {
+  const key = keyOf(deck === 'b' ? 'b' : 'a', Number(at));
+  const value = values.get(key);
+  const lit = lits.get(key);
+  const out = [];
+  const add = (text, base, k0) => {
+    if (!(base >= 0)) return;
+    parseCells(String(text ?? '')).forEach((c, i) => out.push([base + c.from, base + c.to, k0 + i]));
+  };
+  if (typeof value === 'string') add(value, lit, 0);
+  else if (value && typeof value === 'object' && !Array.isArray(value)) {
+    let k = 0;
+    for (const [row, text] of Object.entries(value)) {
+      add(text, lit?.[row], k);
+      k += parseCells(String(text ?? '')).length;
+    }
+  }
+  return out;
 }
 
 /** A widget's current value, or undefined. For the host's reports and for tests. */
@@ -324,7 +350,7 @@ const litOf = (key) => lits.get(key) ?? -1;
 export function _input(loc, kind, ...all) {
   const where = locOf(loc);
   const { args, opts } = splitArgs(kind, all);
-  if (where) where.opts = inputOpts(kind, opts, where.at, kind === 'pads' ? padsCount(args[0]) : null);
+  if (where) where.opts = inputOpts(kind, opts, where.at, itemCount(kind, args));
   switch (kind) {
     case 'slider': return rangedWidget('slider', where, args);
     case 'knob': return rangedWidget('knob', where, args);
@@ -388,6 +414,11 @@ function inputOpts(kind, opts, at = null, count = null) {
       wired[k] = raw;
       continue;
     }
+    // A binding written straight in the options, as it once was: said, pointing at { midi }.
+    if (hardware.length && OLD_BINDING_KEYS.includes(k)) {
+      warnPattern(`[widgets] ${kind}({ ${k} }) is written under ${MIDI_OPTION} now: { ${MIDI_OPTION}: { ${k}: ${JSON.stringify(raw)} } }`);
+      continue;
+    }
     if (ROW_OPTIONS[kind]?.includes(k)) {
       rowOption(kind, k, raw, out, at);
       continue;
@@ -423,7 +454,7 @@ function inputOpts(kind, opts, at = null, count = null) {
     out[k] = Math.round(Math.min(range.max, Math.max(range.min, v)));
   }
   // What moves it from a MIDI controller: `{ cc, note, channel, pickup }`, checked.
-  const bind = hardwareBinding(kind, wired, { num: (v) => numberOf(v, NaN), warn: warnPattern, count });
+  const bind = hardwareBinding(kind, bindingOptions(kind, wired), { num: (v) => numberOf(v, NaN), warn: warnPattern, count });
   if (bind) out.hardware = bind;
   return out;
 }
@@ -597,6 +628,25 @@ function xyWidget(where, [x, y]) {
   return sx;
 }
 
+// How many items a control a controller's grid can move has, as its call writes them: pads, a
+// row's cells or bars, a matrix's cells in reading order (see widget-hardware.mjs's GRID_KINDS).
+function itemCount(kind, args) {
+  if (kind === 'pads') return padsCount(args[0]);
+  const cellsOf = (x) => {
+    if (x === undefined) return DEFAULT_CELL_COUNT;
+    const text = textOf(x);
+    if (text !== null) return parseCells(text).length;
+    return typeof x === 'number' ? cellCount(x) ?? DEFAULT_CELL_COUNT : DEFAULT_CELL_COUNT;
+  };
+  if (kind === 'steps' || kind === 'sliders') return cellsOf(args[0]);
+  if (kind === 'matrix') {
+    const rows = args[0];
+    if (!isOptions(rows)) return null;
+    return Object.values(rows).reduce((sum, r) => sum + cellsOf(r), 0);
+  }
+  return null;
+}
+
 // How many pads a pads() call draws: a whole number from 1, PADS_DEFAULT when it says none.
 const PADS_DEFAULT = 16;
 function padsCount(n) {
@@ -649,12 +699,25 @@ function tokenValue(token) {
 // written.
 // `rests` keeps a step for every rest as well, valued null: what .bits() reads a register's
 // zeros, and the spans of the cells they light, from.
-function cellPattern(readText, litAt, valueOf = tokenValue, { rests = false } = {}) {
+// `probeKey`: the row's key, for a controller's playhead - while it is probed every cell is a hit,
+// rests too, each with its span, so a track's reading says where each cell plays (see row-probe.mjs).
+function cellPattern(readText, litAt, valueOf = tokenValue, { rests = false, probeKey = null } = {}) {
   let lastText = null;
   let lastBase = null;
   let steps = [];
   let count = 0;
+  const probed = () => {
+    const cells = parseCells(readText() ?? '');
+    const litBase = litAt();
+    const w = cells.length ? 1 / cells.length : 1;
+    return cells.map((c, i) => {
+      const step = { start: i * w, end: (i + 1) * w, value: valueOf(c.on ? c.token : 'x') ?? 1 };
+      if (litBase >= 0) step.loc = [litBase + c.from, litBase + c.to];
+      return step;
+    });
+  };
   const current = () => {
+    if (probeKey !== null && rowProbed(probeKey)) return probed();
     const text = readText();
     const litBase = litAt();
     if (text !== lastText || litBase !== lastBase) {
@@ -698,7 +761,7 @@ function stepsWidget(where, [cells]) {
   }
   const key = seed(where.at, text, where.lit);
   register({ input: true, kind: 'steps', at: where.at, value: text, opts: where.opts ?? {} });
-  const sig = cellPattern(() => values.get(key) ?? text, () => litOf(key));
+  const sig = cellPattern(() => values.get(key) ?? text, () => litOf(key), tokenValue, { probeKey: key });
   sig.widgetLive = true;
   // Its text as it stands, and its key: what a button's take written as a row reads and writes.
   sig.rowText = () => values.get(key) ?? text;
@@ -765,7 +828,8 @@ function matrixWidget(where, [rows]) {
     read = () => values.get(key) ?? initial;
     litOfRow = (k) => litOf(key)?.[k] ?? -1;
   }
-  const lanes = Object.keys(initial).map((k) => cellPattern(() => read()[k] ?? '', () => litOfRow(k), () => rowValue(k)));
+  const probeKey = where ? keyOf(currentDeck, where.at) : null;
+  const lanes = Object.keys(initial).map((k) => cellPattern(() => read()[k] ?? '', () => litOfRow(k), () => rowValue(k), { probeKey }));
   const stepsForCycle = (cycle) => lanes.flatMap((l) => l.stepsForCycle(cycle)).sort((a, b) => a.start - b.start);
   const sample = (t, cps, pos) => {
     for (const l of lanes) {

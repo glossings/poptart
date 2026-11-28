@@ -25,8 +25,7 @@ const paramSearch = document.getElementById('paramSearch');
 const paramList = document.getElementById('paramList');
 const paramsCount = document.getElementById('paramsCount');
 const pluginList = document.getElementById('pluginList');
-const log = document.getElementById('log');
-const LOG_MAX_LINES = 500; // in-app console scrollback (see logLine) - .log() can fill it fast
+const statusLine = document.getElementById('statusLine'); // the one line of news at the bottom (see logLine)
 
 // pattern-core modules, loaded async at startup; highlighting/label/shape-editor features just
 // stay off until they arrive (or if the import fails).
@@ -159,9 +158,16 @@ function listenWidgetHardware(fn) {
 
 // Learn mode for the controls in the code, on or off, from `ed`'s widgets. The desk's own learn
 // mode goes off first: one gesture binds one thing.
+// Whether the key down now is the keyboard repeating a held one: a held learn key must not
+// switch learn mode on and off again with every repeat (CodeMirror hands its key handlers no event
+// to ask).
+let keyRepeating = false;
+window.addEventListener('keydown', (e) => { keyRepeating = e.repeat; }, true);
+window.addEventListener('keyup', () => { keyRepeating = false; }, true);
+
 function toggleWidgetLearn(ed) {
   const iw = inlineWidgetsFor(ed);
-  if (!iw) return;
+  if (!iw || keyRepeating) return;
   if (!inlineWidgetsMod.mod.widgetLearnOn() && mixLearnArmed) setMixLearn(false);
   iw.toggleLearn();
 }
@@ -191,12 +197,25 @@ function inlineWidgetsFor(editor) {
       gridChanged: () => refetchGrid(deck),
       trackColor: (label) => trackColor(deck, label),
       listenHardware: listenWidgetHardware,
-      say: (text) => logLine(text),
+      // The track a control is in, by its call's place: the color it and its pads are lit in.
+      trackOfAt: (idx) => {
+        const id = trackKeyAt(editor, idx);
+        return id ? deckTrackParts(id).label : null;
+      },
+      // Learn's lines: a prompt for what to do next (one step, standing until learn is turned
+      // off), 'ok' for one that went through, 'done' when learn mode is over (see inline-widgets.mjs).
+      say: (text, level = 'prompt') => {
+        if (level === 'prompt') logLine({ text, level, step: 'widget-learn' });
+        else if (level === 'done') {
+          endPrompt('widget-learn');
+          if (text) logLine(text, 'ok');
+        } else logLine(text, level);
+      },
       // A pads() widget took the typing keyboard, or gave it back: one thing plays from the keys.
       onPadsKeys: (on) => {
         if (on && prKbOn) prSetKeyboard(false);
         if (!on) padsKeysRelease();
-        logLine(on ? 'computer keyboard on - hitting the pads (z x c v, a s d f, q w e r, 1 2 3 4 from the bottom row up)' : 'computer keyboard off');
+        logLine(on ? 'computer keyboard on - hitting the pads (z x c v, a s d f, q w e r, 1 2 3 4 from the bottom row up)' : 'computer keyboard off', 'ok');
       },
     });
     inlineWidgetsByEditor.set(editor, iw);
@@ -645,70 +664,184 @@ async function api(method, path, body) {
 }
 
 /**
- * A line on the in-app console. `level` is falsy for an ordinary line, 'warn' for something that
- * went differently than you'd expect but still works, and true (or 'error') for something that
- * did not happen at all.
+ * One message, said on the status line at the bottom of the window and mirrored, always and in
+ * full, to the developer console (`[poptart]`-prefixed, with `detail` - a stack, a long diagnosis -
+ * underneath). `level` says how long it stands on the line:
  *
- * The middle one earns its own level rather than borrowing the red: a rig whose channel numbers
- * have shifted is still playing, and a console that shouts the same way about that as it does
- * about a refusal teaches you to stop reading it. `true` stays the error spelling because most of
- * the calls in this file predate the third level.
+ *   true / 'error'  red; stands until an evaluation succeeds or it is dismissed (click, esc)
+ *   'prompt'        a step the player is in the middle of; stands until replaced or ended
+ *                   (see endPrompt)
+ *   'warn'          amber, 5 s: something went differently than you'd expect but still works
+ *   'ok'            1.2 s: what the player just did, confirmed
+ *   falsy / 'info'  the developer console only: transport chatter, .log() lines, debug noise
+ *
+ * Errors and prompts stand; warnings and confirmations pass. A standing message is never wiped by
+ * a passing one (which goes to the developer console only), between two standing ones the newer
+ * shows, and when it goes the other comes back. A newer passing message replaces an older one.
+ * Only the first line of the text is shown; the whole of it is in the tooltip and the console.
+ *
+ * The object form is `{ text, level, fix, where, detail, step, deck }`: `fix` is a button on the line
+ * (see runLogFix); `where` ({ deck, from, to, text }) is a span of the code the line is about,
+ * marked in that deck's editor, and a click on the line puts the cursor there; `step` names a
+ * prompt, so a later prompt of the same step replaces it and endPrompt(step) ends it; `deck` is the
+ * deck an error is about, so the other deck evaluating cleanly leaves it standing. Returns
+ * the prompt's step (a prompt without one is given one), else null.
  */
 function logLine(text, level = false, detail = null, placed = false) {
-  // A host's line can be { text, level, fix }: said like any other, with the fix as a button on it.
-  // `where` ({ deck, from, to, text }) is a span of the code the line is about: it is marked in
-  // that deck's editor, and a click on the line puts the cursor there. `detail` (a stack) goes to
-  // the developer console only.
   if (text && typeof text === 'object') {
     const m = text;
-    const level = m.level === 'warn' ? 'warn' : m.level === 'error' || m.level === true;
-    logLine(m.text, level, m.detail, true);
-    if (m.fix) attachLogFix(log.firstElementChild, m.fix);
-    const where = m.where ?? locatedParamWarning(m.text);
-    if (where) attachLogPlace(log.firstElementChild, where, level === true ? 'error' : 'warn', m.text);
-    return;
+    const where = m.where ?? (placed ? null : locatedParamWarning(m.text));
+    return statusSay({ text: String(m.text ?? ''), kind: statusKind(m.level, where), detail: m.detail ?? null, fix: m.fix ?? null, where, step: m.step ?? null, deck: m.deck ?? where?.deck ?? null });
   }
-  const located = placed ? null : locatedParamWarning(text);
-  if (located) return logLine({ text, level, where: located });
-  const kind = level === 'warn' ? 'warn' : level ? 'error' : '';
-  // Embedded there is no console on screen, so what would be red in it goes to the guide's example.
-  if (EMBEDDED && kind === 'error') embedPost({ type: 'poptart-embed-error', text });
-  const line = document.createElement('div');
-  if (kind) line.className = kind;
-  line.textContent = `${new Date().toLocaleTimeString()}  ${text}`;
-  log.prepend(line);
-  // Newest first, so the tail is what gets dropped. A .log()'d track writes a line per event -
-  // tens a second - and this panel is a scrollback, not a record: devtools below keeps the lot.
-  while (log.childElementCount > LOG_MAX_LINES) log.lastElementChild.remove();
-  // Mirror everything to the devtools console too, so the log is still there when the in-app
-  // console is minimized (and gets devtools' filtering/timestamps).
-  (kind === 'error' ? console.error : kind === 'warn' ? console.warn : console.log)(`[poptart] ${text}${detail ? `\n${detail}` : ''}`);
-  // With the console collapsed, a refusal is silent - you press a button, nothing happens, and the
-  // line saying why is behind a panel you aren't looking at. So pulse the buffer red: not the
-  // message, just the fact that there IS one, and somewhere to go for it. Open, the line is already
-  // on screen (newest first, at the top) and a flash would be noise on top of it. A warning does
-  // not pulse: nothing was refused, and it has already been said where it matters (the settings
-  // tab carries the short version beside the control it is about).
-  if (kind === 'error' && document.documentElement.hasAttribute('data-console-collapsed')) {
-    pulse(document.getElementById('saveFlash'), 'error-flash');
+  const where = placed ? null : locatedParamWarning(text);
+  return statusSay({ text: String(text ?? ''), kind: statusKind(level, where), detail, fix: null, where, step: null, deck: where?.deck ?? null });
+}
+
+/**
+ * A line the host sent between requests (see POST /api/pluginEdits): a plain string is for the
+ * developer console, an object is said at its level. A prompt from the host carries on a step
+ * this page started (a switch sweep, MIDI learn), so it is said on the line only while that step
+ * stands - one arriving on the poll after the step ended must not stand on its own.
+ */
+function hostLine(line) {
+  if (line && typeof line === 'object' && line.level === 'prompt'
+    && !statusState.standing.some((s) => s.kind === 'prompt' && s.step === line.step)) {
+    return logLine({ ...line, level: 'info' });
   }
+  return logLine(line);
+}
+
+/** A logLine level as one of 'error' / 'prompt' / 'warn' / 'ok' / 'info'. */
+function statusKind(level, where) {
+  if (level === true || level === 'error') return 'error';
+  if (level === 'prompt' || level === 'warn' || level === 'ok') return level;
+  // A line about a span of the code is about something in it that went wrong: it is said where
+  // its mark is, however its sender filed it.
+  return where ? 'warn' : 'info';
+}
+
+const STATUS_PASS_MS = { warn: 5000, ok: 1200 };
+// `standing`: the error and the prompt standing right now, oldest first (one of each at most).
+// `passing`: the warning or confirmation on the line while nothing stands.
+const statusState = { standing: [], passing: null, timer: 0, held: false };
+let statusStepSeq = 0;
+
+function statusSay(m) {
+  (m.kind === 'error' ? console.error : m.kind === 'warn' ? console.warn : console.log)(`[poptart] ${m.text}${m.detail ? `\n${m.detail}` : ''}`);
+  // Embedded the status line is hidden, so what would be red on it goes to the guide's example.
+  if (EMBEDDED && m.kind === 'error') embedPost({ type: 'poptart-embed-error', text: m.text });
+  if (m.where) markEvalProblem(editorOfDeck(m.where.deck), { ...m.where, text: m.where.text ?? m.text }, m.kind === 'error' ? 'error' : 'warn');
+  if (m.kind === 'info') return null;
+  if (m.kind === 'error' || m.kind === 'prompt') {
+    if (m.kind === 'prompt' && !m.step) m.step = `prompt-${++statusStepSeq}`;
+    statusState.standing = statusState.standing.filter((s) => s.kind !== m.kind);
+    statusState.standing.push(m);
+    statusPassEnd();
+    statusRender();
+    return m.step ?? null;
+  }
+  if (statusState.standing.length) return null; // said in the developer console; the line is taken
+  statusPassEnd();
+  statusState.passing = m;
+  statusPassTime();
+  statusRender();
+  return null;
+}
+
+function statusPassTime() {
+  clearTimeout(statusState.timer);
+  const m = statusState.passing;
+  // Held while the pointer is on it, so a fix button does not go out from under the hand.
+  if (!m || statusState.held) return;
+  statusState.timer = setTimeout(() => {
+    if (statusState.passing !== m) return;
+    statusState.passing = null;
+    statusRender();
+  }, STATUS_PASS_MS[m.kind]);
+}
+
+function statusPassEnd() {
+  clearTimeout(statusState.timer);
+  statusState.passing = null;
+}
+
+/** Ends the prompt of `step`, if it is still standing. */
+function endPrompt(step) {
+  if (!step) return;
+  const was = statusState.standing.length;
+  statusState.standing = statusState.standing.filter((s) => !(s.kind === 'prompt' && s.step === step));
+  if (statusState.standing.length !== was) statusRender();
+}
+
+/**
+ * An engine restart landed: playback stopped, and stands stopped until the next evaluation (which
+ * ends this prompt, see evaluate).
+ */
+function sayResume(what) {
+  logLine({ text: `${what} - re-evaluate (${chordLabel('mod+enter')}) to resume playback`, level: 'prompt', step: 'resume' });
+}
+
+/**
+ * Takes the standing error down: on a dismiss, or when `deck` (`'a'`/`'b'`) evaluated cleanly -
+ * which leaves an error about the other deck's code where it is.
+ */
+function statusClearError(deck = null) {
+  const err = statusState.standing.find((s) => s.kind === 'error');
+  if (!err || (deck && err.deck && err.deck !== deck)) return;
+  statusState.standing = statusState.standing.filter((s) => s !== err);
+  statusRender();
+}
+
+function statusShown() {
+  return statusState.standing[statusState.standing.length - 1] ?? statusState.passing;
+}
+
+function statusRender() {
+  if (!statusLine) return;
+  const m = statusShown();
+  statusLine.replaceChildren();
+  statusLine.className = m ? `status-line ${m.kind}${m.where || m.kind === 'error' ? ' status-click' : ''}` : 'status-line';
+  statusLine.title = m ? m.text : '';
+  if (!m) return;
+  const text = document.createElement('span');
+  text.className = 'status-text';
+  text.textContent = m.text.split('\n')[0];
+  statusLine.append(text);
+  if (m.fix) {
+    const btn = document.createElement('button');
+    btn.className = 'small status-fix';
+    btn.textContent = m.fix.label ?? 'fix';
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!runLogFix(m.fix)) return;
+      m.fix = null; // pressed once, it does its edit and goes
+      if (statusShown() === m) statusRender();
+    });
+    statusLine.append(btn);
+  }
+}
+
+if (statusLine) {
+  // A line about the code puts the cursor there; an error is dismissed by the click as well (its
+  // mark in the code stays until the next evaluation).
+  statusLine.addEventListener('click', () => {
+    const m = statusShown();
+    if (!m) return;
+    if (m.where) jumpToEvalProblem(editorOfDeck(m.where.deck), m.where);
+    if (m.kind === 'error') statusClearError();
+  });
+  statusLine.addEventListener('pointerenter', () => { statusState.held = true; clearTimeout(statusState.timer); });
+  statusLine.addEventListener('pointerleave', () => { statusState.held = false; statusPassTime(); });
+  // Esc dismisses it too - wherever the focus is, the editor included (which takes Esc for itself,
+  // so this cannot wait for an Esc nothing else wanted). Whatever else Esc does still happens.
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && statusState.standing.some((s) => s.kind === 'error')) statusClearError();
+  });
 }
 
 /** The editor a span of code belongs to: deck B's for 'b', else the main one. */
 function editorOfDeck(deck) {
   return deck === 'b' && deckBCM ? deckBCM : cm;
-}
-
-/**
- * A console line about a span of code: the span is marked in its editor, and clicking the line
- * puts the cursor there. `level` 'error' or 'warn' colors the mark.
- */
-function attachLogPlace(line, where, level, said) {
-  if (!line) return;
-  const ed = editorOfDeck(where.deck);
-  markEvalProblem(ed, { ...where, text: where.text ?? said }, level);
-  line.classList.add('log-at');
-  line.addEventListener('click', () => jumpToEvalProblem(ed, where));
 }
 
 /** A device-has-no-parameter warning, placed on the one string in the buffer naming it - else null. */
@@ -719,18 +852,6 @@ function locatedParamWarning(text) {
     if (at) return { ...at, deck };
   }
   return null;
-}
-
-/** A fix offered on a console line; pressed once, it does its edit and goes. */
-function attachLogFix(line, fix) {
-  if (!line) return;
-  const btn = document.createElement('button');
-  btn.className = 'small log-fix';
-  btn.textContent = fix.label ?? 'fix';
-  btn.addEventListener('click', () => {
-    if (runLogFix(fix)) btn.remove();
-  });
-  line.append(' ', btn);
 }
 
 function runLogFix(fix) {
@@ -754,7 +875,7 @@ function prefixSamplesCall(source, prefix) {
   const q = m[1];
   const at = m.index;
   ed.replaceRange(`samples(${q}${source}${q}, ${q}${prefix}${q})`, ed.posFromIndex(at), ed.posFromIndex(at + m[0].length), '+samples');
-  logLine(`${source}'s packs are ${prefix}_… now`);
+  logLine(`${source}'s packs are ${prefix}_… now`, 'ok');
   if (ed === cm) evaluate(false, { byHand: true });
   else evalDeckB(false, { byHand: true });
   return true;
@@ -774,7 +895,7 @@ function pulse(el, cls) {
 
 function copyText(text, what) {
   navigator.clipboard.writeText(text);
-  logLine(`copied ${what}: ${text}`);
+  logLine(`copied ${what}: ${text}`, 'ok');
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1305,7 +1426,7 @@ async function shareLink() {
     logLine(`could not copy the share link (${e.message ?? e})`, true);
     return;
   }
-  logLine(`copied a share link (${(url.length / 1024).toFixed(1)}kb)`);
+  logLine(`copied a share link (${(url.length / 1024).toFixed(1)}kb)`, 'ok');
   const left = localOnly(code);
   if (left?.files.length) {
     logLine(`the link names files added to this browser but does not carry them - they are silent for whoever opens it: ${left.files.join(', ')}`, true);
@@ -1350,7 +1471,7 @@ async function exportPatch() {
     a.download = name;
     a.click();
     URL.revokeObjectURL(url);
-    logLine(`exported ${name} (${(code.length / 1024).toFixed(1)}kb) - send that file to share the patch`);
+    logLine(`exported ${name} (${(code.length / 1024).toFixed(1)}kb) - send that file to share the patch`, 'ok');
   } catch (e) {
     logLine(`could not export: ${e.message ?? e}`, true);
   }
@@ -1370,7 +1491,7 @@ async function importPatch(file) {
     // suggestion for when they do save it.
     await openInEditor(light?.code ?? text, null);
     saveNameHint = file.name.replace(/\.js$/i, '');
-    logLine(`imported ${file.name} - ${chordLabel('mod+enter')} to play it`);
+    logLine(`imported ${file.name} - ${chordLabel('mod+enter')} to play it`, 'ok');
   } catch (e) {
     logLine(`could not import ${file.name}: ${e.message ?? e}`, true);
   }
@@ -1498,10 +1619,10 @@ window.addEventListener('popstate', async () => {
   if (shared) {
     setCurrentSavedName(null); // a pattern from somebody else is not the file that was open
     settleSharedLink(code).catch(() => {});
-    logLine(`opened a shared pattern - ${chordLabel('mod+enter')} to play it`);
+    logLine(`opened a shared pattern - ${chordLabel('mod+enter')} to play it`, 'ok');
     return;
   }
-  logLine(`restored code from browser history - ${chordLabel('mod+enter')} to play it`);
+  logLine(`restored code from browser history - ${chordLabel('mod+enter')} to play it`, 'ok');
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -1641,6 +1762,29 @@ function foldSpan(ed, fromIdx, toIdx, label, title, key = null, onOpen = null) {
   };
 }
 
+// The `{ midi: { … } }` a learn writes into a steps(), matrix() or sliders() call - which pads or
+// knobs of a controller it follows (see pattern-core's MIDI_KEYED). Learn's to write, not code to
+// read, so it folds to a chip like the other data the editor writes; a click opens it. The `midi`
+// key stays on screen, so the call still says it follows a controller.
+function foldMidiBindings(ed, code) {
+  const calls = inlineWidgetsMod?.calls;
+  if (!calls?.MIDI_KEYED) return;
+  for (const call of calls.findWidgetCalls(code)) {
+    if (!calls.MIDI_KEYED.has(call.kind)) continue;
+    const parsed = calls.callArgs(code, call.open);
+    if (!parsed || parsed.close < 0) continue;
+    const oi = calls.optionsIndex(call.kind, parsed.args);
+    if (oi < 0) continue;
+    const obj = parsed.args[oi];
+    const m = new RegExp(`(?:^|[{,\\s])${calls.MIDI_OPTION}\\s*:\\s*\\{`).exec(calls.maskCode(obj.text).masked);
+    if (!m) continue;
+    const open = obj.from + m.index + m[0].length - 1;
+    const close = matchParen(code, open);
+    if (close < 0) continue;
+    foldSpan(ed, open, close + 1, '{⋯}', 'the controller pads or knobs this follows - click to expand, or learn it again', `midi@${call.at}`);
+  }
+}
+
 function foldConfigBlobs(ed = cm) {
   const code = ed.getValue();
   let m;
@@ -1651,6 +1795,7 @@ function foldConfigBlobs(ed = cm) {
   for (const reg of DEF_REGISTRIES) foldDefRuns(ed, code, reg);
   foldGroups(ed, code);
   foldWidgetCalls(ed, code);
+  foldMidiBindings(ed, code);
   // Captured plugin state written out in full - a patch pasted in from outside, or a definition
   // typed by hand. What the editor writes is a handle into the store (see blobs.js), which is
   // short and stays on screen; this is for the ones that aren't.
@@ -1947,6 +2092,8 @@ onEveryDeck((ed) => ed.on('changes', (_, changes) => {
   // drag - lands inside the fold; the fold then has to shrink to the cells so the option shows as
   // code, and grow back over the call when the option is taken out.
   else if (changes.some((c) => c.origin === '+widget') && widgetFoldsStale(ed)) refoldAll(ed);
+  // A learn writing a control's { midi } object: folded to its chip at once (see foldMidiBindings).
+  else if (changes.some((c) => c.origin === '+widget' && /\bmidi\s*:/.test(c.text.join('\n')))) refoldAll(ed);
 }));
 
 // Whether any folded steps()/sliders()/matrix()/shiftreg() covers other text than foldRange gives
@@ -2209,7 +2356,7 @@ function writePresetState(trackLabel, slot, state, plugin, preset, ed = cm) {
     const [from, to, text] = presetDefs.defsEdit(code, [preset], () => body);
     ed.replaceRange(text, ed.posFromIndex(from), ed.posFromIndex(to), '+autopin');
     refoldAll(ed);
-    logLine(`captured ${plugin ?? 'plugin'} into preset "${preset}" (which had no definition)`);
+    logLine(`captured ${plugin ?? 'plugin'} into preset "${preset}" (which had no definition)`, 'ok');
     presetScheduleEval(ed);
     return 'eval';
   }
@@ -2223,7 +2370,7 @@ function writePresetState(trackLabel, slot, state, plugin, preset, ed = cm) {
   if (ed.getRange(from, to) === replacement) return 'already';
   ed.replaceRange(replacement, from, to, '+autopin'); // one merged undo step, as in createPresetForSlot
   refoldAll(ed);
-  logLine(`captured ${plugin ?? 'plugin'} into preset "${preset}"`);
+  logLine(`captured ${plugin ?? 'plugin'} into preset "${preset}"`, 'ok');
   presetScheduleEval(ed);
   return 'eval';
 }
@@ -2451,7 +2598,7 @@ function createPresetForSlot(code, trackLabel, slot, plugin, state, ed = cm) {
   if (call.afterFirstArg < call.closeParen) edits.push([call.afterFirstArg, call.closeParen, '']);
   applyBufferEdits(edits, '+autopin', ed);
   refoldAll(ed);
-  logLine(`captured ${plugin ?? 'plugin'} into new preset "${id}"`);
+  logLine(`captured ${plugin ?? 'plugin'} into new preset "${id}"`, 'ok');
   presetScheduleEval(ed);
   return 'eval';
 }
@@ -2520,13 +2667,13 @@ function convertLegacyStates(ed = cm) {
   }
   if (!converted.length) return;
   refoldAll(ed);
-  logLine(`converted legacy { state } into presets: ${converted.join('; ')}`);
+  logLine(`converted legacy { state } into presets: ${converted.join('; ')}`, 'ok');
 }
 
 // Deliberately does NOT re-evaluate: the state is already live in the plugin (it came from
 // there), so an eval would only push it back and make the plugin reload what it already has.
 let pinsPending = 0; // slots the server is holding uncaptured, so we mention it once, not per poll
-let ccWaitingSaid = false; // a bare cc() is waiting for a knob and the console has said so
+let ccWaitingSaid = false; // a bare cc() is waiting for a knob and the status line has said so
 
 // ---------------------------------------------------------------------------------------------
 // Hand editing. A plugin whose own window you are turning knobs in holds a sound the code doesn't
@@ -2570,6 +2717,7 @@ let releasesInFlight = 0;
  * its `ui` button) takes its slot again.
  */
 function releaseSlotsHeldByHand() {
+  endPrompt('hand-hold');
   if (!heldSlots.some((h) => h.why === 'hand')) return;
   // Drawn as released at once rather than on the next poll: the click and the yellow going out are
   // one gesture. A request that fails puts the marks back on the poll after it.
@@ -2733,18 +2881,26 @@ async function pollPluginEdits({ flush = false } = {}) {
     // Written nowhere (no call left to write into): the freeze times out server-side, and the next
     // touch of that plugin captures again.
   }
-  // .log() event lines from the scheduler, which runs server-side - same drain, same 500ms.
-  for (const line of logs ?? []) logLine(line);
+  // The host's lines - .log() event lines from the scheduler, which runs server-side, and its
+  // warnings and prompts - same drain, same 500ms.
+  for (const line of logs ?? []) hostLine(line);
   for (const t of motionTakes ?? []) writeMotionTake(t);
   for (const p of params ?? []) writePluginParam(p);
+  if (!ccWaiting) endPrompt('cc-learn'); // before what it learned is said
   writeCcLearns(ccLearns ?? []);
-  if (ccWaiting && !ccWaitingSaid) logLine(`cc(): waiting - turn a knob on "${ccWaiting}" to fill it in`);
+  if (ccWaiting && !ccWaitingSaid) logLine({ text: `cc(): waiting - turn a knob on "${ccWaiting}" to fill it in`, level: 'prompt', step: 'cc-learn' });
   ccWaitingSaid = !!ccWaiting;
   // Said once when edits start being held, so a plugin tweak that hasn't reached the code yet
   // doesn't look like auto-pin missed it.
   if (pending && !pinsPending) {
-    logLine(`plugin edited - its state is written into the code once its track is quiet (stopped, muted or turned down), or on stop or save; ${hotkeyLabel('capture')} writes it now`);
+    logLine({
+      text: `plugin edited - written into the code once its track is quiet; ${hotkeyLabel('capture')} writes it now`,
+      level: 'prompt',
+      step: 'plugin-edits',
+      detail: 'its state is written into the code once its track is quiet (stopped, muted or turned down), or on stop or save',
+    });
   }
+  if (!pending) endPrompt('plugin-edits');
   pinsPending = pending ?? 0;
 }
 
@@ -2766,7 +2922,7 @@ function writeMotionTake(t) {
     // evaluated when it is new to the call, so it is drawn as cells to click.
     const how = iw.writeTakeRow(t.at, t.row);
     if (how === 'added') {
-      logLine('take recorded: steps(…)');
+      logLine('take recorded: steps(…)', 'ok');
       evalEditor(ed);
     }
     return;
@@ -2782,7 +2938,7 @@ function writeMotionTake(t) {
     iw.writeTake(t.at, name);
   });
   refoldAll(ed);
-  logLine(`take recorded: ${ids.join(', ')}`);
+  logLine(`take recorded: ${ids.join(', ')}`, 'ok');
   showWrittenTake(ed, ids);
 }
 
@@ -2800,7 +2956,7 @@ function writeCcLearns(learns) {
     const open = /\(\s*\)$/.exec(ed.getValue().slice(call.index, call.end));
     if (!open) continue; // filled in by hand since
     ed.replaceRange(`(${l.cc}, ${l.channel})`, ed.posFromIndex(call.index + open.index), ed.posFromIndex(call.end));
-    logLine(`cc(${l.cc}, ${l.channel}) learned from ${l.device}`);
+    logLine(`cc(${l.cc}, ${l.channel}) learned from ${l.device}`, 'ok');
     decks.add(l.deck);
   }
   if (decks.has('a')) evaluate(false);
@@ -2958,7 +3114,7 @@ async function captureAll() {
     evalEditor(ed);
   }
   const notes = prState ? await prCapture({ quiet: true }) : 0;
-  if (written.length) logLine(`capture: ${written.join(', ')} (${[...lengths].map((c) => `${c} cycle${c === 1 ? '' : 's'}`).join(', ')})`);
+  if (written.length) logLine(`capture: ${written.join(', ')} (${[...lengths].map((c) => `${c} cycle${c === 1 ? '' : 's'}`).join(', ')})`, 'ok');
   if (!written.length && !notes) logLine('capture: nothing has moved or been played lately', true);
 }
 
@@ -3016,7 +3172,7 @@ async function toggleConf(trackLabel) {
   }
   confSession = { trackLabel, timer: setInterval(() => pollConf().catch(() => {}), 200) };
   syncConfShown();
-  logLine(`conf on for "${deckTrackParts(trackLabel).label}" - move knobs in its plugin windows and they drop into the code (conf again to finish)`);
+  logLine({ text: `conf on for "${deckTrackParts(trackLabel).label}" - move knobs in its plugin windows; conf again to finish`, level: 'prompt', step: 'conf', detail: 'the knobs moved drop into the code as .param() calls' });
 }
 
 async function stopConf() {
@@ -3024,6 +3180,7 @@ async function stopConf() {
   const { trackLabel, timer } = confSession;
   clearInterval(timer);
   confSession = null;
+  endPrompt('conf');
   try { await pollConf(trackLabel); } catch {} // final drain of anything touched since the last poll
   try { await api('POST', '/api/confMode', { trackId: trackLabel, on: false }); } catch {}
   syncConfShown();
@@ -4529,7 +4686,7 @@ function showPluginEditor(trackId, slot, name = null) {
   // the marked name in the code says the rest.
   const { ed, label } = deckTrackParts(trackId);
   if (labelsMod && presetCallForSlot(ed.getValue(), label, slot)) {
-    logLine(`${trackId} slot ${slot}: holding its preset while you work in the plugin - click in the code to hand it back`);
+    logLine({ text: `${trackId} slot ${slot}: holding its preset while you work in the plugin - click in the code to hand it back`, level: 'prompt', step: 'hand-hold' });
   }
 }
 
@@ -5058,7 +5215,7 @@ function devicePresetPicker(trackLabel, slot, panel) {
       if (!edit) return;
       const [from, to, text] = edit;
       host.replaceRange(text, host.posFromIndex(from), host.posFromIndex(to), 'devicePreset');
-      logLine(id == null ? `${trackLabel} slot ${slot}: no preset` : `${trackLabel} slot ${slot}: preset "${id}"`);
+      logLine(id == null ? `${trackLabel} slot ${slot}: no preset` : `${trackLabel} slot ${slot}: preset "${id}"`, 'ok');
       evalEditor(host);
     }));
   };
@@ -8524,7 +8681,7 @@ function lfoUseInCall(id) {
   writeLfoSourceCall(parts.range, `${parts.callee}(${JSON.stringify(id)}${parts.opts ? `, ${parts.opts}` : ''})`);
   refoldAll(lfoCM);
   lfoHead.closePicker(); // sending one is the end of a browse - hand the canvas back
-  logLine(`${parts.callee}(${parts.shape}) now plays "${id}"`);
+  logLine(`${parts.callee}(${parts.shape}) now plays "${id}"`, 'ok');
   // Following it is only possible into a definition this buffer holds. A built-in preset plays
   // perfectly well from the call - shapeNamed resolves it - but there is nothing of ours to put
   // under the editor, and writing a definition just to have something to show would be forking one
@@ -8711,7 +8868,7 @@ function forkShapePreset(id, from = {}, ed = lfoState ? lfoCM : cm) {
   refoldAll(ed); // the new definition starts life hidden, like every other one
   const def = shapeDefs.defsInBuffer(ed.getValue()).find((d) => d.id === id);
   if (!def) return false; // can't happen; never open a panel over a definition that isn't there
-  logLine(`shape "${id}" was a built-in preset - copied into this buffer, where it now shadows it`);
+  logLine(`shape "${id}" was a built-in preset - copied into this buffer, where it now shadows it`, 'ok');
   openLfoEditor({ ...def, ...from }, ed);
   lfoScheduleEval();
   return true;
@@ -10065,7 +10222,7 @@ function presetUseInCall(id, sc = presetTarget()?.plugin ?? null) {
   presetState.source = after
     ? presetCM.markText({ line: after.from.line, ch: after.from.ch + 1 }, { line: after.to.line, ch: after.to.ch - 1 }, {})
     : null;
-  logLine(`.preset("${was}") now plays "${id}"`);
+  logLine(`.preset("${was}") now plays "${id}"`, 'ok');
   // Follow it, but only where there is something to follow: a library preset has no definition in
   // this buffer to edit, and the call naming it IS the whole gesture - reporting the missing
   // definition as a failure right after a write that worked would read as if the write hadn't.
@@ -10446,7 +10603,7 @@ function saveGrooveAs(id) {
     st.callSource = st.marker;
     st.marker = null;
   }
-  logLine(`saved this groove as "${name}" - any pattern can now play it with .swing(1, ${JSON.stringify(name)})`);
+  logLine(`saved this groove as "${name}" - any pattern can now play it with .swing(1, ${JSON.stringify(name)})`, 'ok');
   grooveSyncControls();
   grooveScheduleEval();
 }
@@ -10949,7 +11106,7 @@ function forkGroovePreset(id, from = {}, ed = grooveState ? grooveCM : cm) {
   refoldAll(ed); // the new definition starts life hidden, like every other one
   const def = grooveDefs.defsInBuffer(ed.getValue()).find((d) => d.id === id);
   if (!def) return false;
-  logLine(`groove "${id}" was a built-in preset - copied into this buffer, where it now shadows it`);
+  logLine(`groove "${id}" was a built-in preset - copied into this buffer, where it now shadows it`, 'ok');
   openGrooveEditor({ ...def, ...from }, ed);
   grooveScheduleEval();
   return true;
@@ -11446,7 +11603,7 @@ async function grooveExtractFrom(dt) {
     return;
   }
   const name = path.split('/').pop();
-  logLine(`groove: reading the feel of ${name}…`);
+  logLine(`groove: reading the feel of ${name}…`, 'ok');
   const was = grooveState;
   let read = null;
   try {
@@ -11477,7 +11634,7 @@ async function grooveExtractFrom(dt) {
   // hits were found, at what tempo, over how many bars, and how many slots nothing landed on - the
   // last being the honest measure of how much of this table is a measurement at all.
   const silent = (read.slots ?? []).filter((n) => !n).length;
-  logLine(`groove: ${name} — ${read.hits} hits at ${read.bpm ? `${Math.round(read.bpm)}bpm` : 'an unread tempo'} over ${read.bars} bar${read.bars === 1 ? '' : 's'}, read at ${read.grid} slots${silent ? ` (${silent} nothing landed on)` : ''}. Correct it in the lanes.`);
+  logLine(`groove: ${name} — ${read.hits} hits at ${read.bpm ? `${Math.round(read.bpm)}bpm` : 'an unread tempo'} over ${read.bars} bar${read.bars === 1 ? '' : 's'}, read at ${read.grid} slots${silent ? ` (${silent} nothing landed on)` : ''}. Correct it in the lanes.`, 'ok');
 }
 
 // --- the session groove -----------------------------------------------------------------------
@@ -13347,7 +13504,7 @@ function freshDefId(label, taken, base) {
  */
 function libraryBumpNote(kind, wanted, got, note) {
   if (got === wanted) return;
-  logLine(`named this ${kind} "${got}": "${wanted}" is a ${note} ${kind} already, and a ${kind} of your own by that name would shadow it.`);
+  logLine(`named this ${kind} "${got}": "${wanted}" is a ${note} ${kind} already, and a ${kind} of your own by that name would shadow it.`, 'warn');
 }
 
 /** Which of `refs` the panel is looking THROUGH, given the marker over its id string in `ed`. */
@@ -14008,7 +14165,7 @@ function migrateDefNames(ed = cm) {
   if (dedented) parts.push(`${dedented} definition${dedented === 1 ? '' : 's'} un-indented`);
   if (sunk) parts.push(`${sunk} definition${sunk === 1 ? '' : 's'} moved below the code, so the line numbers read straight`);
   if (tightened) parts.push(`${tightened} blank line${tightened === 1 ? '' : 's'} between definition blocks closed up`);
-  logLine(`tidied the definitions block: ${parts.join(', ')}`);
+  logLine(`tidied the definitions block: ${parts.join(', ')}`, 'ok');
 }
 
 // Pass three: definitions written under a `rolls:`/`shapes:` label were indented to sit beneath it.
@@ -14738,7 +14895,7 @@ function prUseInCall(id) {
     ? prCM.markText({ line: after.from.line, ch: after.from.ch + 1 }, { line: after.to.line, ch: after.to.ch - 1 }, {})
     : null;
   refoldAll(prCM);
-  logLine(`pianoroll("${was}") now plays "${id}"`);
+  logLine(`pianoroll("${was}") now plays "${id}"`, 'ok');
   // Playing a library roll here isn't editing it, so the panel only follows one the buffer defines
   // (opening a library one would copy it in - see openRollById).
   if (id !== prState.rollId && rollDefs.findDef(prCM.getValue(), id)) openRollById(id, prCarry());
@@ -16306,7 +16463,7 @@ function prBendCopySel({ cut = false } = {}) {
   const [a, b] = prState.bendSel;
   const points = prBendPointsIn(a, b);
   prBendClipboard = { width: b - a, points };
-  logLine(`copied ${points.length} bend point${points.length === 1 ? '' : 's'} over ${Math.round((b - a) * 100) / 100} cells - ${chordLabel('mod+v')} pastes them`);
+  logLine(`copied ${points.length} bend point${points.length === 1 ? '' : 's'} over ${Math.round((b - a) * 100) / 100} cells - ${chordLabel('mod+v')} pastes them`, 'ok');
   if (!cut) return;
   prBendClearSpan(a, b);
   prBendCommit();
@@ -17534,7 +17691,7 @@ async function prSliceToNotes(targets) {
   // (a set is per sample), so the other files chop on their own markers - just not necessarily on
   // these beats. Worth a line, never a reason to refuse.
   if (!anyIndex && ref.indices.length > 1) {
-    logLine(`slice to notes: this chain names ${ref.indices.length} files - the timing is file ${ref.index}'s; the others chop on their own markers at these numbers`);
+    logLine(`slice to notes: this chain names ${ref.indices.length} files - the timing is file ${ref.index}'s; the others chop on their own markers at these numbers`, 'warn');
   }
   const fitCall = sliceFitCall({ code, src: call }); // the pattern's own .fit(), which beats the set's
 
@@ -17611,7 +17768,7 @@ async function prSliceToNotes(targets) {
   if (minRatio > 1) parts.push(`grid ${prState.grid}`);
   if (dropped) parts.push(`${dropped} too close together to place`);
   if (cut.some((c) => c.truncated)) parts.push('and stopped at the cap - check the fit');
-  logLine(`sliced: ${parts.join(' · ')}`);
+  logLine(`sliced: ${parts.join(' · ')}`, 'ok');
 }
 
 /**
@@ -18334,10 +18491,10 @@ async function prQuantize() {
     dropped ? `${dropped} note${dropped === 1 ? '' : 's'} deleted` : null,
     snipped ? `${snipped} shortened` : null,
   ].filter(Boolean);
-  if (lost.length) logLine(`piano roll: quantized to ${prDivLabel(div)} - ${lost.join(', ')} (${chordLabel('mod+z')} with the grid focused puts them back)`);
+  if (lost.length) logLine(`piano roll: quantized to ${prDivLabel(div)} - ${lost.join(', ')} (${chordLabel('mod+z')} with the grid focused puts them back)`, 'ok');
   // The notes are on the grid now, and the knob still pushes them off it as they play - which is
   // worth saying, since "quantize" and "still swinging" look like a contradiction on screen.
-  if (prState.swing) logLine(`piano roll: the swing knob is still at ${prState.swing} - the notes are quantized, but the roll's groove is still applied to them as they play.`);
+  if (prState.swing) logLine(`piano roll: the swing knob is still at ${prState.swing} - the notes are quantized, but the roll's groove is still applied to them as they play.`, 'warn');
 }
 
 /**
@@ -18355,13 +18512,13 @@ async function prQuantize() {
 function prCleanUp() {
   if (!prState || !pianorollMod) return;
   const { notes, outside } = pianorollMod.cleanUpPianoRoll(prState.notes, prState);
-  if (!outside) { logLine('piano roll: nothing to clean up - every note is inside the loop'); return; }
+  if (!outside) { logLine('piano roll: nothing to clean up - every note is inside the loop', 'ok'); return; }
   prState.notes = notes;
   const kept = new Set(notes);
   for (const n of [...prState.sel]) if (!kept.has(n)) prState.sel.delete(n); // deleted for good
   writePianorollCall();
   drawPianoroll();
-  logLine(`piano roll: cleaned up - deleted ${outside} note${outside === 1 ? '' : 's'} outside the loop (${chordLabel('mod+z')} with the grid focused puts them back)`);
+  logLine(`piano roll: cleaned up - deleted ${outside} note${outside === 1 ? '' : 's'} outside the loop (${chordLabel('mod+z')} with the grid focused puts them back)`, 'ok');
 }
 
 // `0`: switch notes off without deleting them. They stay on the grid grayed out - still
@@ -18435,7 +18592,7 @@ function prCopy(notes) {
   const at = region ? region[0] : Math.min(...notes.map((n) => n.start));
   const w = region ? region[1] - region[0] : Math.max(...notes.map((n) => n.start + n.len)) - at;
   prClipboard = { notes: notes.map((n) => ({ ...n, hidden: false })), at, w };
-  logLine(`copied ${notes.length} note${notes.length === 1 ? '' : 's'} - ${chordLabel('mod+v')} pastes them into any roll`);
+  logLine(`copied ${notes.length} note${notes.length === 1 ? '' : 's'} - ${chordLabel('mod+v')} pastes them into any roll`, 'ok');
 }
 
 function prPaste() {
@@ -19462,10 +19619,10 @@ function initPianorollEditor() {
     // Both of these leave a roll that plays slightly differently from the one you just heard, which
     // is worth a line - and neither is a reason to refuse the edit (see the warn-don't-block rule).
     if (clamped) {
-      logLine(`piano roll: ${clamped} note${clamped === 1 ? '' : 's'} needed more than half a cell of swing, which is as far as a per-note offset reaches - committed as far as they go. Swinging the roll's own grid always fits.`);
+      logLine(`piano roll: ${clamped} note${clamped === 1 ? '' : 's'} needed more than half a cell of swing, which is as far as a per-note offset reaches - committed as far as they go. Swinging the roll's own grid always fits.`, 'warn');
     }
     if (uneven) {
-      logLine('piano roll: this roll\'s loop is not a whole cycle, so a note falls on a different beat each time round - the committed offsets are the ones from its first pass.');
+      logLine('piano roll: this roll\'s loop is not a whole cycle, so a note falls on a different beat each time round - the committed offsets are the ones from its first pass.', 'warn');
     }
     prRefocus();
   });
@@ -19543,12 +19700,12 @@ function initPianorollEditor() {
     const live = prLiveNotes(prState.notes);
     const snapped = live.map((nt) => notesMod.quantizeToScale(nt.midi, patchScale));
     const moved = snapped.filter((midi, i) => midi !== live[i].midi).length;
-    if (!moved) { logLine(`every note is already in ${patchScale}`); return; }
+    if (!moved) { logLine(`every note is already in ${patchScale}`, 'ok'); return; }
     live.forEach((nt, i) => { nt.midi = snapped[i]; });
     prResolveOverlaps(); // snapping can land two notes in one lane
     writePianorollCall();
     drawPianoroll();
-    logLine(`snapped ${moved} note${moved === 1 ? '' : 's'} to ${patchScale}`);
+    logLine(`snapped ${moved} note${moved === 1 ? '' : 's'} to ${patchScale}`, 'ok');
   });
 
   // note -> index -> slice: show the next channel round. Per roll (it is written into the call,
@@ -19716,9 +19873,9 @@ function initPianorollEditor() {
     const what = id
       ? `roll "${id}" → mini-notation in ${played} pattern${played === 1 ? '' : 's'}, and its definition is gone`
       : 'piano roll → mini-notation';
-    if (!scale) logLine(what);
-    else if (!off) logLine(`${what} (degrees in ${scale})`);
-    else logLine(`${what} (degrees in ${scale}) - ${off} out-of-key note${off === 1 ? '' : 's'} moved to the nearest degree`, true);
+    if (!scale) logLine(what, 'ok');
+    else if (!off) logLine(`${what} (degrees in ${scale})`, 'ok');
+    else logLine(`${what} (degrees in ${scale}) - ${off} out-of-key note${off === 1 ? '' : 's'} moved to the nearest degree`, 'warn');
   });
 
   // ⌨ - the typing keyboard plays this roll's track (see the computer-keyboard section).
@@ -19730,7 +19887,7 @@ function initPianorollEditor() {
 
   prCloseBtn.addEventListener('click', () => closePianorollEditor());
 
-  // Click anywhere off the panel - the code, the console, the toolbar - and the roll gets out of
+  // Click anywhere off the panel - the code, the status line, the toolbar - and the roll gets out of
   // the way: it's a big opaque thing parked over the buffer, and reaching for the code you were
   // writing is the same gesture as dismissing it. Capture phase, so a click that never bubbles
   // still counts. Reopening is unaffected: the double-click on the `pianoroll` name lands outside
@@ -20131,11 +20288,14 @@ async function startMidiRecord() {
     if (recPollTimer) clearInterval(recPollTimer); // never two pollers on one take
     recPollTimer = setInterval(pollMidiRecord, REC_POLL_MS);
     prRecGhosts();
-    logLine(
-      `midi record armed: ${recState.cycles} cycle(s), quantize ${recGrid.selectedOptions[0].textContent} - recording starts at cycle ${recState.startCycle}`,
-    );
+    logLine({
+      text: `midi record armed: ${recState.cycles} cycle(s), quantize ${recGrid.selectedOptions[0].textContent} - recording starts at cycle ${recState.startCycle}`,
+      level: 'prompt',
+      step: 'midi-record',
+    });
   } catch (e) {
     recState = null;
+    endPrompt('midi-record');
     logLine(e.message ?? String(e), true);
   } finally {
     recStarting = false;
@@ -20146,13 +20306,14 @@ async function cancelMidiRecord(log = false) {
   clearInterval(recPollTimer);
   recPollTimer = null;
   recState = null;
+  endPrompt('midi-record');
   prRecGhosts();
   try {
     await api('POST', '/api/midiRecord/cancel');
   } catch {
     // server may already be idle - nothing to clean up
   }
-  if (log) logLine('midi record cancelled');
+  if (log) logLine('midi record canceled', 'ok');
 }
 
 async function pollMidiRecord() {
@@ -20164,6 +20325,7 @@ async function pollMidiRecord() {
       recPollTimer = null;
       const take = recState;
       recState = null;
+      endPrompt('midi-record');
       prRecGhosts();
       api('POST', '/api/midiRecord/cancel').catch(() => {}); // ack: clear the served results
       applyRecording(s.results ?? [], { ...take, ...s });
@@ -20172,6 +20334,7 @@ async function pollMidiRecord() {
       clearInterval(recPollTimer);
       recPollTimer = null;
       recState = null;
+      endPrompt('midi-record');
       prRecGhosts();
       logLine('midi record: the server dropped the recording', true);
     } else {
@@ -20338,7 +20501,7 @@ function applyRecording(results, take) {
       prState.take = null;
       writePianorollCall();
       drawPianoroll();
-      logLine(`midi record: ${what} into the open roll ("${label}")${out?.regridded ? ` - re-meshed to a ${out.grid} grid for the quantize` : ''}`);
+      logLine(`midi record: ${what} into the open roll ("${label}")${out?.regridded ? ` - re-meshed to a ${out.grid} grid for the quantize` : ''}`, 'ok');
       continue;
     }
     // 2. the block's roll
@@ -20351,7 +20514,7 @@ function applyRecording(results, take) {
       ed.replaceRange(text, ed.posFromIndex(target.start), ed.posFromIndex(target.close + 1));
       refoldAll(ed);
       evalNeeded.add(ed);
-      logLine(`midi record: ${what} into ${target.idLiteral ? `roll ${target.idLiteral}` : 'the roll'} of "${label}"`);
+      logLine(`midi record: ${what} into ${target.idLiteral ? `roll ${target.idLiteral}` : 'the roll'} of "${label}"`, 'ok');
       continue;
     }
     // 3. a fresh roll for the live-keys call - written NAMED, the same shape a .mid import lands
@@ -20370,7 +20533,7 @@ function applyRecording(results, take) {
       ed.replaceRange(defText, ed.posFromIndex(defFrom), ed.posFromIndex(defTo));
       refoldAll(ed); // the definitions block starts life folded to its one chip
       evalNeeded.add(ed);
-      logLine(`midi record: ${what} into a new roll "${rollId}" in "${label}" - double-click the pianoroll name to open it`);
+      logLine(`midi record: ${what} into a new roll "${rollId}" in "${label}" - double-click the pianoroll name to open it`, 'ok');
     } else {
       logLine(`midi record ("${label}"): no pianoroll or midikeys/kb call found to write ${what} into - it was: ${pianorollMod.serializePianoRoll(out.notes.filter((nt) => !nt.hidden))}`, true);
     }
@@ -20454,7 +20617,7 @@ async function prCapture({ quiet = false } = {}) {
   writePianorollCall();
   drawPianoroll();
   const n = out.added.length;
-  logLine(`capture: ${n} note${n === 1 ? '' : 's'} from cycles ${win.start}–${win.end} into ${hasNotes ? 'the roll' : `a ${win.cycles}-cycle loop`} ("${trackId}")${out.regridded ? ` - re-meshed to a ${out.grid} grid for the quantize` : ''}`);
+  logLine(`capture: ${n} note${n === 1 ? '' : 's'} from cycles ${win.start}–${win.end} into ${hasNotes ? 'the roll' : `a ${win.cycles}-cycle loop`} ("${trackId}")${out.regridded ? ` - re-meshed to a ${out.grid} grid for the quantize` : ''}`, 'ok');
   return n;
 }
 
@@ -20526,7 +20689,7 @@ function removeChainedScale(idx, ed = cm) {
     if (close < 0) return;
     if (m[0] === 'scale') {
       ed.replaceRange('', ed.posFromIndex(j), ed.posFromIndex(close + 1));
-      logLine('midi record: dropped the chained .scale() - the recorded notes are already absolute');
+      logLine('midi record: dropped the chained .scale() - the recorded notes are already absolute', 'warn');
       return;
     }
     i = close + 1;
@@ -20765,22 +20928,24 @@ async function startTrackRecord(label, { cycles, name, wrapTail, normalize } = {
     takeClocks(trackRecState);
     showLiveMeter(); // watch the signal go in, not the last take
     startRecordPoll();
-    logLine(`bounce armed on "${label}": ${trackRecState.cycles} cycle(s) - starts when the phrase ends`);
+    logLine({ text: `bounce armed on "${label}": ${trackRecState.cycles} cycle(s) - starts when the phrase ends`, level: 'prompt', step: 'bounce' });
   } catch (e) {
     trackRecState = null;
+    endPrompt('bounce');
     logLine(e.message ?? String(e), true);
   }
 }
 
 async function cancelTrackRecord(log = false) {
   trackRecState = null;
+  endPrompt('bounce');
   if (!recordState) stopRecordPoll();
   try {
     await api('POST', '/api/trackRecord/cancel');
   } catch {
     // server may already be idle - nothing to clean up
   }
-  if (log) logLine('bounce cancelled');
+  if (log) logLine('bounce canceled', 'ok');
 }
 
 function startRecordPoll() {
@@ -20823,6 +20988,7 @@ async function pollTrackRecord() {
   if (s.phase === 'idle') {
     if (trackRecState) {
       trackRecState = null;
+      endPrompt('bounce');
       logLine('bounce: the server dropped the recording', true);
       if (!recordState) stopRecordPoll();
     }
@@ -20830,6 +20996,7 @@ async function pollTrackRecord() {
   }
   if (s.phase === 'done') {
     trackRecState = null;
+    endPrompt('bounce');
     api('POST', '/api/trackRecord/cancel').catch(() => {}); // ack: clears the served result
     if (!recordState) stopRecordPoll();
     if (s.error) {
@@ -20912,7 +21079,7 @@ function applyBounce(trackId, result) {
     ? ` · normalized ${result.gainDb > 0 ? '+' : '−'}${Math.abs(result.gainDb).toFixed(1)} dB` : '';
   const summary = `saved as "${result.name}" · ${result.cycles} cycles · ${result.seconds.toFixed(2)}s${gained}`;
   setRecordStatus(`✓ ${summary}`, result.silent ? 'bad' : 'ok');
-  logLine(`bounce: "${label}" ${summary} - muted the source and added sr("${result.name}").slow(${result.cycles})`);
+  logLine(`bounce: "${label}" ${summary} - muted the source and added sr("${result.name}").slow(${result.cycles})`, 'ok');
   // Swap the panel to the finished take: what it captured is the thing you now want to look at,
   // and it stays there until you record again or reopen the panel.
   recordWave = result.peaks ?? null;
@@ -22019,7 +22186,7 @@ function applyMixerRename(strip, to) {
     if (mixerFocus === from) mixerFocus = to;
     refreshMixerStrips();
   }
-  logLine(`mixer: renamed "${from}" to "${to}"${res.refs ? ` (${res.refs} source reference(s) updated)` : ''}`);
+  logLine(`mixer: renamed "${from}" to "${to}"${res.refs ? ` (${res.refs} source reference(s) updated)` : ''}`, 'ok');
   mixerScheduleEval();
 }
 
@@ -22671,7 +22838,7 @@ function applyScanState(scan) {
     if (!before?.scanning) {
       logLine(
         `scanning plugins${lastScan.total ? ` (${lastScan.total} to probe)` : ''} — this happens once per ` +
-          "machine and takes a while; .synth()/.fx() names won't resolve until it finishes",
+          "machine and takes a while; .synth()/.fx() names won't resolve until it finishes", 'warn',
       );
     }
     // A directory finishing is the moment new plugins become usable (the scan runs one folder at
@@ -22691,7 +22858,7 @@ function applyScanState(scan) {
     );
   } else {
     logLine(
-      `plugin scan finished: ${lastScan?.found ?? 0} plugin(s) in ${Math.round((lastScan?.elapsedMs ?? 0) / 1000)}s`,
+      `plugin scan finished: ${lastScan?.found ?? 0} plugin(s) in ${Math.round((lastScan?.elapsedMs ?? 0) / 1000)}s`, 'ok',
     );
   }
   loadKnownPlugins().catch(() => {});
@@ -22702,7 +22869,7 @@ function applyScanState(scan) {
  *
  * This is the one status in poptart that has to be seen BEFORE it matters. Past a full server
  * scsynth cannot create anything: notes stop playing, plugins stop opening, and nothing recovers
- * it but an engine restart. The console says so too, but nobody on stage is reading a console -
+ * it but an engine restart. The status line says so too, but it is one line among many -
  * so past the warning line it takes the header over, the way a running plugin scan does.
  *
  * Silent below the line on purpose. A number that is always on screen is a number nobody reads,
@@ -22733,7 +22900,7 @@ function applyServerLoad(load) {
       + 'only an engine restart brings it back, so thin out what is playing while there is time', true);
   } else if (used < LOAD_PILL_AT * 0.7 && serverLoadHigh) {
     serverLoadHigh = false;
-    logLine(`the audio server has room again (${Math.round(used * 100)}% full)`);
+    logLine(`the audio server has room again (${Math.round(used * 100)}% full)`, 'ok');
   }
 }
 
@@ -22765,7 +22932,7 @@ async function refreshStatus() {
       ? 'poptart is probing your plugins one by one — everything except plugin names works meanwhile'
       : loaded
         ? ''
-        : 'engine down — see the console';
+        : 'engine down — see the developer console';
   if (!loaded && error && error !== lastEngineError) logLine(`engine down: ${error}`, true);
   lastEngineError = loaded ? null : error;
   return loaded;
@@ -22917,7 +23084,7 @@ function openBareGroups(placeCursor, ed = cm) {
   for (const e of edits) foldsOf(ed).collapsed.delete(e.label); // just opened, so it wants to be seen
   // applyEdits works back to front, so the first edit's offsets still hold in the new buffer.
   if (placeCursor) ed.setCursor(ed.posFromIndex(edits[0].from + edits[0].caret));
-  logLine(`${edits.map((e) => e.label).join(', ')}: group({ }) - the tracks written between the braces mix into it`);
+  logLine(`${edits.map((e) => e.label).join(', ')}: group({ }) - the tracks written between the braces mix into it`, 'ok');
 }
 
 async function evaluate(start, { byHand = false } = {}) {
@@ -22977,6 +23144,8 @@ async function evaluate(start, { byHand = false } = {}) {
   try {
     const result = await pending;
     clearEvalMarks(cm); // the whole buffer evaluated, so nothing it was marked for stands
+    statusClearError('a'); // ...nor the error on the status line
+    endPrompt('resume'); // playing again after an engine restart (see sayResume)
     bufferFreshOpened = false; // the fresh eval landed; from here edits are livecoding
     if (byHand) replayRecord('a', code, start, currentSavedName); // a moment of the night (see replays)
     transport = result.transport ?? { cps: result.cps ?? transport.cps, baseSec: 0, baseCycle: 0, paused: !start };
@@ -23009,8 +23178,8 @@ async function evaluate(start, { byHand = false } = {}) {
     if (prState && prNamesWanted()) prIndexLabels(); // re-asks now; redraws only if the list changed
     if (start) playing = true; // Update keeps the current play state; Play begins it
     // Only for an eval the player asked for. The panels re-evaluate as you drag - a piano roll
-    // edit, an LFO breakpoint, a knob - and one console line per drag buries whatever the console
-    // was actually being read for.
+    // edit, an LFO breakpoint, a knob - and one line per drag buries whatever the developer
+    // console was actually being read for. Transport chatter, so the developer console only.
     if (byHand) {
       const nActive = result.tracks.filter((t) => t.active).length;
       logLine(`${start ? 'playing' : 'updated'} (${nActive}/${result.tracks.length} pattern(s))`);
@@ -23024,7 +23193,7 @@ async function evaluate(start, { byHand = false } = {}) {
     clearEvalMarks(cm);
     // Marked only on the code it is about: typed over while the evaluation ran, the offsets are not.
     const where = e.where && cm.getValue() === code ? { ...e.where, deck: 'a' } : null;
-    logLine({ text: e.message ?? String(e), level: 'error', where, detail: e.detail ?? null });
+    logLine({ text: e.message ?? String(e), level: 'error', where, detail: e.detail ?? null, deck: 'a' });
   }
   updateTransportButtons();
 }
@@ -23177,9 +23346,9 @@ function setKbLayout(layout) {
   kbReleaseAll();
   prSyncKeyboardBtn();
   const tonic = kbTonicName();
-  if (kbLayout !== 'key') logLine('⌨ piano layout - a plays C');
-  else if (tonic) logLine(`⌨ in key - a plays ${tonic}, the home row is ${patchScale}; the row above bends it (up-right sharpens, up-left flattens)`);
-  else logLine('⌨ in key - no key set yet, so the keys stay on the piano until a setscale() runs');
+  if (kbLayout !== 'key') logLine('⌨ piano layout - a plays C', 'ok');
+  else if (tonic) logLine(`⌨ in key - a plays ${tonic}, the home row is ${patchScale}; the row above bends it (up-right sharpens, up-left flattens)`, 'ok');
+  else logLine('⌨ in key - no key set yet, so the keys stay on the piano until a setscale() runs', 'ok');
 }
 
 /** The track the keyboard plays right now - the open roll's, with ⌨ on - or null. */
@@ -23195,7 +23364,7 @@ function prSetKeyboard(on) {
   if (!prKbOn) kbReleaseAll();
   prSyncKeyboardBtn();
   const tonic = kbInKey() ? kbTonicName() : null;
-  if (prState) logLine(prKbOn ? `computer keyboard on - playing "${prPlayingTrack() ?? '?'}" from the keys (a s d f…, z/x octave, c/v velocity${tonic ? `, in key: a = ${tonic}, shift raises a semitone` : ''})` : 'computer keyboard off');
+  if (prState) logLine(prKbOn ? `computer keyboard on - playing "${prPlayingTrack() ?? '?'}" from the keys (a s d f…, z/x octave, c/v velocity${tonic ? `, in key: a = ${tonic}, shift raises a semitone` : ''})` : 'computer keyboard off', 'ok');
 }
 
 function prSyncKeyboardBtn() {
@@ -23237,7 +23406,7 @@ function kbAdjustOctave(delta) {
   const next = Math.max(KB_OCT_MIN, Math.min(KB_OCT_MAX, kbOctave + delta));
   if (next !== kbOctave) {
     kbOctave = next;
-    logLine(`keyboard octave ${kbOctave >= 0 ? '+' : ''}${kbOctave}`);
+    logLine(`keyboard octave ${kbOctave >= 0 ? '+' : ''}${kbOctave}`, 'ok');
   }
 }
 
@@ -23245,7 +23414,7 @@ function kbAdjustVelocity(delta) {
   const next = Math.max(0.1, Math.min(1, Math.round((kbVelocity + delta) * 100) / 100));
   if (next !== kbVelocity) {
     kbVelocity = next;
-    logLine(`keyboard velocity ${kbVelocity.toFixed(2)}`);
+    logLine(`keyboard velocity ${kbVelocity.toFixed(2)}`, 'ok');
   }
 }
 
@@ -23636,14 +23805,14 @@ if (window.__poptartHostReady) document.getElementById('pluginsSection')?.classL
 if (window.__poptartHostReady) document.body.classList.add('web-build');
 
 async function doScan() {
-  logLine('scanning for plugins…');
+  logLine('scanning for plugins…', 'ok');
   // The scan's own progress arrives through /api/status, and nothing is polling it until a
   // refresh notices a scan is running - so start one rather than waiting for the next tick.
   setTimeout(() => refreshStatus().catch(() => {}), 500);
   try {
     const { plugins, crashed } = await api('POST', '/api/scanPlugins', { extraPaths: [] });
     renderPlugins(plugins);
-    logLine(`found ${plugins.length} plugin(s)`);
+    logLine(`found ${plugins.length} plugin(s)`, 'ok');
     if (crashed.length) {
       logLine(`skipped ${crashed.length} plugin(s) that crashed the scanner: ${crashed.join(', ')}`, true);
     }
@@ -23968,7 +24137,6 @@ const fileNewBtn = document.getElementById('fileNewBtn');
 const fileList = document.getElementById('fileList');
 const fileSearchInput = document.getElementById('fileSearchInput');
 const wipList = document.getElementById('wipList');
-const consoleToggle = document.getElementById('consoleToggle');
 
 // Switch the sidebar to a named tab (also invoked by the ctrl+p hotkey, see the hotkeys section).
 function activateTab(name) {
@@ -24111,18 +24279,15 @@ audioCueSelect.addEventListener('change', async () => {
   audioDeviceSelect.disabled = true;
   engineStatus.textContent = 'restarting engine…';
   engineStatus.className = 'status';
-  logLine(device ? `cueing to ${label} - restarting the engine…` : 'headphone cue off - restarting the engine…');
+  logLine({ text: device ? `cueing to ${label} - restarting the engine…` : 'headphone cue off - restarting the engine…', level: 'prompt', step: 'engine-restart' });
   try {
     const res = await api('POST', '/api/audioCueDevice', { device, pair });
     stopHighlighting();
     playing = false;
     updateTransportButtons();
     freezeClocks(); // server froze its clocks too
-    logLine(res.active
-      ? `headphone cue is on "${res.active}" - re-evaluate (${chordLabel('mod+enter')}) to resume playback`
-      : device
-        ? `cue device saved, but the engine came up WITHOUT a cue pair - check it is plugged in`
-        : `headphone cue is off - re-evaluate (${chordLabel('mod+enter')}) to resume playback`, device && !res.active);
+    if (device && !res.active) logLine('cue device saved, but the engine came up WITHOUT a cue pair - check it is plugged in', true);
+    else sayResume(res.active ? `headphone cue is on "${res.active}"` : 'headphone cue is off');
     setAudioDeviceWarning(res.warning);
     previewSink.for = undefined; // a new cue device: the audition routing is re-derived
     syncPreviewRouting();
@@ -24133,6 +24298,7 @@ audioCueSelect.addEventListener('change', async () => {
     audioDeviceSelect.disabled = false;
     refreshAudioDevices().catch(() => {});
     refreshStatus().catch(() => {});
+    endPrompt('engine-restart'); // said done, or failed: either way it is not restarting now
   }
 });
 
@@ -24141,7 +24307,7 @@ async function chooseWebCue(device, pair) {
   audioCueSelect.disabled = true;
   try {
     const res = await api('POST', '/api/audioCueDevice', { device, pair });
-    logLine(res.active ? `headphone cue on ${res.active}` : 'headphone cue off');
+    logLine(res.active ? `headphone cue on ${res.active}` : 'headphone cue off', 'ok');
     previewSink.for = undefined; // a new cue device: the audition routing is re-derived
     syncPreviewRouting();
     if (mixModeOn) mixRefresh();
@@ -24159,7 +24325,7 @@ async function chooseWebOutputChannels(channels) {
   try {
     const res = await api('POST', '/api/audioOutputChannels', { channels });
     renderChannelChoices(res.outputChannelChoices, res.outputChannels, res.audibleChannels);
-    logLine(res.outputChannels === 2 ? 'every .o(n) now plays to channels 1/2' : `.o(n) now wraps at ${res.outputChannels / 2} stereo pairs`);
+    logLine(res.outputChannels === 2 ? 'every .o(n) now plays to channels 1/2' : `.o(n) now wraps at ${res.outputChannels / 2} stereo pairs`, 'ok');
   } catch (e) {
     logLine(e.message ?? String(e), true);
     refreshAudioDevices().catch(() => {});
@@ -24179,7 +24345,7 @@ audioChannelSelect.addEventListener('change', async () => {
   audioDeviceSelect.disabled = true;
   engineStatus.textContent = 'restarting engine…';
   engineStatus.className = 'status';
-  logLine(`using ${channels} output channels - restarting the engine…`);
+  logLine({ text: `using ${channels} output channels - restarting the engine…`, level: 'prompt', step: 'engine-restart' });
   try {
     const res = await api('POST', '/api/audioOutputChannels', { channels });
     stopHighlighting();
@@ -24187,9 +24353,7 @@ audioChannelSelect.addEventListener('change', async () => {
     updateTransportButtons();
     freezeClocks(); // server froze its clocks too
     renderChannelChoices(res.outputChannelChoices, res.outputChannels, res.audibleChannels);
-    logLine(res.outputChannels === 2
-      ? `every .o(n) now plays to channels 1/2 - re-evaluate (${chordLabel('mod+enter')}) to resume playback`
-      : `.o(n) now wraps at ${res.outputChannels / 2} stereo pairs - re-evaluate (${chordLabel('mod+enter')}) to resume playback`);
+    sayResume(res.outputChannels === 2 ? 'every .o(n) now plays to channels 1/2' : `.o(n) now wraps at ${res.outputChannels / 2} stereo pairs`);
   } catch (e) {
     logLine(e.message ?? String(e), true);
     refreshAudioDevices().catch(() => {}); // put the control back to what the engine actually has
@@ -24197,6 +24361,7 @@ audioChannelSelect.addEventListener('change', async () => {
     audioChannelSelect.disabled = false;
     audioDeviceSelect.disabled = false;
     refreshStatus().catch(() => {});
+    endPrompt('engine-restart'); // said done, or failed: either way it is not restarting now
   }
 });
 
@@ -24212,11 +24377,11 @@ async function chooseWebAudioOutput(value) {
   try {
     if (value === AUDIO_REVEAL) {
       await api('POST', '/api/audioDevice', { reveal: true });
-      logLine('the browser has named its audio outputs - pick one from the menu');
+      logLine('the browser has named its audio outputs - pick one from the menu', 'ok');
     } else {
       const device = value || null;
       await api('POST', '/api/audioDevice', { device });
-      logLine(`audio output is now ${device ?? 'the system default'}`);
+      logLine(`audio output is now ${device ?? 'the system default'}`, 'ok');
     }
   } catch (e) {
     // A refused permission lands here too, and says so in the browser's own words.
@@ -24239,7 +24404,7 @@ audioDeviceSelect.addEventListener('change', async () => {
   audioDeviceSelect.disabled = true;
   engineStatus.textContent = 'restarting engine…';
   engineStatus.className = 'status';
-  logLine(`switching audio output to ${label} - restarting the engine…`);
+  logLine({ text: `switching audio output to ${label} - restarting the engine…`, level: 'prompt', step: 'engine-restart' });
   try {
     // The server rebuilds the combined device around the new output device on the way through, so
     // the input layout can change here too - and its warning is the one thing that says whether
@@ -24249,7 +24414,7 @@ audioDeviceSelect.addEventListener('change', async () => {
     playing = false;
     updateTransportButtons();
     freezeClocks(); // server froze its clocks too
-    logLine(`audio output is now ${label} - re-evaluate (${chordLabel('mod+enter')}) to resume playback`);
+    sayResume(`audio output is now ${label}`);
     setAudioDeviceWarning(warning);
     refreshAudioInputs().catch(() => {});
     // A different interface has a different number of pairs, and the saved channel count is
@@ -24260,6 +24425,7 @@ audioDeviceSelect.addEventListener('change', async () => {
   } finally {
     audioDeviceSelect.disabled = false;
     refreshStatus().catch(() => {});
+    endPrompt('engine-restart'); // said done, or failed: either way it is not restarting now
   }
 });
 
@@ -24301,10 +24467,10 @@ function syncAudioInputApply() {
 }
 
 // The one place a degraded combined device is visible. `warning` is { message, detail }: the panel
-// gets the one line that says what to press, the console gets the paragraph explaining it, and the
-// row's tooltip carries it too for anyone who reads that instead of scrolling back.
+// and the status line get the one line that says what to press, the developer console gets the
+// paragraph explaining it, and the row's tooltip carries it too.
 //
-// The console copy matters because this failure - an unplugged member, or a combined device that
+// The status line matters because this failure - an unplugged member, or a combined device that
 // has lost the device you play through - sounds exactly like everything working, right down to the
 // meters. Only on a change, though: this refreshes every time the settings tab opens, and a warning
 // that reprints itself is one you stop reading.
@@ -24316,7 +24482,7 @@ function setAudioDeviceWarning(warning) {
   // A warning, not an error: in every one of these the audio is still playing - the aggregate has
   // fallen back, or the channel numbers have moved - and the settings tab is already showing the
   // short version next to the control that fixes it.
-  if (message && message !== lastAudioDeviceWarning) logLine(warning.detail ?? message, 'warn');
+  if (message && message !== lastAudioDeviceWarning) logLine(message, 'warn', warning.detail ?? null);
   lastAudioDeviceWarning = message;
 }
 
@@ -24413,7 +24579,7 @@ async function applyWebAudioInputs(uids) {
     audioInputs = layout ?? null;
     renderAudioInputLayout(layout, null);
     setAudioDeviceWarning(warning);
-    logLine(uids.length ? `audio inputs open: ${(layout ?? []).map((d) => d.name).join(' + ')}` : 'audio inputs: the default input, when a pattern asks for one');
+    logLine(uids.length ? `audio inputs open: ${(layout ?? []).map((d) => d.name).join(' + ')}` : 'audio inputs: the default input, when a pattern asks for one', 'ok');
   } catch (e) {
     logLine(e.message ?? String(e), true);
   } finally {
@@ -24428,9 +24594,13 @@ audioInputApply.addEventListener('click', async () => {
   audioInputApply.disabled = true;
   engineStatus.textContent = 'restarting engine…';
   engineStatus.className = 'status';
-  logLine(uids.length
-    ? `combining ${uids.length} input device(s) with the output device - rebuilding the audio device and restarting the engine…`
-    : 'removing the combined audio device - restarting the engine…');
+  logLine({
+    text: uids.length
+      ? `combining ${uids.length} input device(s) with the output device - rebuilding the audio device and restarting the engine…`
+      : 'removing the combined audio device - restarting the engine…',
+    level: 'prompt',
+    step: 'engine-restart',
+  });
   try {
     const { layout, warning } = await api('POST', '/api/audioInputs', { uids });
     stopHighlighting();
@@ -24442,13 +24612,14 @@ audioInputApply.addEventListener('click', async () => {
     audioInputs = layout ?? null; // the input(" popup's channel ranges just changed
     renderAudioInputLayout(layout, null);
     setAudioDeviceWarning(warning);
-    logLine(`audio inputs updated - re-evaluate (${chordLabel('mod+enter')}) to resume playback`);
+    sayResume('audio inputs updated');
     refreshAudioDevices().catch(() => {});
   } catch (e) {
     logLine(e.message ?? String(e), true);
   } finally {
     syncAudioInputApply();
     refreshStatus().catch(() => {});
+    endPrompt('engine-restart'); // said done, or failed: either way it is not restarting now
   }
 });
 
@@ -24667,7 +24838,7 @@ async function readWavetables(files) {
   await api('POST', '/api/files/flush', { pack: WAVETABLE_PACK }).catch((e) => logLine(`wavetables: ${e.message ?? e}`, 'warn'));
   wavetableFolderPick.disabled = false;
   await refreshWavetableFolder();
-  logLine(`wavetables: kept ${kept}${failed ? `, ${failed} could not be read` : ''}`);
+  logLine(`wavetables: kept ${kept}${failed ? `, ${failed} could not be read` : ''}`, 'ok');
   if (devicePanelAt) refreshDevicePanel();
 }
 
@@ -24942,14 +25113,14 @@ function insertSamplesCall(source) {
   const code = ed.getValue();
   const esc = source.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   if (new RegExp(`\\bsamples\\(\\s*(["'\`])${esc}\\1`).test(code)) {
-    logLine(`samples("${source}") is in the buffer already`);
+    logLine(`samples("${source}") is in the buffer already`, 'ok');
     return;
   }
   const lines = code.split('\n');
   let at = 0;
   while (at < lines.length && /^\s*\/\/\s*@/.test(lines[at])) at += 1;
   ed.replaceRange(`samples("${source}")\n`, { line: at, ch: 0 }, { line: at, ch: 0 }, '+samples');
-  logLine(`added samples("${source}")`);
+  logLine(`added samples("${source}")`, 'ok');
   if (ed === cm) evaluate(false, { byHand: true });
   else evalDeckB(false, { byHand: true });
 }
@@ -25081,7 +25252,7 @@ async function saveSamplesDir(dir) {
   try {
     const res = await api('POST', '/api/samplesDir', { dir });
     samplesDirInput.value = res.dir;
-    logLine(`sample library folder is now ${res.dir}`);
+    logLine(`sample library folder is now ${res.dir}`, 'ok');
     loadSamples().catch(() => {}); // refresh the sounds browser against the new root
   } catch (e) {
     logLine(e.message ?? String(e), true);
@@ -25135,7 +25306,7 @@ wipRetentionSelect.addEventListener('change', async () => {
     const res = await api('POST', '/api/patterns/wip/retention', { months });
     logLine(months
       ? `keeping sessions for ${months} month${months === 1 ? '' : 's'} - deleted ${res.deleted}, freed ${(res.freed / 1048576).toFixed(0)}mb`
-      : 'keeping every session until you delete it');
+      : 'keeping every session until you delete it', 'ok');
     refreshPatternFiles();
     refreshWipRetention();
   } catch (e) {
@@ -25164,7 +25335,7 @@ djRegionsSelect.addEventListener('change', async () => {
     djRegionsMode = mode;
     logLine(mode === 'on'
       ? "DJ decks will open with each song's loop regions holding"
-      : 'DJ decks will open with loop regions off - songs run start to end');
+      : 'DJ decks will open with loop regions off - songs run start to end', 'ok');
   } catch (e) {
     logLine(e.message ?? String(e), true);
     refreshDjRegions().catch(() => {});
@@ -25202,7 +25373,7 @@ nodeEngineToggle.addEventListener('change', async () => {
     playing = false;
     updateTransportButtons();
     freezeClocks();
-    logLine(`engine ${node ? 'without sclang' : 'on sclang'} - re-evaluate (${chordLabel('mod+enter')}) to resume playback`);
+    sayResume(`engine ${node ? 'without sclang' : 'on sclang'}`);
   } catch (e) {
     logLine(e.message ?? String(e), true);
   } finally {
@@ -25223,7 +25394,7 @@ async function refreshPreferVst3() {
 preferVst3Toggle.addEventListener('change', async () => {
   try {
     const { enabled } = await api('POST', '/api/preferVst3', { enabled: preferVst3Toggle.checked });
-    logLine(`prefer VST3 over VST2: ${enabled ? 'on' : 'off'}`);
+    logLine(`prefer VST3 over VST2: ${enabled ? 'on' : 'off'}`, 'ok');
     loadKnownPlugins().catch(() => {}); // refresh the browser + autocomplete pool
   } catch (e) {
     logLine(e.message ?? String(e), true);
@@ -25257,7 +25428,7 @@ midiClockSelect.addEventListener('change', async () => {
   midiClockSelect.disabled = true;
   try {
     const { active } = await api('POST', '/api/midiClock', { device });
-    logLine(active ? `midi clock out: ${active}` : 'midi clock out: off');
+    logLine(active ? `midi clock out: ${active}` : 'midi clock out: off', 'ok');
   } catch (e) {
     logLine(e.message ?? String(e), true);
   } finally {
@@ -25311,7 +25482,7 @@ mixFeedbackSelect.addEventListener('change', async () => {
     const { active, meters } = await api('POST', '/api/mix/feedback', { device });
     logLine(active
       ? `desk talk-back: ${active}${meters ? ' (lamps and meters)' : ' (lamps - no meter addresses known for this one)'}`
-      : 'desk talk-back: off');
+      : 'desk talk-back: off', 'ok');
   } catch (e) {
     logLine(e.message ?? String(e), true);
   } finally {
@@ -25350,7 +25521,7 @@ linkToggle.addEventListener('change', async () => {
     const state = await api('POST', '/api/link', { enabled: want });
     linkRender(state);
     linkFollow(state.enabled);
-    logLine(state.enabled ? `link: on (${state.peers} peer${state.peers === 1 ? '' : 's'})` : 'link: off');
+    logLine(state.enabled ? `link: on (${state.peers} peer${state.peers === 1 ? '' : 's'})` : 'link: off', 'ok');
   } catch (e) {
     logLine(e.message ?? String(e), true);
     refreshLink().catch(() => {});
@@ -25749,7 +25920,7 @@ function packUseInCall(id) {
     ? packCM.markText({ line: after.from.line, ch: after.from.ch + 1 }, { line: after.to.line, ch: after.to.ch - 1 }, {})
     : null;
   refoldAll(packCM);
-  logLine(`sp("${was}") now plays "${id}"`);
+  logLine(`sp("${was}") now plays "${id}"`, 'ok');
   if (id !== packState.id) openPackById(id);
   else packSyncHead();
   packScheduleEval();
@@ -26396,7 +26567,7 @@ packEntriesEl.addEventListener('drop', (e) => {
     // Nothing this panel can read. What the drag DID carry goes to the console, since that is the
     // one clue to what the app it came from would need supported.
     const types = packDropTypes(dt);
-    packSay('that drag carried no file - see the console', true);
+    packSay('that drag carried no file - see the developer console', true);
     logLine(`pack drop: no file or path in it - it carried ${types.length ? types.map((t) => `${t}: ${JSON.stringify(String(dt.getData(t) ?? '').slice(0, 200))}`).join(' · ') : 'no data at all'}`, 'warn');
     return;
   }
@@ -26436,7 +26607,7 @@ async function packPasteFromClipboard() {
   if (r.skipped.length) return packSay(`${r.files.length ? `added ${r.files.length} · ` : ''}${r.skipped.length === 1 ? `${r.skipped[0]} isn't` : `${r.skipped.length} of them aren't`} a wav, aif, aiff, flac or mp3 that exists`, true);
   if (r.files.length) return;
   if (!r.types.length) return packSay('the clipboard is empty', true);
-  packSay('nothing on the clipboard is a file - see the console', true);
+  packSay('nothing on the clipboard is a file - see the developer console', true);
   logLine(`pack paste: nothing on the clipboard is a file - it carries ${r.types.join(', ')}`, 'warn');
 }
 
@@ -27736,7 +27907,7 @@ function sliceUseInCall(id) {
     ? sliceCM.markText({ line: after.from.line, ch: after.from.ch + 1 }, { line: after.to.line, ch: after.to.ch - 1 }, {})
     : null;
   refoldAll(sliceCM);
-  logLine(`.slices("${was}") now chops on "${id}"`);
+  logLine(`.slices("${was}") now chops on "${id}"`, 'ok');
   if (id !== sliceState.id) openSliceSetById(id, sliceCarry());
   else sliceSyncHead();
   sliceScheduleEval();
@@ -28327,7 +28498,7 @@ function sliceWriteFit(value) {
   sliceCommit();
   sliceSyncFit();
   const where = sliceState.label ? ` for ${sliceState.label.split(' · ').pop()}` : '';
-  logLine(value === null ? `fit off${where}` : `fit ${value === 'auto' ? 'auto' : sliceFitNum(value)}${where}`);
+  logLine(value === null ? `fit off${where}` : `fit ${value === 'auto' ? 'auto' : sliceFitNum(value)}${where}`, 'ok');
 }
 
 /** ÷2 / ×2: try the cycle count either side of the one in force, turning fit on if it was off. */
@@ -30711,7 +30882,7 @@ function closeEnvelopePanel() {
 function envRead() {
   const ctl = samplerctlMod.readSamplerControls(envCM.getValue(), envState.label);
   if (!ctl) {
-    logLine(`the envelope panel closed: track "${envState.label}" is no longer in the buffer`);
+    logLine(`the envelope panel closed: track "${envState.label}" is no longer in the buffer`, 'warn');
     closeEnvelopePanel();
     return false;
   }
@@ -31419,7 +31590,7 @@ async function savePrebake() {
       for (const msg of errors) logLine(`prebake ${msg}`, true);
     } else {
       setPrebakeNote(`saved & ran ✓ · ${PREBAKE_HINT}`);
-      logLine('prebake saved & re-run');
+      logLine('prebake saved & re-run', 'ok');
     }
   } catch (e) {
     setPrebakeNote(e.message ?? String(e), true);
@@ -31701,7 +31872,7 @@ function suggestedPatternName(ed = cm) {
 }
 
 // A save is otherwise silent - Cmd+S writes a file that is usually on a tab you aren't looking at,
-// and the console line confirming it may be collapsed. So pulse both the row it wrote to and the
+// and the status line's confirmation is gone in a second. So pulse both the row it wrote to and the
 // buffer it wrote: between them, one of the two is on screen whatever the sidebar is doing.
 function flashSaved() {
   for (const el of [document.getElementById('saveFlash'), document.querySelector('.file-row.current')]) {
@@ -31716,7 +31887,7 @@ async function writePatternFile(name) {
     saveNameHint = null;
     setCurrentSavedName(name); // this buffer is that file now - later saves go straight here
     checkpointUrl(); // findable in browser history under the name you just gave it
-    logLine(`saved pattern "${name}"`);
+    logLine(`saved pattern "${name}"`, 'ok');
     await refreshPatternFiles(); // re-rendering the list would blow away a flash started before it
     flashSaved();
   } catch (e) {
@@ -31773,7 +31944,7 @@ async function loadPatternFile(name) {
   try {
     const { code } = await api('POST', '/api/patterns/load', { name });
     await openInEditor(code, name);
-    logLine(`loaded pattern "${name}" - ${chordLabel('mod+enter')} to play it`);
+    logLine(`loaded pattern "${name}" - ${chordLabel('mod+enter')} to play it`, 'ok');
   } catch (e) {
     logLine(e.message ?? String(e), true);
   }
@@ -31785,7 +31956,7 @@ async function loadWipFile(entry) {
     // Reopened as itself: this session goes on recording the buffer, and reaches the top of the
     // list on the first edit. An unnamed session stays unnamed until you keep it.
     await openInEditor(code, null, entry.id);
-    logLine(`loaded session "${entry.label}" - hit save to keep it under a name`);
+    logLine(`loaded session "${entry.label}" - hit save to keep it under a name`, 'ok');
   } catch (e) {
     logLine(e.message ?? String(e), true);
   }
@@ -31807,7 +31978,7 @@ async function keepWipFile(entry) {
     // name, so the editor comes away pointed at that pattern. Keeping any *other* session only
     // files it away and leaves the buffer where it was.
     if (entry.id === wipSessionId && !currentSavedName) setCurrentSavedName(name);
-    logLine(`kept session "${entry.label}" as pattern "${name}"`);
+    logLine(`kept session "${entry.label}" as pattern "${name}"`, 'ok');
     refreshPatternFiles();
   } catch (e) {
     logLine(e.message ?? String(e), true);
@@ -31822,7 +31993,7 @@ async function deleteWipFile(entry) {
   if (!go) return;
   try {
     await api('POST', '/api/patterns/wip/delete', { id: entry.id });
-    logLine(`deleted session "${entry.label}"`);
+    logLine(`deleted session "${entry.label}"`, 'ok');
     refreshPatternFiles();
   } catch (e) {
     logLine(e.message ?? String(e), true);
@@ -31841,7 +32012,7 @@ async function renamePatternFile(name) {
   try {
     await api('POST', '/api/patterns/rename', { from: name, to });
     if (currentSavedName === name) setCurrentSavedName(to); // the open pattern followed its file
-    logLine(`renamed pattern "${name}" to "${to}"`);
+    logLine(`renamed pattern "${name}" to "${to}"`, 'ok');
     refreshPatternFiles();
   } catch (e) {
     logLine(e.message ?? String(e), true);
@@ -31859,7 +32030,7 @@ async function deletePatternFile(name) {
     // Deleting the pattern you have open cuts the buffer loose rather than leaving save pointed at
     // a file that isn't there - the code is still in the editor, it just needs a name again.
     if (currentSavedName === name) setCurrentSavedName(null);
-    logLine(`deleted pattern "${name}"`);
+    logLine(`deleted pattern "${name}"`, 'ok');
     refreshPatternFiles();
   } catch (e) {
     logLine(e.message ?? String(e), true);
@@ -31877,7 +32048,7 @@ async function newPatternFile() {
   setCurrentSavedName(null);
   logLine(had
     ? 'new pattern - the previous buffer is under "work in progress" below'
-    : 'new pattern - write it, then hit save to keep it under a name');
+    : 'new pattern - write it, then hit save to keep it under a name', 'ok');
   cm.focus();
 }
 
@@ -32127,7 +32298,7 @@ async function addDroppedSamples(files, at, ed = cm) {
   if (!refs.length) return;
   if (at) ed.replaceRange(refs.map((r) => `s(${JSON.stringify(r)})`).join('\n'), at);
   const where = web ? 'kept in this browser' : 'added to the files pack, played from where they are';
-  logLine(`${where}: ${refs.join(', ')}${at ? '' : ` - play with s(${JSON.stringify(refs[0])})`}`);
+  logLine(`${where}: ${refs.join(', ')}${at ? '' : ` - play with s(${JSON.stringify(refs[0])})`}`, 'ok');
   if (shadowed) logLine('your sample library has a folder called "files", which plays in place of the files pack - rename the folder to hear what was dropped', true);
   loadSamples(); // the sounds tab lists the pack
 }
@@ -32389,19 +32560,19 @@ function runMidiImport() {
   logLine(
     `midi import: ${st.file.name} → ${names.length} piano roll${names.length === 1 ? '' : 's'} (${names.join(', ')})` +
       `${takeKey ? ` in ${key}` : ''} - the notes are in the pianorolls block at the bottom; double-click a` +
-      ` pianoroll name to edit or convert one, and add a .synth() then ${chordLabel('mod+enter')} to play`,
+      ` pianoroll name to edit or convert one, and add a .synth() then ${chordLabel('mod+enter')} to play`, 'ok',
   );
   if (unquantized) {
     logLine(
       `midi import: ${unquantized} lane${unquantized === 1 ? '' : 's'} sat on no grid, so ` +
-        `${unquantized === 1 ? 'it was' : 'they were'} drawn on fine cells to keep the timing`,
+        `${unquantized === 1 ? 'it was' : 'they were'} drawn on fine cells to keep the timing`, 'warn',
     );
   }
-  if (reKeyed) logLine(`midi import: re-keyed the buffer from ${reKeyed} to ${key} (setscale is global)`, true);
+  if (reKeyed) logLine(`midi import: re-keyed the buffer from ${reKeyed} to ${key} (setscale is global)`, 'warn');
 }
 
 // ---------------------------------------------------------------------------------------------
-// Minimizable sidebar + console - collapsed state persists per browser.
+// Minimizable sidebar - collapsed state persists per browser.
 // ---------------------------------------------------------------------------------------------
 
 // The state lives in one attribute on <html>, which index.html has already stamped from the same
@@ -32419,7 +32590,6 @@ function initCollapsible(attr, toggleBtn, storageKey) {
 }
 
 const setSidebarCollapsed = initCollapsible('data-sidebar-collapsed', sidebarToggle, 'poptart-sidebar-collapsed');
-initCollapsible('data-console-collapsed', consoleToggle, 'poptart-console-collapsed');
 
 // ---------------------------------------------------------------------------------------------
 // Themes: presets are palette blocks in style.css (`:root[data-theme="…"]`); the theme editor
@@ -32599,7 +32769,7 @@ function saveTheme() {
   themeNameInput.value = '';
   rebuildThemeOptions();
   applyTheme(name);
-  logLine(existed ? `updated theme "${name}"` : `saved theme "${name}"`);
+  logLine(existed ? `updated theme "${name}"` : `saved theme "${name}"`, 'ok');
 }
 
 // The theme in use, as a file (theme-file.js). Every color is written out, not just the ones that
@@ -32617,7 +32787,7 @@ function exportTheme() {
   a.download = file;
   a.click();
   URL.revokeObjectURL(url);
-  logLine(`exported theme "${name}" as ${file}`);
+  logLine(`exported theme "${name}" as ${file}`, 'ok');
 }
 
 async function importTheme(file) {
@@ -32639,8 +32809,8 @@ async function importTheme(file) {
   writeSavedThemes(map);
   rebuildThemeOptions();
   applyTheme(name);
-  logLine(`imported theme "${name}"`);
-  if (theme.dropped) logLine(`${theme.dropped} entr${theme.dropped === 1 ? 'y' : 'ies'} in ${file.name} were not a known color and were left out`, true);
+  logLine(`imported theme "${name}"`, 'ok');
+  if (theme.dropped) logLine(`${theme.dropped} entr${theme.dropped === 1 ? 'y' : 'ies'} in ${file.name} were not a known color and were left out`, 'warn');
 }
 
 const themeImportInput = document.getElementById('themeImportInput');
@@ -32681,7 +32851,7 @@ themeResetBtn.addEventListener('click', () => {
     writeSavedThemes(map);
     rebuildThemeOptions();
     applyTheme(PRESET_THEMES.includes(base) ? base : 'poptart');
-    logLine(`deleted theme "${cur}"`);
+    logLine(`deleted theme "${cur}"`, 'ok');
   }
 });
 
@@ -32862,7 +33032,7 @@ addBuiltinHotkey('conf', () => {
 addBuiltinHotkey('capture', async () => {
   const waiting = pinsPending;
   await settlePluginState();
-  logLine(waiting ? 'plugin edits written into the code' : 'no plugin edits waiting to be written');
+  logLine(waiting ? 'plugin edits written into the code' : 'no plugin edits waiting to be written', 'ok');
 });
 
 // app+m - toggle the open piano roll's computer keyboard (its ⌨ button).
@@ -33553,7 +33723,7 @@ async function exitDjMode(keep = 'restore') {
         cm.setValue(code);
         forgetExpandedFolds();
         setCurrentSavedName(name);
-        logLine(`DJ mode off - "${name ?? 'deck B'}" is in the editor (stopped - play it when ready)`);
+        logLine(`DJ mode off - "${name ?? 'deck B'}" is in the editor (stopped - play it when ready)`, 'ok');
         finishDjExit();
         return;
       }
@@ -33563,7 +33733,7 @@ async function exitDjMode(keep = 'restore') {
       forgetExpandedFolds(); // a new buffer here, as any file opened into it is (see openInEditor)
       setCurrentSavedName(deckBFileName);
       clearPatternRegions('b'); // the re-eval below rebuilds them as deck A's, in the main editor
-      logLine(`DJ mode off - "${deckBFileName ?? 'deck B'}" is the set (promoted: ${res.promoted.join(', ')})`);
+      logLine(`DJ mode off - "${deckBFileName ?? 'deck B'}" is the set (promoted: ${res.promoted.join(', ')})`, 'ok');
       finishDjExit();
       await evaluate(true); // finds every promoted track already playing; reprograms nothing
       return;
@@ -33571,7 +33741,7 @@ async function exitDjMode(keep = 'restore') {
     if (keep === 'a' && songPanes.a.song) {
       // "Keep this pane" promises the main editor survives - but this pane is a FILE, and the
       // single-editor world can't hold one (the complete-mix oddment, from the other side).
-      logLine('deck A holds a song file - a file can\'t be kept as the main editor; stop it and leave DJ mode with restore');
+      logLine('deck A holds a song file - a file can\'t be kept as the main editor; stop it and leave DJ mode with restore', 'warn');
       return;
     }
     // The app's own dialog, not the browser's: this is the one question that can lose a set's
@@ -33595,9 +33765,9 @@ async function exitDjMode(keep = 'restore') {
       await api('POST', '/api/mix/clear', { deck: 'a' });
       clearPatternRegions('a');
       await openInEditor(preMix.code, preMix.savedName, preMix.wipSession);
-      logLine('DJ mode off - your pre-mix song is back (re-evaluate to play it)');
+      logLine('DJ mode off - your pre-mix song is back (re-evaluate to play it)', 'ok');
     } else {
-      logLine('DJ mode off');
+      logLine('DJ mode off', 'ok');
     }
     finishDjExit();
   } catch (e) {
@@ -33762,7 +33932,7 @@ async function loadDeckBFile(value = document.getElementById('deckBFile').value)
       deckBCM.setValue(`// ♪ ${title}\n// ${item.path}\n// ${m}:${s}${res.bpm ? ` · ${res.bpm} bpm` : ''}`);
       deckBCM.setOption('readOnly', true);
       songPanes.b.tookLoad(res, item.path, title);
-      logLine(songLoadLine('b', res, title));
+      logLine(songLoadLine('b', res, title), 'ok');
     } else {
       const { code } = await api('POST', '/api/patterns/load', { name: value });
       songPanes.b.clear();
@@ -33773,7 +33943,7 @@ async function loadDeckBFile(value = document.getElementById('deckBFile').value)
       forgetExpandedFolds(deckBCM);
       refoldAll(deckBCM);
       deckBFileName = value;
-      logLine(`deck B loaded "${value}" - play it when ready`);
+      logLine(`deck B loaded "${value}" - play it when ready`, 'ok');
     }
     if (mixModeOn) mixRefresh(); // the old song's stems left the strip; a song track arrived
     return true;
@@ -33799,12 +33969,12 @@ async function loadDeckAFile(value = document.getElementById('deckAFile').value)
         deck: 'a', path: item.path, bpm: item.bpm, key: item.key, title,
       });
       songPanes.a.tookLoad(res, item.path, title);
-      logLine(songLoadLine('a', res, title));
+      logLine(songLoadLine('a', res, title), 'ok');
     } else {
       songPanes.a.clear(); // a pattern takes the deck back from any song it held
       const { code } = await api('POST', '/api/patterns/load', { name: value });
       await openInEditor(code, value);
-      logLine(`deck A loaded "${value}" - play it when ready`);
+      logLine(`deck A loaded "${value}" - play it when ready`, 'ok');
     }
     if (mixModeOn) mixRefresh(); // its old stems left the strip; a song track may have arrived
     return true;
@@ -33837,7 +34007,7 @@ async function newDeckTrack(deck) {
       refoldAll(deckBCM);
       deckBFileName = null;
       deckBCM.focus();
-      logLine('deck B: new track - write it, then play it when ready');
+      logLine('deck B: new track - write it, then play it when ready', 'ok');
     }
     djSetActiveDeck(deck);
     mixRefresh(); // the old song's stems left the strip
@@ -34193,7 +34363,7 @@ function makeSongPane(deck) {
         sb.gridDetected != null && `beatgrid at ${songFmt(sb.anchorSec ?? 0, true)} (~${Math.round(sb.gridDetected * 100)}%)`,
         sb.keyDetected != null && `${sb.musicalKey} (~${Math.round(sb.keyDetected * 100)}%)`,
       ].filter(Boolean).join(' · ');
-      logLine(`${D} ♪ analyzed: ${bits} - estimates; typing a bpm or cueing on a downbeat overrides`);
+      logLine(`${D} ♪ analyzed: ${bits} - estimates; typing a bpm or cueing on a downbeat overrides`, 'ok');
       P.loadOnsets(); // the transients came with the analysis - the scrub magnet is live from here
     }
     ctlRender();
@@ -34609,7 +34779,7 @@ function makeSongPane(deck) {
 
   function metaPost(patch, said) {
     api('POST', '/api/song/meta', { deck, ...patch })
-      .then((res) => { if (said) logLine(said(res)); })
+      .then((res) => { if (said) logLine(said(res), 'ok'); })
       .catch((e) => logLine(e.message ?? String(e), true));
   }
 
@@ -34644,7 +34814,7 @@ function makeSongPane(deck) {
       items: [
         ['re-analyze this track', () => {
           api('POST', '/api/song/reanalyze', { deck })
-            .then(() => logLine(`${D} re-analyzing - hand anchor forgotten, beatgrid refitting from the audio`))
+            .then(() => logLine(`${D} re-analyzing - hand anchor forgotten, beatgrid refitting from the audio`, 'ok'))
             .catch((err) => logLine(err.message ?? String(err), true));
         }, 'forget the hand-placed anchor and refit the beatgrid from the audio (a typed bpm still stands, as the fit\'s hint)'],
       ],
@@ -35204,7 +35374,7 @@ function djApplyRegionSizes(save) {
   const { decksMin, stripMin } = djRegions;
   // The sizes are px dragged in whatever window they were dragged in, and that window may since
   // have shrunk: cap them here (without rewriting what's stored, so a window back at its old
-  // height comes back to the old division) or the decks and the console get squeezed off.
+  // height comes back to the old division) or the decks and the status line get squeezed off.
   const chrome = 50 + (decksMin ? DJ_RAIL_PX : DJ_MIN_PX.decks);
   const room = Math.max(120, window.innerHeight - chrome);
   let stack = djRegions.stack ? Math.min(djRegions.stack, room) : null;
@@ -35253,7 +35423,7 @@ for (const [id, name] of [['djStackRail', 'stack'], ['djDecksRail', 'decks'], ['
 
 /**
  * Wire one seam. `k` is the region above it in djRegionList(); the geometry is measured once per
- * drag, off the two elements that don't move while it runs (main's top edge and the console's),
+ * drag, off the two elements that don't move while it runs (main's top edge and the status line's),
  * so a folded region is still draggable open.
  */
 function djInitResizeHandle(id, above) {
@@ -35265,7 +35435,7 @@ function djInitResizeHandle(id, above) {
     const k = names.indexOf(above);
     if (k < 0 || k + 1 >= names.length) return; // this seam isn't in play (the stack, unstacked)
     const top = document.querySelector('main').getBoundingClientRect().top;
-    const bottom = document.getElementById('console').getBoundingClientRect().top;
+    const bottom = statusLine.getBoundingClientRect().top;
     const total = bottom - top - (names.length - 1) * DJ_SEAM_PX;
     // Every region's box as this drag begins. The decks are never stored, so they are read as
     // what is left - which is exactly what the layout gives them.
@@ -35332,7 +35502,7 @@ window.addEventListener('resize', () => djApplyRegionSizes()); // re-cap, never 
 //
 // Clicking anywhere in a deck's pane claims it, the way clicking an editor focuses it - the head,
 // the waveform, the code, the empty space beside it. The claim STAYS until the other deck is
-// clicked (touching the mixer, the sidebar or the console doesn't give it up: they belong to
+// clicked (touching the mixer, the sidebar or the status line doesn't give it up: they belong to
 // neither deck), and the pane wears an accent ring so which one is armed is never a guess.
 // Deck A outside DJ mode, always - there is no other deck to mean.
 let djActiveDeck = 'a';
@@ -35476,7 +35646,7 @@ async function songPlay(deck, unquantized = false) {
     // earns a pointer, whichever side it is.
     const xf = Number(document.getElementById('crossfader').value);
     if (deck === 'b' ? xf < -0.9 : xf > 0.9) {
-      logLine(`deck ${U} is faded all the way out - bring the crossfader over to hear it`);
+      logLine(`deck ${U} is faded all the way out - bring the crossfader over to hear it`, 'warn');
     }
     playing = true;
     updateTransportButtons();
@@ -35511,7 +35681,7 @@ function songLoadLine(deck, res, title) {
 function saveFocusedDeck(as = false) {
   const deck = mixModeOn ? djActiveDeck : (activeCM() === deckBCM ? 'b' : 'a');
   if (mixModeOn && songPanes[deck].song) {
-    logLine(`deck ${deck.toUpperCase()} is playing a song file - there is no code on it to save`);
+    logLine(`deck ${deck.toUpperCase()} is playing a song file - there is no code on it to save`, 'warn');
     return;
   }
   if (deck === 'b') saveDeckBFile(as);
@@ -35530,7 +35700,7 @@ async function saveDeckBFile(as = false) {
     await settlePluginState(); // a saved pattern must name the states it actually sounds like
     await api('POST', '/api/patterns/save', { name, code: deckBCM.getValue() });
     deckBFileName = name;
-    logLine(`saved deck B as pattern "${name}"`);
+    logLine(`saved deck B as pattern "${name}"`, 'ok');
     await refreshPatternFiles();
     pulse(document.getElementById('saveFlash'), 'saved-flash');
   } catch (e) {
@@ -35547,7 +35717,7 @@ async function evalDeckB(start, how) {
   if (songPanes.b.song) {
     // The pane holds a file, not code: ▶ is play/resume through the same desk (cycle-quantized
     // against a running deck A server-side); ↻ has nothing to re-evaluate.
-    if (!start) logLine('deck B holds a song - nothing to re-evaluate; ▶ plays/resumes, drag the waveform to scrub');
+    if (!start) logLine('deck B holds a song - nothing to re-evaluate; ▶ plays/resumes, drag the waveform to scrub', 'warn');
     else await songPlay('b');
     return;
   }
@@ -35586,6 +35756,8 @@ async function evalDeckB(start, how) {
     if (newPacks.length) openPackById(newPacks[0], {}, deckBCM); // it has no files - here is where to pick them
     const result = await pending;
     clearEvalMarks(deckBCM);
+    statusClearError('b');
+    endPrompt('resume');
     if (byHand) replayRecord('b', code, start, deckBFileName);
     takeClocks(result);
     registerTunings(result.tunings);
@@ -35620,7 +35792,7 @@ async function evalDeckB(start, how) {
     commitOnEval.push(...filed); // nothing was filed, so nothing is thawed
     clearEvalMarks(deckBCM);
     const where = e.where && deckBCM.getValue() === code ? { ...e.where, deck: 'b' } : null;
-    logLine({ text: `deck B: ${e.message ?? String(e)}`, level: 'error', where, detail: e.detail ?? null });
+    logLine({ text: `deck B: ${e.message ?? String(e)}`, level: 'error', where, detail: e.detail ?? null, deck: 'b' });
   }
 }
 
@@ -36181,7 +36353,7 @@ for (const deck of ['a', 'b']) {
     if (mixLearnArmed) return;
     const next = DECK_TEMPO_RANGES[(DECK_TEMPO_RANGES.indexOf(deckTempoNow[deck].range) + 1) % DECK_TEMPO_RANGES.length];
     api('POST', '/api/mix/decktempo', { deck, range: next })
-      .then((r) => logLine(`deck ${U} tempo range ${r.range === 100 ? 'wide (±100%)' : `±${r.range}%`}`))
+      .then((r) => logLine(`deck ${U} tempo range ${r.range === 100 ? 'wide (±100%)' : `±${r.range}%`}`, 'ok'))
       .catch((e) => logLine(e.message ?? String(e), true));
   });
   mixLearnAttach(fader, `${deck}:tempo`);
@@ -36191,7 +36363,7 @@ for (const deck of ['a', 'b']) {
   // controller's loop encoder - press to loop, turn (scroll over it) to halve or double.
   const loopNow = document.getElementById(`deck${U}Loop`);
   const post = (body, say) => api('POST', '/api/mix/loop', { deck, ...body })
-    .then((r) => { deckLoopRender(deck, r); if (say) logLine(say(r)); })
+    .then((r) => { deckLoopRender(deck, r); if (say) logLine(say(r), 'ok'); })
     .catch((e) => logLine(e.message ?? String(e), true));
   loopNow.addEventListener('click', () => {
     if (mixLearnArmed) return;
@@ -36260,7 +36432,7 @@ for (const deck of ['a', 'b']) {
     api('POST', '/api/mix/livesync', { deck, sync: !deckLiveNow[deck].sync })
       .then((r) => logLine(r.sync
         ? `sync on - deck ${U} rides the master clock`
-        : `sync off - deck ${U} at its own tempo`))
+        : `sync off - deck ${U} at its own tempo`, 'ok'))
       .catch(fail);
   });
   mixLearnAttach(syncBtn, `${deck}:sync`);
@@ -36364,7 +36536,7 @@ async function deckLoopsToggle(deck) {
     const res = await api('POST', '/api/arrangeLoops', { deck, on: !deckLoopsNow[deck] });
     deckLoopsNow[deck] = res.on;
     document.getElementById(`deck${U}Loops`).classList.toggle('on', res.on);
-    logLine(`deck ${U} loops ${res.on ? 'armed - regions hold playback again' : 'off - the song plays through to its end'}`);
+    logLine(`deck ${U} loops ${res.on ? 'armed - regions hold playback again' : 'off - the song plays through to its end'}`, 'ok');
     songEndSetClock(deck, res.arrange ?? null);
     if (arState && arDeck === deck) {
       arSetClock(res.arrange ?? null);
@@ -36393,7 +36565,7 @@ document.getElementById('mixFxKnobWrap').appendChild(mixFxKnob);
 
 function mixFxPost(body, said) {
   return api('POST', '/api/mix/fx', body)
-    .then((r) => { if (said) logLine(said(r)); return r; })
+    .then((r) => { if (said) logLine(said(r), 'ok'); return r; })
     .catch((e) => logLine(e.message ?? String(e), true));
 }
 
@@ -36530,18 +36702,19 @@ mixLearnAttach(mixFxChainEl, 'fxnext', 'fxprev'); // the step pads; shift+click 
 const FX_SWITCH_TARGETS = ['fxassigna', 'fxassignb', 'fxassignab'];
 
 async function mixFxSwitchLearn() {
-  logLine('sweep the FX deck-select switch all the way from its 1 position through to 1 & 2, '
-    + 'pausing at each one. Every position it sends is named below as it arrives');
+  logLine({ text: 'sweep the FX deck-select switch from its 1 position through to 1 & 2, pausing at each one', level: 'prompt', step: 'fx-switch' });
   try {
     const { learned, why } = await api('POST', '/api/mix/midiswitch', { targets: FX_SWITCH_TARGETS });
+    endPrompt('fx-switch');
     if (!learned) {
       logLine(`the switch was not learned: ${why}`, true);
       return;
     }
     const label = (t) => (t === 'fxassignab' ? 'A+B' : `deck ${t.slice(-1).toUpperCase()}`);
     const said = learned.map((b) => `${label(b.target)} \u2190 ${b.kind} ${b.num} (ch ${b.channel})`).join(', ');
-    logLine(`FX deck-select switch learned: ${said}`);
+    logLine(`FX deck-select switch learned: ${said}`, 'ok');
   } catch (e) {
+    endPrompt('fx-switch');
     logLine(e.message ?? String(e), true);
   }
 }
@@ -36711,7 +36884,7 @@ async function fxEditorSave() {
     await api('POST', '/api/mix/fxchain', { save: name, code, knobWet });
     fxEdName = name;
     fxEditorSay(null);
-    logLine(`fx chain "${name}" saved`);
+    logLine(`fx chain "${name}" saved`, 'ok');
     // Saving is also how you audition: put it on the unit if nothing else is there.
     if (!mixFxNow.chain) await mixFxPost({ chain: name });
     else mixRefresh();
@@ -36730,7 +36903,7 @@ async function fxEditorDelete() {
   if (!yes) return;
   try {
     await api('POST', '/api/mix/fxchain', { remove: fxEdName });
-    logLine(`fx chain "${fxEdName}" deleted`);
+    logLine(`fx chain "${fxEdName}" deleted`, 'ok');
     closeFxEditor();
     mixRefresh();
   } catch (e) {
@@ -36872,11 +37045,20 @@ function setMixLearn(on) {
   if (on) inlineWidgetsMod?.mod.endWidgetLearn(true); // one learn mode at a time
   mixLearnArmed = on;
   mixLearnBtn.classList.toggle('on', on);
-  logLine(on
-    ? 'MIDI learn armed - click a control here then move the hardware one, as many as you like; esc or midi again to finish (alt+click unbinds, shift+click on a waveform binds the jog\'s coarse search mode). Every message your controller sends is named below while this is on'
-    : 'MIDI learn off');
-  // The server names incoming messages in the console for as long as this is on, whether or not
-  // a target is armed: without it, a control that won't bind gives you nothing to go on.
+  if (on) {
+    logLine({
+      text: 'MIDI learn - click a control here, then move the hardware one; esc or midi again to finish',
+      level: 'prompt',
+      step: 'midi-learn',
+      detail: 'as many as you like; alt+click unbinds, shift+click on a waveform binds the jog\'s coarse search mode. '
+        + 'Every message your controller sends is named in the developer console while this is on',
+    });
+  } else {
+    endPrompt('midi-learn');
+    logLine('MIDI learn off', 'ok');
+  }
+  // The server names incoming messages in the developer console for as long as this is on, whether
+  // or not a target is armed: without it, a control that won't bind gives you nothing to go on.
   api('POST', '/api/mix/midilearn', { monitor: on })
     .then((res) => {
       // ...and, on the way in, what is bound already. The desk shows nothing about its own
@@ -36887,13 +37069,13 @@ function setMixLearn(on) {
         const say = res.bound
           .map((b) => `${b.target} ← ${b.kind} ${b.num} (ch ${b.channel})`)
           .join(', ');
-        logLine(`already bound: ${say} - alt+click any of those controls to unbind it`);
+        logLine(`already bound: ${say} - alt+click any of those controls to unbind it`, 'info');
         // Learned pads light up only once the desk has a port to write BACK to, which is a
         // separate choice and off until it is made - so a surface whose buttons stay dark is
         // working exactly as configured, and this is the one place that is visible.
         if (!res.feedback) {
           logLine('desk talk-back is off, so nothing lights up on the controller and its meters stay '
-            + 'dark - pick its port in settings → desk talk-back');
+            + 'dark - pick its port in settings → desk talk-back', 'warn');
         }
       }
     })
@@ -36925,15 +37107,15 @@ async function mixLearnDo(target, clear) {
   try {
     if (clear) {
       await api('POST', '/api/mix/midilearn', { target, clear: true });
-      logLine(`${target} unbound - next control?`);
+      logLine({ text: `${target} unbound - next control?`, level: 'prompt', step: 'midi-learn' });
       return;
     }
-    logLine(`learning ${target} - move a MIDI knob…`);
+    logLine({ text: `learning ${target} - move a MIDI knob…`, level: 'prompt', step: 'midi-learn' });
     const learned = await mixLearnOnce(target);
-    if (learned) logLine(`${target} ← ${mixLearnSay(learned)} - next control?`);
+    if (learned) logLine({ text: `${target} ← ${mixLearnSay(learned)}${mixLearnArmed ? ' - next control?' : ''}`, level: mixLearnArmed ? 'prompt' : 'ok', step: 'midi-learn' });
     // A null reply is EITHER the 10s timeout or this poll being superseded by the next
     // control's click - only the timeout (still the latest, still armed) is worth a line.
-    else if (my === mixLearnSeq && mixLearnArmed) logLine(`no CC seen for ${target} - still armed`, true);
+    else if (my === mixLearnSeq && mixLearnArmed) logLine({ text: `no CC seen for ${target} - still armed`, level: 'prompt', step: 'midi-learn' });
   } catch (e) {
     logLine(e.message ?? String(e), true);
   }
@@ -37050,7 +37232,7 @@ for (const deck of ['a', 'b']) {
   btn.addEventListener('click', async () => {
     try {
       const { gated } = await api('POST', '/api/mix/gateall', { deck });
-      logLine(`deck ${deck.toUpperCase()}: ${gated.length} stem${gated.length === 1 ? '' : 's'} muted`);
+      logLine(`deck ${deck.toUpperCase()}: ${gated.length} stem${gated.length === 1 ? '' : 's'} muted`, 'ok');
     } catch (e) {
       logLine(e.message ?? String(e), true);
     }
@@ -37101,7 +37283,7 @@ for (const deck of ['a', 'b']) {
 }
 document.getElementById('deckAUpdate').addEventListener('click', () => {
   if (mixModeOn && songPanes.a.song) {
-    logLine('deck A holds a song - nothing to re-evaluate; ▶ plays/resumes, drag the waveform to scrub');
+    logLine('deck A holds a song - nothing to re-evaluate; ▶ plays/resumes, drag the waveform to scrub', 'warn');
     return;
   }
   evaluate(false, { byHand: true });
@@ -39366,7 +39548,7 @@ async function orgMidiGuide() {
         bound++;
         said.className = 'ask-field org-guide-got';
         said.textContent = `✓ ${mixLearnSay(got)}`;
-        logLine(`${step.target} ← ${mixLearnSay(got)}`);
+        logLine(`${step.target} ← ${mixLearnSay(got)}`, 'ok');
         await orgGuidePause();
       } else {
         said.textContent = 'skipped';
@@ -40634,7 +40816,7 @@ async function saveSnippet() {
     });
     closeSnippetSave();
     const rode = defs.length ? ` (carrying ${defs.map((d) => `${d.kind} "${d.id}"`).join(', ')})` : '';
-    logLine(`kept snippet "${name}"${rode}`);
+    logLine(`kept snippet "${name}"${rode}`, 'ok');
   } catch (e) {
     // No `finally`: a save that worked has already closed the dialog, and re-enabling the button
     // there would only overwrite the message this one leaves on it.
@@ -40743,9 +40925,9 @@ async function insertSnippet(entry, ed = activeCM(), at = null) {
   });
   refoldAll(ed); // the new definitions arrive folded, like every other block
   ed.focus();
-  for (const r of plan.renames) logLine(renameNote(r));
+  for (const r of plan.renames) logLine(renameNote(r), 'warn');
   const n = plan.defs.length;
-  logLine(`inserted snippet "${entry.name}"${n ? `, filing ${n} definition${n === 1 ? '' : 's'}` : ''}`);
+  logLine(`inserted snippet "${entry.name}"${n ? `, filing ${n} definition${n === 1 ? '' : 's'}` : ''}`, 'ok');
 }
 
 // ------------------------------------------------------------------------------------ the browser
@@ -40842,7 +41024,7 @@ function renameSnippetInline(entry, label) {
     try {
       await api('POST', '/api/snippets/rename', { from: entry.name, to });
       if (snippetBrowseState?.sel === entry.name) snippetBrowseState.sel = to;
-      logLine(`renamed snippet "${entry.name}" to "${to}"`);
+      logLine(`renamed snippet "${entry.name}" to "${to}"`, 'ok');
       refreshSnippetList();
     } catch (e) {
       snippetBrowseNote.textContent = e.message ?? String(e);
@@ -40961,7 +41143,7 @@ async function saveSnippetEdit() {
     if (snippetBrowseState !== st) return;
     entry.body = body;
     snippetEditDirty(false);
-    logLine(`kept snippet "${entry.name}"`);
+    logLine(`kept snippet "${entry.name}"`, 'ok');
     // Deliberately no list refresh: it sorts by mtime, and a save would send the row you were on
     // to the top - the entry has already been updated in place above.
   } catch (e) {
@@ -41067,7 +41249,7 @@ async function deleteSnippetFile(entry) {
   try {
     await api('POST', '/api/snippets/delete', { name: entry.name });
     if (snippetBrowseState?.sel === entry.name) snippetBrowseState.sel = null;
-    logLine(`deleted snippet "${entry.name}"`);
+    logLine(`deleted snippet "${entry.name}"`, 'ok');
     refreshSnippetList();
   } catch (e) {
     snippetBrowseNote.textContent = e.message ?? String(e);
@@ -41190,7 +41372,7 @@ async function padsToRoll(ed, take) {
   refoldAll(ed);
   evalEditor(ed);
   const n = res.notes.length;
-  logLine(`to piano roll: ${n} hit${n === 1 ? '' : 's'} into a new roll "${rollId}" on "${trackId}" (${res.mode} rows)`);
+  logLine(`to piano roll: ${n} hit${n === 1 ? '' : 's'} into a new roll "${rollId}" on "${trackId}" (${res.mode} rows)`, 'ok');
 }
 
 // The literal becomes the control's call, and the buffer is evaluated so the control is drawn.
@@ -41259,6 +41441,8 @@ function openEditorMenu(ed, e) {
       learnable.learn();
     }, learnable.kind === 'pads'
       ? 'the next pad you hit is these pads\' first'
+      : ['steps', 'matrix', 'sliders'].includes(learnable.kind)
+        ? 'trace it on the controller: its first item, the last of the first row, the far corner'
       : `the next ${learnable.kind === 'toggle' || learnable.kind === 'button' ? 'key, pad or button' : 'knob or fader'} you move drives this ${learnable.kind}()`]);
   }
   // A number under the caret, drawn as a control: inside a `.param()` it takes the device
@@ -41505,7 +41689,7 @@ async function duplicateTrack(ed, block) {
   logLine(`duplicated ${src.label} as ${to}`
     + (own.length ? ` with its own ${own.join(', ')}` : '')
     + (painted ? `, painted where ${src.label} is` : '')
-    + ' - evaluate to hear it');
+    + ' - evaluate to hear it', 'ok');
 }
 
 document.addEventListener('contextmenu', (e) => {
@@ -41877,7 +42061,7 @@ async function deleteReplay(r) {
     await api('POST', '/api/replays/delete', { id: r.id });
     if (replayView?.id === r.id) closeReplay(); // after the delete: a failed one leaves it open
 
-    logLine(`deleted the replay of ${replayWhen(r.started)}`);
+    logLine(`deleted the replay of ${replayWhen(r.started)}`, 'ok');
     refreshReplays();
   } catch (e) {
     logLine(e.message ?? String(e), true);
@@ -42063,7 +42247,7 @@ function replayTick() {
   replayDraw();
   if (t >= last) {
     replayPause();
-    logLine('replay: that was the last eval of the night');
+    logLine('replay: that was the last eval of the night', 'ok');
     return;
   }
   v.raf = requestAnimationFrame(replayTick);
@@ -42231,7 +42415,7 @@ replayRetentionSelect.addEventListener('change', async () => {
     const res = await api('POST', '/api/replays/retention', { days });
     logLine(days
       ? `keeping replays for ${days} day${days === 1 ? '' : 's'} - deleted ${res.deleted}`
-      : 'keeping every replay until you delete it');
+      : 'keeping every replay until you delete it', 'ok');
     refreshReplays();
     refreshReplayRetention();
   } catch (e) {
@@ -42558,7 +42742,7 @@ function openArrangePainter(deck = mixModeOn ? djActiveDeck : 'a') {
       arCM.replaceRange(`${gap}${text}`, arCM.posFromIndex(code.length));
     }
     arRefold();
-    logLine(`arrangement made: ${labels.length} track${labels.length === 1 ? '' : 's'}, ${bars} bars on a loop, every one playing throughout - carve it up`);
+    logLine(`arrangement made: ${labels.length} track${labels.length === 1 ? '' : 's'}, ${bars} bars on a loop, every one playing throughout - carve it up`, 'ok');
     def = arFindDef();
     arScheduleEval();
   }
@@ -43077,7 +43261,7 @@ const groupClipNoted = new Set();
 function arNoteGroupClip(label) {
   if (groupClipNoted.has(label) || !arState?.rows.some((r) => r.label === label && r.group)) return;
   groupClipNoted.add(label);
-  logLine(`clips on ${label} gate the whole ${label} submix - clear ${label} (right-click its row) to pass its tracks through again`);
+  logLine(`clips on ${label} gate the whole ${label} submix - clear ${label} (right-click its row) to pass its tracks through again`, 'warn');
 }
 
 /**
@@ -43116,7 +43300,7 @@ function arCreateGroup(labels, name, ed = arCM) {
   arApplyEdits(ed, res.edits);
   foldsOf(ed).collapsed.delete(res.name); // just made, so it wants to be seen
   refoldAll(ed);
-  logLine(`${res.name} is a group of ${res.members.join(', ')} - they mix into it, so a .postgain() or .fx() on ${res.name} takes all of them`);
+  logLine(`${res.name} is a group of ${res.members.join(', ')} - they mix into it, so a .postgain() or .fx() on ${res.name} takes all of them`, 'ok');
   // The painter's buffer is live, so it re-evaluates; a grouping made while WRITING waits for
   // your own cmd+enter, since the buffer around it may be half-typed - and so does one made in the
   // other deck's code while the painter shows this one.
@@ -43140,7 +43324,7 @@ function arUngroup(label, ed = arCM) {
   arApplyEdits(ed, res.edits);
   foldsOf(ed).collapsed.delete(label);
   refoldAll(ed);
-  logLine(`${label} is not a group any more - what was in it plays on its own`);
+  logLine(`${label} is not a group any more - what was in it plays on its own`, 'ok');
   if (arState && arCM === ed) { arRefreshRows(); drawArrange(); arScheduleEval(); } // see arCreateGroup on why only the painter re-evals
   return true;
 }
@@ -43152,7 +43336,7 @@ function arTakeOut(label, ed = arCM) {
   if (res.error) { logLine(`ungroup: ${res.error}`, true); return false; }
   arApplyEdits(ed, res.edits);
   refoldAll(ed);
-  logLine(`${label} is out of ${res.parent}`);
+  logLine(`${label} is out of ${res.parent}`, 'ok');
   if (arState && arCM === ed) { arRefreshRows(); drawArrange(); arScheduleEval(); } // see arCreateGroup on why only the painter re-evals
   return true;
 }
@@ -43473,7 +43657,7 @@ function arUnlinkClips(targets) {
   drawArrange();
   logLine(shared.length === 1
     ? '1 clip has notes of its own now - the clips it was linked to are unchanged'
-    : `${shared.length} clips have notes of their own now - the clips they were linked to are unchanged`);
+    : `${shared.length} clips have notes of their own now - the clips they were linked to are unchanged`, 'ok');
 }
 
 /**
@@ -44743,7 +44927,7 @@ function arToggleMute(targets) {
   }
   writeArrangeCall();
   drawArrange();
-  logLine(`${muting ? 'muted' : 'unmuted'} ${clips.length} clip${clips.length === 1 ? '' : 's'}`);
+  logLine(`${muting ? 'muted' : 'unmuted'} ${clips.length} clip${clips.length === 1 ? '' : 's'}`, 'ok');
 }
 
 /** A loop region over `span` - the menu's way to one, beside dragging in the loops strip. */
@@ -45357,7 +45541,7 @@ function arPickClip(clip, e) {
 }
 
 // Nothing was refused here and nothing is broken - the gesture just has no target yet - so these
-// go out as warnings rather than errors: no red pulse on the collapsed console for a keystroke
+// go out as warnings rather than errors: nothing standing red on the status line for a keystroke
 // that was simply early.
 function arTimeHint() {
   logLine('the time ops need a region - select clips, pick a loop, drag across the rows with the arrow tool, or shift-drag the loops strip', 'warn');
@@ -45404,7 +45588,7 @@ function arCopyTime({ cut = false } = {}) {
   const clips = arClipsIn(a, b, rows);
   arClipboard = { width: b - a, clips };
   arClipSource = 'clips';
-  logLine(`${cut ? 'cut' : 'copied'} ${clips.length} clip${clips.length === 1 ? '' : 's'} over ${arFmtBars(b - a)}${rows ? ` on ${rows.size} track${rows.size === 1 ? '' : 's'}` : ''} - ${chordLabel('mod+v')} pastes them`);
+  logLine(`${cut ? 'cut' : 'copied'} ${clips.length} clip${clips.length === 1 ? '' : 's'} over ${arFmtBars(b - a)}${rows ? ` on ${rows.size} track${rows.size === 1 ? '' : 's'}` : ''} - ${chordLabel('mod+v')} pastes them`, 'ok');
   if (!cut) return;
   arClearTime(a, b, rows);
   arSyncControls();
@@ -45623,7 +45807,7 @@ function arCreateBlock(label) {
     arCM.replaceRange(`${gap}${text}\n`, arCM.posFromIndex(code.length));
   }
   arRefold();
-  logLine(`new track ${label}: silent until you give it a sound (its clips were waiting for it)`);
+  logLine(`new track ${label}: silent until you give it a sound (its clips were waiting for it)`, 'warn');
   if (arState) arRefreshRows();
   arScheduleEval();
   return true;
@@ -45719,7 +45903,7 @@ function arRenameBlock(from, to) {
   arRefold();
   arScheduleEval();
   drawArrange();
-  logLine(`renamed ${from} to ${to}`);
+  logLine(`renamed ${from} to ${to}`, 'ok');
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -45766,7 +45950,7 @@ function arFollowHandRenames() {
     if (!edits.length) continue;
     apply(edits);
     if (arState) { arApplyRename(map); arRefreshRows(); drawArrange(); }
-    logLine(`${old.label} is ${to} now - its clips followed (${chordLabel('mod+z')} undoes)`);
+    logLine(`${old.label} is ${to} now - its clips followed (${chordLabel('mod+z')} undoes)`, 'ok');
     now = snapshot();
     arLastBlocks[arPassDeck] = now;
   }
@@ -46290,7 +46474,7 @@ function arAutoCopySel({ cut = false } = {}) {
   const points = arAutoPointsIn(a, b);
   arAutoClipboard = { width: b - a, points };
   arClipSource = 'auto';
-  logLine(`${cut ? 'cut' : 'copied'} ${points.length} breakpoint${points.length === 1 ? '' : 's'} over ${arFmtBars(b - a)} - ${chordLabel('mod+v')} pastes them`);
+  logLine(`${cut ? 'cut' : 'copied'} ${points.length} breakpoint${points.length === 1 ? '' : 's'} over ${arFmtBars(b - a)} - ${chordLabel('mod+v')} pastes them`, 'ok');
   if (!cut || !arAutoEditable()) return;
   arAutoClearSpan(a, b);
   arAutoLanded();
@@ -46452,7 +46636,7 @@ function arrangeUnlock() {
     .then((res) => {
       arSetClock(res.arrange ?? null);
       songEndSetClock(deck, res.arrange ?? null);
-      logLine(res.released ? `[arrange] loop ${res.released} released` : '[arrange] no loop to release');
+      logLine(res.released ? `[arrange] loop ${res.released} released` : '[arrange] no loop to release', 'ok');
       if (arState) drawArrange();
       // The grid window in hand was walked through the clock as it was - looping - so from here on
       // it lights the loop's bars while playback runs on.
@@ -47277,7 +47461,7 @@ function initArrangeCanvas() {
         arSyncControls();
         writeArrangeCall();
         drawArrange();
-        logLine(`cleared ${arFmtBars(b - a)}${rows ? ` on ${rows.size} track${rows.size === 1 ? '' : 's'}` : ''}`);
+        logLine(`cleared ${arFmtBars(b - a)}${rows ? ` on ${rows.size} track${rows.size === 1 ? '' : 's'}` : ''}`, 'ok');
       } else arDeleteClips([...arState.sel]);
       e.preventDefault();
       return;
@@ -47787,8 +47971,8 @@ projectorFeedToggle.addEventListener('change', () => setProjectorFeed(projectorF
 projectorFeedCopyBtn.addEventListener('click', async () => {
   try {
     await navigator.clipboard.writeText(projectorFeedUrl());
-    logLine(`copied the projector feed's address: ${projectorFeedUrl()}`);
+    logLine(`copied the projector feed's address: ${projectorFeedUrl()}`, 'ok');
   } catch {
-    logLine(`the projector feed is at ${projectorFeedUrl()}`);
+    logLine(`the projector feed is at ${projectorFeedUrl()}`, 'ok');
   }
 });

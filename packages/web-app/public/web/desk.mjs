@@ -1501,7 +1501,7 @@ export function createDesk({ patternCore, engine, transport, songSync, linkSync,
   const midiSettings = { map: {}, feedback: null };
   let mixFeedbackActive = null; // the port the lamps actually go to
   const saveMidi = () => store?.put?.(MIDI_KEY, { ...midiSettings }).catch?.(() => {});
-  const say = (text) => log({ text, level: 'info' });
+  const say = (text, level = 'info', step = undefined) => log({ text, level, step });
   const needMidi = () => {
     if (!midi?.available) throw new Unsupported('learning a controller for the desk', 'this browser has no MIDI - Chrome, Edge and Firefox do');
     return midi;
@@ -1809,7 +1809,7 @@ export function createDesk({ patternCore, engine, transport, songSync, linkSync,
     if (!sw.seen.some((x) => x.key === state.key)) {
       sw.seen.push({ ...state, device, channel });
       say(`[midi] switch position ${sw.seen.length}: ${midiSay(channel, num, kind)}`
-        + (state.kind === 'cc' ? ` = ${state.raw}` : ''));
+        + (state.kind === 'cc' ? ` = ${state.raw}` : ''), 'prompt', 'fx-switch');
     }
     // The sweep ends when the hand stops, not when the count is reached: a switch flicked past the
     // far position and back would otherwise be learned from the overshoot.
@@ -1853,7 +1853,7 @@ export function createDesk({ patternCore, engine, transport, songSync, linkSync,
       if (targets.includes(target)) continue;
       if (!seen.some((x) => midiSame(m, x.device, x.channel, x.num, x.kind))) continue;
       delete midiSettings.map[target];
-      say(`[midi] ${target} was on one of those positions - unbound`);
+      say(`[midi] ${target} was on one of those positions - unbound`, 'warn');
     }
     const learned = targets.map((target, i) => {
       const at = seen[i];
@@ -1985,7 +1985,7 @@ export function createDesk({ patternCore, engine, transport, songSync, linkSync,
           midi14Warned.add(stuck[0]);
           say(`[midi] ${stuck[0]} is bound to ${midiSay(channel, num, 'cc')}, which is the FINE `
             + `half of cc ${num - MIDI_14_LSB} on this control - that is why it jumps. Re-learn it: arm midi, `
-            + `alt+click ${stuck[0]}'s control to unbind, then click it and move the hardware again`);
+            + `alt+click ${stuck[0]}'s control to unbind, then click it and move the hardware again`, 'warn');
         }
       }
     }
@@ -2016,7 +2016,7 @@ export function createDesk({ patternCore, engine, transport, songSync, linkSync,
           mixMidiSaid.set(id, now);
           say(`[midi] ${midiSay(channel, num, kind)} already drives `
             + `${taken.join(' and ')} - alt+click ${taken.length > 1 ? 'those controls' : 'that control'} `
-            + `to unbind ${taken.length > 1 ? 'them' : 'it'}, or use another control for ${target}`);
+            + `to unbind ${taken.length > 1 ? 'them' : 'it'}, or use another control for ${target}`, 'prompt', 'midi-learn');
         }
         return true;
       }
@@ -2065,7 +2065,7 @@ export function createDesk({ patternCore, engine, transport, songSync, linkSync,
       if (!mixMidiLastErr.has(target)) {
         mixMidiLastErr.set(target, 'unknown target');
         say(`[midi] "${target}" is not a control this version has - that binding is `
-          + 'being ignored. Re-learn it, or clear it from settings.json');
+          + 'being ignored. Re-learn it, or clear it from settings.json', 'warn');
       }
       return;
     }
@@ -2079,7 +2079,7 @@ export function createDesk({ patternCore, engine, transport, songSync, linkSync,
       const said = err?.message ?? String(err);
       if (mixMidiLastErr.get(target) !== said) {
         mixMidiLastErr.set(target, said);
-        say(`[midi] ${target}: ${said}`);
+        say(`[midi] ${target}: ${said}`, 'warn');
       }
     }
   }
@@ -2124,7 +2124,7 @@ export function createDesk({ patternCore, engine, transport, songSync, linkSync,
         // Stepping the chain list loads code off disk, so it is the one fx pad that is async.
         // Its own reporting: a rejection here must not reach the MIDI listener unhandled.
         mixFxStep(target === 'fxnext' ? 1 : -1)
-          .catch((err) => say(`[midi] ${target}: ${err?.message ?? err}`));
+          .catch((err) => say(`[midi] ${target}: ${err?.message ?? err}`, 'warn'));
       }
       return;
     }

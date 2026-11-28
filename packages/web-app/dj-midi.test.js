@@ -112,12 +112,14 @@ function rig({ songs = ['a', 'b'], master = null, override = null, playing = tru
     (deck, patch) => log.push(['loop', deck, patch]),
     (deck) => looping[deck],
     (deck) => running.includes(deck), // which decks have patterns playing to the clock
-    said, // eventLogQueue - what the console would have been told
+    said, // eventLogQueue - what the editor would have been told
     new Map(), // mixMidiLastErr - "say it once" state, fresh per rig
     { mixMidi: bindings }, // settings - the learned bindings
     require('./song-sync.js'),
   );
-  api.said = said;
+  // What the editor would have been told, as text: a line goes out as a string or as
+  // { level, text } (see client.js's logLine).
+  Object.defineProperty(api, 'said', { get: () => said.map((l) => l.text ?? l) });
   api.log = log;
   api.state = mixState;
   api.deckLoopsOn = deckLoopsOn;
@@ -538,7 +540,7 @@ function learnRig(mixMidi = {}) {
   const api = makeLearn(false, new Map(), null, settings, () => {}, log,
     (t, v) => driven.push([t, v]), new Map());
   api.settings = settings;
-  api.log = log;
+  Object.defineProperty(api, 'log', { get: () => log.map((l) => l.text ?? l) }); // as text, like rig's said
   api.driven = driven;
   return api;
 }
@@ -772,7 +774,8 @@ function sweepRig(mixMidi = {}) {
   const r = learnRig(mixMidi);
   let answer = null;
   r.sweep(SWITCH, (a) => { answer = a; });
-  return { ...r, answer: () => answer };
+  r.answer = () => answer; // on the rig itself, so its getters (log) stay live
+  return r;
 }
 
 test('a sweep maps the positions to the targets in the order they arrive', () => {

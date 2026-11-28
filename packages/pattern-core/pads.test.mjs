@@ -106,7 +106,7 @@ test('without { grid }, a hit plays now through the chain, and only on the track
 test('a MIDI pad hits the pad its note is, from the first note up, at its velocity', () => {
   const engine = fakeEngine();
   now = 30.5;
-  const { sigs } = evalLines('note(pads(8, { note: 36, channel: 10 }).add(60))');
+  const { sigs } = evalLines('note(pads(8, { midi: { note: 36, channel: 10 } }).add(60))');
   const r = running(sigs[0], engine, 'p');
   try {
     feedMidiNote('Pad Box', 10, 38, 0.75);
@@ -234,4 +234,21 @@ test('a recorded pad hit keeps its chop in the roll', () => {
   const roll = { notes: [], grid: 16, len: 16, start: 0 };
   const out = core.recordingToRoll([{ note: 60, index: 0, slice: 6, vel: 1, start: 4.25, end: 4.3125 }], roll, { window: [4, 5], quantize: 16 });
   assert.deepEqual(out.added.map((n) => [n.start, n.slice]), [[4, 6]]);
+});
+
+test('a pad held down hits once, however many note-ons it sends while held', () => {
+  const engine = fakeEngine();
+  now = 31.5;
+  const { sigs } = evalLines('note(pads(4, { midi: { note: 36 } }).add(60))');
+  const r = running(sigs[0], engine, 'p');
+  try {
+    feedMidiNote('Pad Box', 1, 37, 0.9);
+    feedMidiNote('Pad Box', 1, 37, 0.7); // still down
+    feedMidiNote('Pad Box', 1, 37, 0);
+    feedMidiNote('Pad Box', 1, 37, 0.9);
+    assert.equal(engine.sent.length, 2);
+  } finally {
+    r.sch.stop();
+    r.transport.dispose();
+  }
 });

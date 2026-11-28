@@ -17,11 +17,10 @@
         root.dataset.booting = '1';
         // A playable example in the guide: the editor alone (see client.js's embed section).
         if (/[?&]embed\b/.test(location.search)) root.dataset.embed = '1';
-        // Which panels are minimized, decided BEFORE the first paint. client.js is a long way from
-        // running at this point, so applying it there meant every reload painted both panels open
-        // and then snapped them shut. Same storage keys initCollapsible writes.
+        // Whether the sidebar is minimized, decided BEFORE the first paint. client.js is a long way
+        // from running at this point, so applying it there meant every reload painted the sidebar
+        // open and then snapped it shut. Same storage key initCollapsible writes.
         if (localStorage.getItem('poptart-sidebar-collapsed')) root.setAttribute('data-sidebar-collapsed', '');
-        if (localStorage.getItem('poptart-console-collapsed')) root.setAttribute('data-console-collapsed', '');
       })();
     </script>
     <link rel="stylesheet" href="/vendor/codemirror/lib/codemirror.css" />
@@ -143,7 +142,7 @@
   .synth("Serum 2")
   .param("Filter 1 On", 1)
   .param("Filter 1 Freq", lfo("swell", { rate: 0.3 }).range(200, 5000))</textarea>
-          <!-- Pulsed green on save, red when something goes wrong with the console collapsed. An
+          <!-- Pulsed green on save. An
                overlay rather than a style on the pane itself, because CodeMirror's own background
                paints over anything drawn underneath it. -->
           <div id="saveFlash" class="save-flash" aria-hidden="true"></div>
@@ -709,14 +708,7 @@
         </div>
       </div>
 
-      <footer id="console">
-        <div class="console-head">
-          <span>console</span>
-          <span class="spacer"></span>
-          <button id="consoleToggle" class="small" title="minimize console"></button>
-        </div>
-        <div id="log"></div>
-      </footer>
+      <div id="statusLine" class="status-line" role="status" aria-live="polite"></div>
     </div>
 
     <div id="presetPanel" class="preset-panel hidden">

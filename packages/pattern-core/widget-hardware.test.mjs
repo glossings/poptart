@@ -6,7 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as core from './src/index.mjs';
 import {
-  hardwareBinding, hardwareMatches, driveHardware, learnHardware, withBinding,
+  hardwareBinding, hardwareMatches, driveHardware, learnHardware, withBinding, midiObjectText,
   MIDI_LEARN_SETTLE_MS, HARDWARE_RELEASE_MS,
 } from './src/widget-hardware.mjs';
 
@@ -31,16 +31,16 @@ const noteMsg = (num, value, channel = 1) => ({ type: 'note', device: 'Box', cha
 test('a binding is read from the options and checked', () => {
   const warned = [];
   const warn = (t) => warned.push(t);
-  assert.deepEqual(hardwareBinding('knob', { cc: 74 }), { cc: [74], note: null, channel: null, pickup: false });
-  assert.deepEqual(hardwareBinding('xy', { cc: [12, 13], channel: 2, pickup: true }), { cc: [12, 13], note: null, channel: 2, pickup: true });
-  assert.deepEqual(hardwareBinding('button', { note: 36 }), { cc: null, note: 36, channel: null, pickup: false });
-  assert.equal(hardwareBinding('knob', { size: 40 }), null, 'no hardware named');
+  assert.deepEqual(hardwareBinding('knob', { cc: 74 }), { cc: [74], note: null, channel: null, pickup: false, kind: 'knob' });
+  assert.deepEqual(hardwareBinding('xy', { cc: [12, 13], channel: 2, pickup: true }), { cc: [12, 13], note: null, channel: 2, pickup: true, kind: 'xy' });
+  assert.deepEqual(hardwareBinding('button', { note: 36 }), { cc: null, note: 36, channel: null, pickup: false, kind: 'button' });
+  assert.equal(hardwareBinding('knob', {}), null, 'no hardware named');
   assert.equal(hardwareBinding('knob', { cc: 200 }, { warn }), null);
   assert.equal(hardwareBinding('xy', { cc: 12 }, { warn }), null);
   assert.equal(hardwareBinding('knob', { note: 36 }, { warn }), null);
-  assert.deepEqual(hardwareBinding('toggle', { note: 36, channel: 17 }, { warn }), { cc: null, note: 36, channel: null, pickup: false });
-  assert.equal(warned.length, 4);
-  assert.match(warned[1], /xy\(\{ cc \}\) is two numbers/);
+  assert.deepEqual(hardwareBinding('toggle', { note: 36, channel: 17 }, { warn }), { cc: null, note: 36, channel: null, pickup: false, kind: 'toggle' });
+  assert.equal(warned.length, 5, 'a knob given a note: not one of its keys, and not for a knob');
+  assert.match(warned[1], /xy\(\{ midi: \{ cc \} \}\) is two numbers/);
 });
 
 test('a message moves a binding on its number, and on its channel when it names one', () => {
@@ -56,12 +56,13 @@ test('the options reach the editor, and a wrong one is said and left out', () =>
   const warned = [];
   setPatternWarn((t) => warned.push(t));
   try {
-    const { widgets } = evalLines('knob(0.5, 0, 1, { cc: 74, size: 40 })\nbutton({ note: 36 })\nslider(0.5, { cc: 300 })');
-    assert.deepEqual(widgets.inputs[0].opts, { size: 40, hardware: { cc: [74], note: null, channel: null, pickup: false } });
+    const { widgets } = evalLines('knob(0.5, 0, 1, { midi: { cc: 74 }, size: 40 })\nbutton({ midi: { note: 36 } })\nslider(0.5, { midi: { cc: 300 } })\nknob(0.5, { cc: 12 })');
+    assert.deepEqual(widgets.inputs[0].opts, { size: 40, hardware: { cc: [74], note: null, channel: null, pickup: false, kind: 'knob' } });
     assert.equal(widgets.inputs[1].opts.hardware.note, 36);
     assert.equal(widgets.inputs[2].opts.hardware, undefined);
-    assert.equal(warned.length, 1);
-    assert.match(warned[0], /slider\(\{ cc \}\)/);
+    assert.equal(warned.length, 2);
+    assert.match(warned[0], /slider\(\{ midi: \{ cc \} \}\)/);
+    assert.match(warned[1], /knob\(\{ cc \}\) is written under midi now: \{ midi: \{ cc: 12 \} \}/, 'the old form, pointed at { midi }');
     assert.ok(midiInUse(), 'a bound control asks for MIDI input');
   } finally {
     setPatternWarn(null);
@@ -73,7 +74,7 @@ test('the host forwards only what a control is bound to, or everything while lea
   const got = [];
   const stop = onWidgetMidi((m) => got.push(m));
   try {
-    evalLines('knob(0.5, { cc: 74 })\nbutton({ note: 36, channel: 10 })');
+    evalLines('knob(0.5, { midi: { cc: 74 } })\nbutton({ midi: { note: 36, channel: 10 } })');
     feedMidiCC('Box', 1, 74, 0.25);
     feedMidiCC('Box', 1, 75, 0.25);
     feedMidiNote('Box', 10, 36, 0.9);
@@ -184,7 +185,7 @@ test('a key holds a button down while held, and flips a toggle on each press', (
 test('a button bound to a note steps .advance() on each hit, as a click does', () => {
   let now = 0;
   core.setMotionClock({ now: () => now, cycleAt: (_deck, sec) => sec });
-  const { sigs, widgets } = evalLines('n("0 4 7").advance(button({ note: 36 }))');
+  const { sigs, widgets } = evalLines('n("0 4 7").advance(button({ midi: { note: 36 } }))');
   const at = widgets.inputs[0].at;
   const hand = fakeHand([{ key: at, kind: 'button', bind: widgets.inputs[0].opts.hardware }]);
   // The editor's press and release are the drag's: the value set on the host.
@@ -263,10 +264,10 @@ test('an xy pad learns both axes from one gesture, lower number x; two knobs one
   assert.deepEqual(knobs.got(), { opts: { cc: [21, 20] }, label: 'cc 21 and 20' });
 });
 
-test('a learned binding replaces the one the call had, the rest of its options as written', () => {
-  assert.equal(withBinding('{}', { cc: 12 }), '{ cc: 12 }');
-  assert.equal(withBinding('{ size: 40 }', { cc: 12 }), '{ size: 40, cc: 12 }');
-  assert.equal(withBinding('{ cc: 3, size: 40, channel: 2 }', { cc: 12 }), '{ size: 40, cc: 12 }');
-  assert.equal(withBinding('{ cc: [1, 2], pickup: true }', { cc: [12, 13], channel: 4 }), '{ pickup: true, cc: [12, 13], channel: 4 }');
-  assert.equal(withBinding('{ note: 36 }', { cc: 20 }), '{ cc: 20 }');
+test('a learned binding replaces the call\'s { midi } object, the rest of its options as written', () => {
+  const midi = (o) => ({ midi: midiObjectText(o) });
+  assert.equal(withBinding('{}', midi({ cc: 12 })), '{ midi: { cc: 12 } }');
+  assert.equal(withBinding('{ size: 40 }', midi({ cc: 12 })), '{ size: 40, midi: { cc: 12 } }');
+  assert.equal(withBinding('{ midi: { cc: 3, channel: 2 }, size: 40 }', midi({ cc: [12, 13], channel: 4 })), '{ size: 40, midi: { cc: [12, 13], channel: 4 } }');
+  assert.equal(withBinding('{ width: 22, midi: { note: 36, width: 4 } }', midi({ note: 81, width: 8, row: -10 })), '{ width: 22, midi: { note: 81, width: 8, row: -10 } }');
 });

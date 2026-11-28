@@ -588,37 +588,37 @@ const API_DOCS = {
   // ----------------------------------------------------------------- inline controls
   slider: {
     kind: 'builder',
-    sig: 'slider(value, min?, max?, step?, { width, height, cc, channel, pickup }?)',
-    desc: 'A slider in the code, as a signal from min to max (0 to 1 by default). { cc } moves it from a MIDI knob or fader.',
+    sig: 'slider(value, min?, max?, step?, { width, height, midi }?)',
+    desc: 'A slider in the code, as a signal from min to max (0 to 1 by default). { midi: { cc } } moves it from a MIDI knob or fader.',
     eg: 'param("Cutoff", slider(800, 100, 4000))',
   },
   knob: {
     kind: 'builder',
-    sig: 'knob(value, min?, max?, step?, { size, cc, channel, pickup }?)',
-    desc: 'A knob in the code, as a signal from min to max (0 to 1 by default). { cc } moves it from a MIDI knob or fader.',
+    sig: 'knob(value, min?, max?, step?, { size, midi }?)',
+    desc: 'A knob in the code, as a signal from min to max (0 to 1 by default). { midi: { cc } } moves it from a MIDI knob or fader.',
     eg: 'gain(knob(0.8, { size: 40 }))',
   },
   toggle: {
     kind: 'builder',
-    sig: 'toggle(on?, { width, height, note, cc, channel }?)',
-    desc: 'A switch in the code: 1 while on, 0 while off. { note } or { cc } flips it from a MIDI key, pad or button.',
+    sig: 'toggle(on?, { width, height, midi }?)',
+    desc: 'A switch in the code: 1 while on, 0 while off. { midi: { note } } or { midi: { cc } } flips it from a MIDI key, pad or button.',
     eg: 's("hh*8").gain(toggle(1))',
   },
   button: {
     kind: 'builder',
-    sig: 'button({ width, height, note, cc, channel }?)',
-    desc: 'A button in the code: 1 while held, 0 otherwise. { note } or { cc } presses it from a MIDI key, pad or button.',
+    sig: 'button({ width, height, midi }?)',
+    desc: 'A button in the code: 1 while held, 0 otherwise. { midi: { note } } or { midi: { cc } } presses it from a MIDI key, pad or button.',
     eg: 's("bd*4").struct(button())',
   },
   xy: {
     kind: 'builder',
-    sig: 'xy(x?, y?, { size, cc, channel, pickup }?)',
-    desc: 'A two-axis pad; read it with .x and .y, each from 0 to 1. { cc: [x, y] } moves it from a MIDI xy pad or two knobs.',
+    sig: 'xy(x?, y?, { size, midi }?)',
+    desc: 'A two-axis pad; read it with .x and .y, each from 0 to 1. { midi: { cc: [x, y] } } moves it from a MIDI xy pad or two knobs.',
     eg: 'const pad = xy(0.3, 0.6)',
   },
   pads: {
     kind: 'builder',
-    sig: 'pads(count?, { note, channel, grid, size }?)',
+    sig: 'pads(count?, { grid, size, midi }?)',
     desc: 'Drum pads in the code, four to a row, pad 0 at the bottom left: a pattern of the pad hit, each its index, played at once.',
     eg: 's("pt_kit").i(pads(8))',
   },
@@ -713,7 +713,7 @@ const API_DOCS = {
   log: {
     kind: 'method',
     sig: 'log()',
-    desc: 'Prints each event the track plays to the console.',
+    desc: 'Prints each event the track plays to the developer console.',
     eg: 's("bd*4").log()',
   },
 };
@@ -767,14 +767,15 @@ const CURVE_OPTIONS = {
   curve: 'How it moves over its range: "lin", "exp", "pow" or "sym".',
   curveExp: 'How strongly "pow" and "sym" bend, above 0.',
 };
-// What moves a control from a MIDI controller (see the guide's "From a controller").
-const KNOB_MIDI = {
-  cc: 'The MIDI CC, 0 to 127, of the knob or fader that moves it.',
-  channel: 'The MIDI channel, 1 to 16, it listens on. Any channel without it.',
-  pickup: 'true: the knob does nothing until it reaches the control\'s value.',
-};
-const SWITCH_MIDI = {
-  channel: 'The MIDI channel, 1 to 16, it listens on. Any channel without it.',
+// What moves a control from a MIDI controller, in its { midi } object (see the guide's "From a
+// controller"). Learn writes it.
+const MIDI_OF = {
+  knob: { midi: 'The MIDI controller that moves it: { cc, channel, pickup } - the knob or fader\'s CC, its channel (any without it), and true to wait until the knob reaches the value. Learn writes it.' },
+  switch: { midi: 'The MIDI controller that moves it: { note } or { cc }, and { channel } (any without it) - a key, pad or CC button. Learn writes it.' },
+  xy: { midi: 'The MIDI controller that moves it: { cc: [x, y], channel, pickup } - an xy pad or two knobs. Learn writes it.' },
+  pads: { midi: 'The MIDI pads that hit it: { note, channel } - the first pad\'s note, the rest following one a pad. Learn writes it.' },
+  cells: { midi: 'The controller pads that click its cells: { note, width, row, channel } - the first cell\'s note, how many cells a row of the controller holds (all of them without it), and how far the numbers move a row (width without it, negative going down). Learn traces it.' },
+  bars: { midi: 'The controller knobs that move its bars: { cc, width, row, channel, pickup }, laid out as a row of cells\' notes are. Learn traces it.' },
 };
 const DISPLAY_BOX = {
   width: 'The display\'s width, in pixels.',
@@ -795,8 +796,8 @@ const OPTION_DOCS = {
     bits: 'Bit depth of the output; 24 is off.',
     rate: 'The rate the output is held at, in Hz; 48000 is off.',
   },
-  steps: { mutate: CELL_MUTATE, ...CELL_SIZE },
-  matrix: { mutate: CELL_MUTATE, ...CELL_SIZE },
+  steps: { mutate: CELL_MUTATE, ...CELL_SIZE, ...MIDI_OF.cells },
+  matrix: { mutate: CELL_MUTATE, ...CELL_SIZE, ...MIDI_OF.cells },
   shiftreg: { mutate: CELL_MUTATE, ...CELL_SIZE },
   acid: {
     mutate: 'The chance each step is thrown again every cycle, 0 to 1.',
@@ -805,6 +806,7 @@ const OPTION_DOCS = {
   sliders: {
     mutate: 'The chance each bar is thrown again every cycle, 0 to 1.',
     deviation: 'How far a thrown bar lands from where it was, as a standard deviation.',
+    ...MIDI_OF.bars,
     width: 'One bar\'s width, in pixels.',
     height: 'One bar\'s height, in pixels.',
     size: 'One bar\'s height, in pixels.',
@@ -843,17 +845,16 @@ const OPTION_DOCS = {
   sometimes: { seed: 'Two calls with one seed pick the same events.' },
   midi: { note: 'The one MIDI note every event is sent as.' },
   audio: { gain: 'How much of the source is sent, 1 by default.' },
-  slider: { ...BOX_SIZE, ...CURVE_OPTIONS, size: 'The slider\'s width, in pixels.', ...KNOB_MIDI },
-  knob: { size: 'The knob\'s diameter, in pixels.', ...CURVE_OPTIONS, ...KNOB_MIDI },
-  toggle: { ...BOX_SIZE, size: 'The switch\'s width, in pixels.', ...SWITCH_MIDI, note: 'The MIDI key or pad, 0 to 127, that flips it on each press.', cc: 'A MIDI CC button, 0 to 127, that flips it on each press.' },
-  button: { ...BOX_SIZE, size: 'The button\'s width, in pixels.', ...SWITCH_MIDI, note: 'The MIDI key or pad, 0 to 127, that holds it down while held.', cc: 'A MIDI CC button, 0 to 127, that holds it down while it reads 64 or more.' },
+  slider: { ...BOX_SIZE, ...CURVE_OPTIONS, size: 'The slider\'s width, in pixels.', ...MIDI_OF.knob },
+  knob: { size: 'The knob\'s diameter, in pixels.', ...CURVE_OPTIONS, ...MIDI_OF.knob },
+  toggle: { ...BOX_SIZE, size: 'The switch\'s width, in pixels.', ...MIDI_OF.switch },
+  button: { ...BOX_SIZE, size: 'The button\'s width, in pixels.', ...MIDI_OF.switch },
   pads: {
     size: 'One pad\'s side, in pixels.',
-    note: 'The MIDI note of the first pad, 0 to 127; the rest follow, one a pad.',
-    channel: 'The MIDI channel, 1 to 16, it listens on. Any channel without it.',
     grid: 'Steps a cycle: a hit plays on the next one instead of at once.',
+    ...MIDI_OF.pads,
   },
-  xy: { size: 'The pad\'s side, in pixels.', ...KNOB_MIDI, cc: 'Two MIDI CC numbers, x then y: [12, 13], an xy pad or two knobs.' },
+  xy: { size: 'The pad\'s side, in pixels.', ...MIDI_OF.xy },
   scope: { ...DISPLAY_BOX, scale: 'Trace magnification, from 0.1 to 16.', window: 'Time shown, in milliseconds, from 2 to 40.' },
   spectrum: { ...DISPLAY_BOX, min: 'The level at the bottom, in dB.', max: 'The level at the top, in dB.' },
   waveform: { ...DISPLAY_BOX, cycles: 'How many cycles are drawn, from 1 to 16.' },

@@ -38,7 +38,7 @@
           <tr><td><code>button()</code></td><td>1 while held down, 0 otherwise</td></tr>
           <tr><td><code>xy(x, y)</code></td><td>a pad under the line; <code>.x</code> and <code>.y</code> are its two axes, 0 to 1</td></tr>
           <tr><td><code>pads(16)</code></td><td>drum pads: a pattern of the pad hit (see <a href="#pads">below</a>)</td></tr>
-          <tr><td><code>knob(0.5, { cc: 74 })</code></td><td>any of them moved from a MIDI controller as well (see <a href="#controller">below</a>)</td></tr>
+          <tr><td><code>knob(0.5, { midi: { cc: 74 } })</code></td><td>any of them moved from a MIDI controller as well (see <a href="#controller">below</a>)</td></tr>
         </table>
         <p>
           Shift-drag a slider or a knob for fine steps, or turn the mouse wheel over it. Each control is a
@@ -70,26 +70,59 @@ chords: note("&lt;[c3,eb3,g3] [ab2,c3,eb3]&gt;").synth("Wavetable")
           Right-click a control and pick <strong>learn from a controller</strong>, then move a knob,
           fader, key or pad: the binding is written into the call. Learn stays on for the next control
           you click, every one of them ringed while it lasts; <kbd>esc</kbd> ends it. <kbd>{#learn}</kbd>
-          turns it on and off.
+          turns it on and off. What it learns is written as the call's <code>{ midi }</code>, folded to
+          a chip; click it to read it.
         </p>
         <table>
           <tr><th>Option</th><th>follows</th></tr>
-          <tr><td><code>{ cc: 74 }</code></td><td>a knob or fader; on a toggle or button, a CC button</td></tr>
-          <tr><td><code>{ cc: [12, 13] }</code></td><td>on <code>xy()</code>: an xy pad, or two knobs, x then y</td></tr>
-          <tr><td><code>{ note: 36 }</code></td><td>on a toggle or button: a key or pad</td></tr>
-          <tr><td><code>{ channel: 2 }</code></td><td>that channel only, 1 to 16; any channel without it. Learn writes it in when the controller is not on channel 1</td></tr>
-          <tr><td><code>{ pickup: true }</code></td><td>the knob does nothing until it reaches the control's value, then takes over, so the first touch does not jump it</td></tr>
+          <tr><td><code>{ midi: { cc: 74 } }</code></td><td>a knob or fader; on a toggle or button, a CC button</td></tr>
+          <tr><td><code>{ midi: { cc: [12, 13] } }</code></td><td>on <code>xy()</code>: an xy pad, or two knobs, x then y</td></tr>
+          <tr><td><code>{ midi: { note: 36 } }</code></td><td>on a toggle or button: a key or pad</td></tr>
+          <tr><td><code>{ midi: { channel: 2 } }</code></td><td>that channel only, 1 to 16; any channel without it. Learn writes it in when the controller is not on channel 1</td></tr>
+          <tr><td><code>{ midi: { pickup: true } }</code></td><td>the knob does nothing until it reaches the control's value, then takes over, so the first touch does not jump it</td></tr>
         </table>
         <pre data-run><code>setbpm(120)
 keys: n("0 2 4 &lt;7 9&gt;").scale("C minor").synth("Wavetable")
-  .fx("Filter").param("Cutoff", knob(0.6, 0.2, 0.9, { cc: 74 }))
-  .gain(toggle(1, { note: 36 })).postgain(0.4)
-arp: n("0 4 7 11").advance(button({ note: 37 })).scale("C minor").synth("Wavetable").postgain(0.4)</code></pre>
+  .fx("Filter").param("Cutoff", knob(0.6, 0.2, 0.9, { midi: { cc: 74 } }))
+  .gain(toggle(1, { midi: { note: 36 } })).postgain(0.4)
+arp: n("0 4 7 11").advance(button({ midi: { note: 37 } })).scale("C minor").synth("Wavetable").postgain(0.4)</code></pre>
         <p>
           A knob counts as held while it is turning and let go after a moment of stillness, so
           <code>.record()</code> works from the controller as from the mouse. A key held on a
           <code>button()</code> holds it down, and each press is a trigger like a click. A control the
           DJ desk has learned stays the desk's.
+        </p>
+        <p>
+          A row of cells or bars follows a controller's grid, one pad or knob an item: a pad pressed
+          is a click on its cell, a knob turned drags its bar. Item <em>k</em> - a step, a cell counted
+          along each row in turn, a bar - is <code>note + k % width + floor(k / width) * row</code>, all in the
+          <code>{ midi }</code> object, apart from the cells' drawn <code>{ width }</code>:
+          <code>width</code> is how many items one row of the controller holds, all of them unless
+          given; <code>row</code> is how far the numbers move from one row to the next,
+          <code>width</code> unless given, negative for rows numbered downward.
+        </p>
+        <table>
+          <tr><th>Option</th><th>follows</th></tr>
+          <tr><td><code>{ midi: { note: 36 } }</code></td><td>pads 36 up, one a cell of a row of steps</td></tr>
+          <tr><td><code>{ midi: { note: 81, width: 8, row: -10 } }</code></td><td>rows of eight pads, each row's numbers ten below the last: a grid of eight steps a row</td></tr>
+          <tr><td><code>{ midi: { cc: 20, pickup: true } }</code></td><td>on a row of bars: knobs 20 up, one a bar</td></tr>
+        </table>
+        <p>
+          To learn one, trace it: click it in learn mode, press the pad for its first item, then the
+          last of the first row, then the last of all - the far corner. Each press is written in as it
+          comes, so stopping after the first leaves one row of consecutive numbers, after the second
+          rows that carry straight on. A row runs left to right in rising numbers. A press that does
+          not fit is said in the console and the trace starts again; clicking the control again does
+          too. Bars are traced with knobs, each counted once the hand is still.
+        </p>
+        <p>
+          A control bound to notes lights its pads on the controller it was last moved from, on the
+          same channel: a step or cell that is on in green; the one being heard in white, rests
+          included, wherever its track has the row - slowed, sped up, picked by <code>&lt;…&gt;</code> or
+          <code>.when()</code> - and none on a row no track plays; a toggle while on; a button or a pad
+          while held. While a row is traced, every pad it will use is lit purple, the shape as it
+          stands. A grid controller with a programmer mode is switched into it while controls are bound
+          to its pads or learn is on, and back when nothing is.
         </p>
 
         <h2 id="record">Recording a movement</h2>
@@ -153,7 +186,7 @@ pad: note("&lt;c3 eb3 g3 bb2&gt;").synth("Wavetable")
         <p>
           Written with nothing inside, <code>steps()</code> and <code>sliders()</code> draw eight cells. A
           <code>matrix()</code> needs at least one row: without one it plays nothing, stays text and says so
-          in the console. A row the grid can't read is drawn empty and named in the console; a row written as
+          on the status line. A row the grid can't read is drawn empty and named on the status line; a row written as
           a variable stays text.
         </p>
         <p>
@@ -293,7 +326,7 @@ kit: s("pt_kit").i(pads(8))</code></pre>
           <tr><th>Call</th><th></th></tr>
           <tr><td><code>pads(16)</code></td><td>a hit plays at once, through the track's whole chain</td></tr>
           <tr><td><code>pads(16, { grid: 16 })</code></td><td>a hit plays on the next step of that grid instead, as <code>.struct(button(), 16)</code> does</td></tr>
-          <tr><td><code>pads(16, { note: 36 })</code></td><td>a MIDI controller's pads, notes 36 up to 51 for pads 0 to 15; <code>channel</code> as <a href="#controller">above</a>. How hard a pad is hit scales the event's velocity</td></tr>
+          <tr><td><code>pads(16, { midi: { note: 36 } })</code></td><td>a MIDI controller's pads, notes 36 up to 51 for pads 0 to 15; <code>channel</code> as <a href="#controller">above</a>. How hard a pad is hit scales the event's velocity</td></tr>
           <tr><td><code>pads(16, { size: 40 })</code></td><td>each pad's side, in pixels</td></tr>
         </table>
         <p>

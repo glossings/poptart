@@ -77,6 +77,9 @@ export const isPads = (key) => logs.has(key);
 /** The grid the pads at `key` play on: its `{ grid }`, sixteenths without one - what a take is written at. */
 export const padsGrid = (key) => logs.get(key)?.grid ?? TRIGGER_GRID;
 
+/** When each pad of the pads at `key` was last hit, in Date.now() milliseconds: `Map(pad -> ms)`. */
+export const padsStruck = (key) => logs.get(key)?.struck ?? new Map();
+
 /** Whether the pads at `key` play a hit now (they have no `{ grid }`). */
 export const padsPlayNow = (key) => logs.has(key) && logs.get(key).grid == null;
 
@@ -97,6 +100,7 @@ export function padHit(key, pad, vel = 1, agoSec = 0) {
   const v = Number(vel);
   const hit = { pos, pad: p, vel: Number.isFinite(v) && v > 0 ? Math.min(1, v) : 1, steps: new Map() };
   log.hits.push(hit);
+  (log.struck ??= new Map()).set(p, Date.now()); // for its light (see widget-lights.mjs)
   while (log.hits.length > KEEP_HITS || (log.hits.length > 1 && log.hits[0].pos < pos - KEEP_CYCLES)) log.hits.shift();
   hitHook?.(key, log.deck, pos, p);
   if (log.grid == null) {
