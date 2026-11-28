@@ -16,7 +16,7 @@ export { CURVES, positionOnCurve, valueOnCurve } from './curves.mjs';
 // A MIDI controller moving the controls, and learning which one does: the editor drives them.
 export { HARDWARE_KINDS, HARDWARE_OPTIONS, BINDING_KEYS, HARDWARE_RELEASE_MS, GRID_KINDS, MIDI_OPTION, MIDI_KEYED, MIDI_KEYS, OLD_BINDING_KEYS, bindingOptions, midiObjectText, hardwareBinding, hardwareMatches, gridNumber, gridItem, driveHardware, learnHardware, traceHardware, withBinding } from './widget-hardware.mjs';
 // acid()'s row and the randomize that throws it, which the editor runs with the same code.
-export { ACID_KNOBS, ACID_DEFAULT_STEPS, acidLoop, setAcidLoop, acidKnob, throwAcidRow, newAcidSeed, parseAcidRow, acidNotes, mutateAcidRow, setAcidStep, acidToken } from './acid.mjs';
+export { ACID_KNOBS, ACID_DEFAULT_STEPS, acidLoop, setAcidLoop, acidKnob, throwAcidRow, newAcidSeed, parseAcidRow, acidNotes, mutateAcidRow, setAcidStep, acidToken, acidPoolFor } from './acid.mjs';
 
 export const INPUT_WIDGETS = Object.freeze(['slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'sliders', 'matrix', 'shiftreg', 'acid']);
 

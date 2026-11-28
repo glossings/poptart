@@ -23,6 +23,7 @@ import { songSteps } from './arrange.mjs';
 import { notePress, forgetPresses } from './triggers.mjs';
 import { HARDWARE_OPTIONS, OLD_BINDING_KEYS, MIDI_OPTION, hardwareBinding, bindingOptions } from './widget-hardware.mjs';
 import { setWidgetBindings } from './widget-midi.mjs';
+import { setFocusable, FOCUS_KINDS } from './grid-focus.mjs';
 import { configurePads, forgetPads, isPads, padHit, padSteps } from './pads.mjs';
 import { rowProbed } from './row-probe.mjs';
 import { ACID_DEFAULT_STEPS, ACID_ACCENT_VEL, ACID_PLAIN_VEL, throwAcidRow, newAcidSeed, parseAcidRow, acidNotes, acidLoop } from './acid.mjs';
@@ -39,6 +40,7 @@ const values = new Map(); // `${deck}:${at}` -> the live value (a number, a row'
 // moved by a set that says where the text is now (the editor writing a count out as cells), so a
 // row's cells carry the spans the highlighter lights without waiting for the next evaluation.
 const lits = new Map();
+const acidKeys = new Set(); // the keys acid() lines have had
 // `${deck}:${at}` -> { [option]: Sig, block } - a row option written as a signal or a pattern, which
 // the editor asks the host for at each pass of the row (see widgetOption), and the block it is in.
 const optionSigs = new Map();
@@ -85,6 +87,8 @@ export function takeWidgets() {
     lastLearns[currentDeck] = r.learns.sort((a, b) => a.at - b.at);
     // The controls a MIDI controller moves: the host forwards their messages (see widget-midi.mjs).
     setWidgetBindings(currentDeck, r.inputs.map((w) => ({ at: w.at, bind: w.opts?.hardware ?? null })));
+    // ...and whether it has a widget a grid controller's free pads can follow (see grid-focus.mjs).
+    setFocusable(currentDeck, r.inputs.some((w) => FOCUS_KINDS.includes(w.kind)));
   }
   registry = null;
   const live = new Set(r.inputs.map((w) => keyOf(currentDeck, w.at)));
@@ -176,7 +180,10 @@ export function rowCellSpans(deck, at) {
     if (!(base >= 0)) return;
     parseCells(String(text ?? '')).forEach((c, i) => out.push([base + c.from, base + c.to, k0 + i]));
   };
-  if (typeof value === 'string') add(value, lit, 0);
+  // an acid() line's steps are its tokens, its loop marks none of them
+  if (acidKeys.has(key)) {
+    if (lit >= 0) parseAcidRow(String(value ?? '')).forEach((st, i) => out.push([lit + st.from, lit + st.to, i]));
+  } else if (typeof value === 'string') add(value, lit, 0);
   else if (value && typeof value === 'object' && !Array.isArray(value)) {
     let k = 0;
     for (const [row, text] of Object.entries(value)) {
@@ -890,6 +897,7 @@ function acidWidget(where, [cells]) {
   let litAt = () => -1;
   if (where) {
     const key = seed(where.at, text, where.lit);
+    acidKeys.add(key);
     register({ input: true, kind: 'acid', at: where.at, value: text, seed: thrownSeed, opts: where.opts ?? {} });
     read = () => values.get(key) ?? text;
     litAt = () => litOf(key);

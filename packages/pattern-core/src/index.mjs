@@ -14,8 +14,11 @@ export { feedMidiCC, feedMidiNote, midiInUse, midiDeviceCalls } from './midi.mjs
 // The controls drawn in the code that a MIDI controller moves (see widget-midi.mjs).
 export { onWidgetMidi, setWidgetLearn, bindWidget, traceWidget, programmerModeWanted, setWidgetColors } from './widget-midi.mjs';
 // Grid controllers switched into their programmer mode while controls are bound to them.
-export { CONTROLLER_PROFILES, profileOf, lightingOf, createControllerModes } from './controller-modes.mjs';
+export { CONTROLLER_PROFILES, profileOf, lightingOf, createControllerModes, setControllerPlatform } from './controller-modes.mjs';
 export { hexToRgb127, shades, dim, nearestVelocity, PALETTE } from './light-colors.mjs';
+// Focus: a grid controller's free pads follow the row of cells the editor is on (see grid-focus.mjs).
+export { FOCUS_KINDS, FOCUS_ROWS, FOCUS_LAYOUTS, freePadRows, focusCells, setFocus, setFocusTracks, focusNow, focusTracks, focusScroll, focusTrackPage, ACID_PAD_ROWS, acidPool, acidPads, focusSelected, selectFocusStep, focusStepScroll, setFocusKnobs, focusKnobs, focusPool } from './grid-focus.mjs';
+export { focusView, selectedColor } from './widget-lights.mjs';
 // A pad's hit played on a track, for the hosts' logs of notes played by hand (see pads.mjs).
 export { onPadPlayed, padsRollNotes } from './pads.mjs';
 // Lights sent back to the controller a control is bound to (see widget-lights.mjs).
@@ -52,5 +55,5 @@ export { createWidgetHost, WIDGET_WINDOW, WIDGET_TAP_IDLE_MS } from './widget-ho
 // .record() on a live control: its movement, recorded and looped (see motion.mjs).
 export { TRIGGER_GRID, triggerGrid, triggerStep, sampledEdges, shapePulses, shapeEdges, edgeSteps, notePress, pressSteps, withPressWindow, setPressClock, createTriggerCounter, miniSameEveryCycle, takePeriod, rowWithPress, rowEdges, rowCells, shapeAsRow, buttonGrid, noteButtonGrid } from './triggers.mjs';
 export { recordMotion, createMotionRecorder, motionWindow, takePoints, punchPoints, fitTake, takeMotionTakes, releaseWidget, withLiveReads, motionSourceOf, captureMotion, clearCaptureHistory, setMotionClock, feedParamMove, motionPlaying, CAPTURE_KEEP_CYCLES, CAPTURE_KEEP_SEC, MOTION_DEFAULT_CYCLES, MOTION_IDLE_CYCLES } from './motion.mjs';
-export { ACID_KNOBS, ACID_DEFAULT_STEPS, acidLoop, setAcidLoop, acidKnob, throwAcidRow, newAcidSeed, parseAcidRow, acidNotes, mutateAcidRow, setAcidStep, acidToken } from './acid.mjs';
+export { ACID_KNOBS, ACID_DEFAULT_STEPS, acidLoop, setAcidLoop, acidKnob, throwAcidRow, newAcidSeed, parseAcidRow, acidNotes, mutateAcidRow, setAcidStep, acidToken, acidPoolFor } from './acid.mjs';
 export { CHARACTER_KNOBS, CHARACTER_KEYS, CHARACTER_OFF, CHARACTER_PRESETS, CHARACTER_PRESET_NAMES, scaleKnob, resolveCharacter, characterOutputOn, characterVoiceOn, normalizeCharacter, setGlobalCharacter, globalCharacter, restoreGlobalCharacter, findCharacterCallAt, readCharacterCall, characterCallEdits, applyCharacterEdits } from './character.mjs';

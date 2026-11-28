@@ -10,6 +10,7 @@ import { onSourceFed } from './sources.mjs';
 import { onMidiNote, registerMidiDevice } from './midi.mjs';
 import { hardwareMatches } from './widget-hardware.mjs';
 import { padHit } from './pads.mjs';
+import { anyFocusable } from './grid-focus.mjs';
 
 const DECKS = ['a', 'b'];
 
@@ -67,9 +68,12 @@ export function noteBindings() {
 
 export const bindingsGeneration = () => generation;
 
-/** Whether a grid controller should be in its programmer mode: learn is on, or a control is bound to notes (see controller-modes.mjs). */
+/**
+ * Whether a grid controller should be in its programmer mode: learn is on, a control is bound to
+ * notes, or a widget focus follows is in the code (see controller-modes.mjs and grid-focus.mjs).
+ */
 export function programmerModeWanted() {
-  if (learning) return true;
+  if (learning || anyFocusable()) return true;
   return DECKS.some((d) => [...binds[d].values()].some((b) => (b.grid ? b.type === 'note' : b.note != null)));
 }
 
@@ -130,7 +134,21 @@ function forward(msg) {
       }
     }
   }
+  // A message no binding takes, from a controller focus uses: its pads and buttons are focus's
+  // (see widget-lights.mjs) - not while learn is listening for a binding.
+  if (!bound && !learning && gridHook) gridHook(msg);
   if (!listeners.size || (!learning && !bound)) return;
+  for (const fn of listeners) fn(msg);
+}
+
+let gridHook = null;
+/** `fn(msg)` with every message no binding takes, while learn is off (see widget-lights.mjs's focus). */
+export function onUnboundMessage(fn) {
+  gridHook = fn;
+}
+
+/** Something for the editors to act on - a focus press, a track picked - sent as a message is. */
+export function toEditors(msg) {
   for (const fn of listeners) fn(msg);
 }
 

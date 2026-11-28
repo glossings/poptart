@@ -117,12 +117,33 @@ arp: n("0 4 7 11").advance(button({ midi: { note: 37 } })).scale("C minor").synt
         </p>
         <p>
           A control bound to notes lights its pads on the controller it was last moved from, on the
-          same channel: a step or cell that is on in green; the one being heard in white, rests
+          same channel: a step or cell that is on in its track's color, off dimly in it; the one being heard in white, rests
           included, wherever its track has the row - slowed, sped up, picked by <code>&lt;…&gt;</code> or
           <code>.when()</code> - and none on a row no track plays; a toggle while on; a button or a pad
           while held. While a row is traced, every pad it will use is lit purple, the shape as it
           stands. A grid controller with a programmer mode is switched into it while controls are bound
-          to its pads or learn is on, and back when nothing is.
+          to its pads, learn is on, or the code has a row of cells or an <code>acid()</code> line, and
+          back when nothing is.
+        </p>
+        <p>
+          On such a controller, the pads no binding uses follow focus: the row of cells or
+          <code>acid()</code> line the cursor is in, or the last one clicked, on either deck. Its free
+          rows of pads, from the top, show it eight cells a row, each of its rows starting a row of
+          pads of its own; a row with any bound pad is left out. A press is a click on
+          its cell. Two of its arrow buttons, lit when they go somewhere, scroll a widget longer than
+          the free rows. The right-hand column lists the tracks that have one of these widgets, in
+          their colors, the focused one brightest: a press focuses that track's first one, and two
+          more arrows page a list of more than eight. A controller without a programmer mode has no
+          focus.
+        </p>
+        <p>
+          An <code>acid()</code> line in focus takes eight rows, from the top: two of its steps, the
+          values it uses, the selected step's flags, two of density, one of gravity and one of notes.
+          A step pressed is selected; pressed while another is held, the two set the loop. A value
+          sets the selected step's. The flags are rest, accent, long gate, octave down and up, and, on
+          the last pad, <strong>new</strong>. Density, gravity and notes are set where the pad is,
+          as their sliders would be. With all eight rows free the arrows page a line longer than
+          sixteen steps; with fewer, they scroll the rows.
         </p>
 
         <h2 id="record">Recording a movement</h2>

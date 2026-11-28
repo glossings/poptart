@@ -703,6 +703,13 @@ export function createHost({
       if (body?.on !== undefined) globalThis.__poptartControllerModes?.();
       return { ok: true };
     },
+    // Focus: the widget the editor is on, and each deck's tracks with such a widget (see the desktop's route).
+    'POST /api/widgets/focus': async (body) => {
+      if (body?.tracks !== undefined) patternCore.setFocusTracks(body?.deck === 'b' ? 'b' : 'a', body.tracks);
+      if (body?.focus !== undefined) patternCore.setFocus(body.focus);
+      if (body?.knobs) patternCore.setFocusKnobs(body.knobs.deck, body.knobs.at, body.knobs.knobs ?? {}, body.knobs.pool ?? null);
+      return { ok: true };
+    },
     // A row option written as a signal, read as the row's pass begins (see widget-host.mjs's option).
     'GET /api/widgets/option': async (_body, query) => evaluator.widgets?.option(query.get('deck') === 'b' ? 'b' : 'a', query.get('at'), query.get('key'), query.get('pos'))
       ?? { value: null },

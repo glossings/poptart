@@ -518,7 +518,8 @@ body:not(.iw-learn) .iw-bound.iw-xy .iw-pad,
 body:not(.iw-learn) .iw-bound.iw-pads .iw-pad-grid,
 body:not(.iw-learn) .iw-bound.iw-steps .iw-cells,
 body:not(.iw-learn) .iw-bound.iw-matrix .iw-matrix,
-body:not(.iw-learn) .iw-bound.iw-sliders .iw-bars {
+body:not(.iw-learn) .iw-bound.iw-sliders .iw-bars,
+body:not(.iw-learn) .iw-bound.iw-fold.iw-acid {
   outline: 1px solid color-mix(in srgb, var(--iw-bound, var(--text-dim)) 75%, transparent);
   outline-offset: 2px;
   filter: drop-shadow(0 0 3px color-mix(in srgb, var(--iw-bound, var(--text-dim)) 45%, transparent));

@@ -133,6 +133,9 @@ function poolFor(seed, notes) {
   return [0, ...Array.from({ length: Math.max(0, notes - 1) }, (_, j) => Number(fmt(0.05 + 0.95 * draw(seed, j, 9))))];
 }
 
+/** The values a line thrown from `seed` with `notes` uses - the pool its steps draw from, 0 first. */
+export const acidPoolFor = (seed, notes) => poolFor(seed, acidKnob('notes', notes));
+
 // One step from its draws: the same draws read against other knobs move the step a little.
 function stepFrom(r, k, pool) {
   if (!(r(0) < k.density)) return '.';

@@ -10,26 +10,34 @@
 
 const sysex = (...bytes) => Object.freeze([0xf0, ...bytes, 0xf7]);
 
-// The grid's LED message: its header, then one spec a pad - type 3 (RGB), the pad's number, red,
-// green, blue (0..127) - and as many specs as one message takes (the whole surface is 106).
-const LED_HEADER = [0xf0, 0x00, 0x20, 0x29, 0x02, 0x0e, 0x03];
-const LED_SPECS_MAX = 106;
-function ledMessages(specs) {
-  const out = [];
-  for (let i = 0; i < specs.length; i += LED_SPECS_MAX) {
-    const body = specs.slice(i, i + LED_SPECS_MAX).flatMap(([num, r, g, b]) => [0x03, num & 0x7f, r & 0x7f, g & 0x7f, b & 0x7f]);
-    out.push([...LED_HEADER, ...body, 0xf7]);
-  }
-  return out;
+// A grid's LED message: its header (the model's byte in it), command 03h, then one spec a pad -
+// type 3 (RGB), the pad's number, red, green, blue (0..127) - and as many specs as one message takes:
+// the whole surface (106 on the larger grid, 81 on the smaller one).
+function ledMessages(model, max) {
+  return (specs) => {
+    const out = [];
+    for (let i = 0; i < specs.length; i += max) {
+      const body = specs.slice(i, i + max).flatMap(([num, r, g, b]) => [0x03, num & 0x7f, r & 0x7f, g & 0x7f, b & 0x7f]);
+      out.push([0xf0, 0x00, 0x20, 0x29, 0x02, model, 0x03, ...body, 0xf7]);
+    }
+    return out;
+  };
 }
+
+// Eight rows of eight pads, the top row 81..88 down to 11..18 at the bottom, in programmer mode.
+const GRID_8X8 = Object.freeze({ rows: 8, cols: 8, note: (row, col) => 10 * (8 - row) + col + 1 });
+// The right-hand column of buttons, top to bottom: the list of tracks focus can go to.
+const RIGHT_COLUMN = Object.freeze([89, 79, 69, 59, 49, 39, 29, 19]);
 
 /**
  * `port`: the output it is switched through, by name; `skip`: names that look like it but are not
- * it (a second or third interface on a system that numbers them); `on` and `off`: the messages that
+ * it (a second or third interface on a system that numbers them); `windows`: `{ port, skip }` where
+ * that system names its interfaces otherwise (see setControllerPlatform); `on` and `off`: the messages that
  * switch the mode in and back out; `lights`: how it takes colors - 'rgb' exact, by `rgbMessages(specs)`
  * (`specs` is `[[num, r, g, b], ...]`, a redraw in as few messages as it takes), or 'palette', a
  * note-on's velocity picking from the common palette. A controller with no profile is lit plainly:
- * a velocity for on, 0 for off.
+ * a velocity for on, 0 for off. `grid` and `buttons`, for a controller focus can use (see
+ * grid-focus.mjs): its pads' numbers (`note(row, col)`, row 0 the top) and its buttons' CCs.
  */
 export const CONTROLLER_PROFILES = Object.freeze([
   Object.freeze({
@@ -39,7 +47,29 @@ export const CONTROLLER_PROFILES = Object.freeze([
     on: sysex(0x00, 0x20, 0x29, 0x02, 0x0e, 0x0e, 0x01),
     off: sysex(0x00, 0x20, 0x29, 0x02, 0x0e, 0x0e, 0x00),
     lights: 'rgb',
-    rgbMessages: ledMessages,
+    rgbMessages: ledMessages(0x0e, 106),
+    grid: GRID_8X8,
+    // Its buttons (CCs): the right column lists the tracks; the up and down arrows, at the top of
+    // the left column (CC 80, 70), scroll the focused widget; the left and right arrows, first in
+    // the top row after Shift's corner (CC 91, 92), page the track list.
+    buttons: Object.freeze({ tracks: RIGHT_COLUMN, up: 80, down: 70, back: 91, on: 92 }),
+  }),
+  Object.freeze({
+    id: 'LPMiniMK3',
+    // Its MIDI interface: the one that takes lights in programmer mode. On Windows it is the SECOND
+    // interface, numbered, and the first - plainly named - is the DAW one.
+    port: /LPMiniMK3 MIDI/i,
+    skip: /^MIDI(IN|OUT)\d+\s*\(/i,
+    windows: Object.freeze({ port: /^MIDI(IN|OUT)2\s*\(LPMiniMK3/i, skip: null }),
+    on: sysex(0x00, 0x20, 0x29, 0x02, 0x0d, 0x0e, 0x01),
+    off: sysex(0x00, 0x20, 0x29, 0x02, 0x0d, 0x0e, 0x00),
+    lights: 'rgb',
+    rgbMessages: ledMessages(0x0d, 81),
+    grid: GRID_8X8,
+    // No left column: the top row starts with up, down, left and right arrows (CC 91..94) - up and
+    // down scroll the focused widget, left and right page the track list; the right column lists
+    // the tracks.
+    buttons: Object.freeze({ tracks: RIGHT_COLUMN, up: 91, down: 92, back: 93, on: 94 }),
   }),
 ]);
 
@@ -48,10 +78,19 @@ export function lightingOf(name) {
   return profileOf(name)?.lights ?? 'plain';
 }
 
+let onWindows = false;
+/** The system the host runs on (`process.platform`, `navigator.platform`): it names a controller's interfaces. */
+export function setControllerPlatform(platform) {
+  onWindows = /^win/i.test(String(platform ?? ''));
+}
+
 /** The profile an output port of this name belongs to, or null. */
 export function profileOf(name) {
   const n = String(name ?? '');
-  return CONTROLLER_PROFILES.find((p) => p.port.test(n) && !p.skip?.test(n)) ?? null;
+  return CONTROLLER_PROFILES.find((p) => {
+    const rule = onWindows && p.windows ? p.windows : p;
+    return rule.port.test(n) && !rule.skip?.test(n);
+  }) ?? null;
 }
 
 /**

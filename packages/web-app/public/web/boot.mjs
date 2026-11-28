@@ -295,12 +295,15 @@ export async function boot({
   patternCore.createWidgetLights((device, list) => midi.sendTo(device, list.map(([ch, num, vel]) => ['note', ch - 1, num, vel])), {
     // A controller that takes exact colors is sent them in its own message (see controller-modes.mjs).
     sendSysex: (device, bytes) => { midi.sendSysex(device, bytes).catch(() => {}); },
+    // Focus lights the controllers in their programmer mode now (see pattern-core's grid-focus.mjs).
+    focusDevices: () => controllerModes.switched,
     now: () => context.currentTime,
     latency: () => (context.baseLatency || 0) + (context.outputLatency || 0),
   });
   // A grid controller with a programmer mode is switched into it while controls are bound to its
   // notes, and back when nothing is - or the page goes away (see pattern-core's controller-modes.mjs).
   // Only once there is MIDI access: listing the outputs never asks for it.
+  patternCore.setControllerPlatform(globalThis.navigator?.platform ?? ''); // Windows names a controller's interfaces its own way
   const controllerModes = patternCore.createControllerModes({
     outputs: async () => (midi.enabled ? midi.outputs() : []),
     send: (name, bytes) => midi.sendSysex(name, bytes),

@@ -4662,6 +4662,8 @@ function wireEngine() {
   }, {
     // A controller that takes exact colors is sent them in its own message (see controller-modes.mjs).
     sendSysex: (device, bytes) => { try { engine?.midiSysexTo?.(device, bytes); } catch { /* engine between restarts */ } },
+    // Focus lights the controllers in their programmer mode now (see grid-focus.mjs).
+    focusDevices: () => controllerModes?.switched ?? [],
     // The schedulers' clock, and how long after a note's time it is heard (see widget-lights.mjs).
     now: () => engine?.getTime() ?? Date.now() / 1000,
     latency: () => engine?.outputLatency?.() ?? 0,
@@ -4771,6 +4773,7 @@ function audioInputLayout() {
 
 async function init() {
   patternCore = await import('@poptart/pattern-core');
+  patternCore.setControllerPlatform(process.platform); // Windows names a controller's interfaces its own way
   extendStringPrototype(patternCore);
   // The devices' ranges and curves, for values written in their units ("3x", "800hz").
   patternCore.registerDeviceParams(nativeDevices());
@@ -9035,6 +9038,15 @@ const routes = {
       try { engine?.enableMidi(); } catch { /* no engine yet; the next evaluation asks again */ }
     }
     if (body?.on !== undefined) syncControllerModes();
+    return { status: 200, body: { ok: true } };
+  },
+
+  // Focus (pattern-core's grid-focus.mjs): the widget the editor is on - body { deck, at, kind,
+  // color, label }, or { focus: null } - and each deck's tracks with such a widget - { deck, tracks }.
+  'POST /api/widgets/focus': async (body) => {
+    if (body?.tracks !== undefined) patternCore.setFocusTracks(body?.deck === 'b' ? 'b' : 'a', body.tracks);
+    if (body?.focus !== undefined) patternCore.setFocus(body.focus);
+    if (body?.knobs) patternCore.setFocusKnobs(body.knobs.deck, body.knobs.at, body.knobs.knobs ?? {}, body.knobs.pool ?? null);
     return { status: 200, body: { ok: true } };
   },
 

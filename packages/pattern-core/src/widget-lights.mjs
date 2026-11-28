@@ -22,7 +22,13 @@
 // nothing has moved yet has nowhere to send. The host turns a device's input name into its output
 // (see the hosts' `send`); this module only says what to light.
 
-import { noteBindings, bindingsGeneration, padsHeldOn } from './widget-midi.mjs';
+import { noteBindings, bindingsGeneration, padsHeldOn, onUnboundMessage, toEditors } from './widget-midi.mjs';
+import {
+  FOCUS_ROWS, FOCUS_LAYOUTS, freePadRows, focusCells, focusNow, focusTracks, focusScroll, scrollFocus,
+  focusTrackPage, pageFocusTracks, setFocus, acidPads, acidKnobLit, ACID_PAD_KNOBS, focusStepScroll,
+  scrollFocusSteps, focusSelected, selectFocusStep, focusKnobs, focusPool,
+} from './grid-focus.mjs';
+import { parseAcidRow, acidKnob, ACID_KNOBS } from './acid.mjs';
 import { gridNumber } from './widget-hardware.mjs';
 import { widgetValue, rowCellSpans } from './widgets.mjs';
 import { pressPosition } from './triggers.mjs';
@@ -45,11 +51,207 @@ export const LIGHTS_TICK_MS = 10;
 
 const isRow = (kind) => kind === 'steps' || kind === 'matrix';
 
-// The rows the schedulers follow: those a controller can show.
-setProbedRows(() => noteBindings()
-  .filter((b) => b.device && isRow(b.bind.kind))
-  .map((b) => ({ key: `${b.deck}:${b.at}`, deck: b.deck, spans: rowCellSpans(b.deck, b.at) }))
-  .filter((r) => r.spans.length));
+// The rows the schedulers follow: those a controller can show - bound ones, and the one in focus.
+setProbedRows(() => {
+  const rows = noteBindings()
+    .filter((b) => b.device && isRow(b.bind.kind))
+    .map((b) => ({ key: `${b.deck}:${b.at}`, deck: b.deck, spans: rowCellSpans(b.deck, b.at) }));
+  const f = focusNow();
+  if (f && (isRow(f.kind) || f.kind === 'acid') && !rows.some((x) => x.key === `${f.deck}:${f.at}`)) {
+    rows.push({ key: `${f.deck}:${f.at}`, deck: f.deck, spans: rowCellSpans(f.deck, f.at) });
+  }
+  return rows.filter((x) => x.spans.length);
+});
+
+// --- focus (see grid-focus.mjs) -------------------------------------------------------------------
+
+// The notes learned bindings hold, which focus leaves alone.
+function usedNotes() {
+  const used = new Set();
+  for (const { bind } of noteBindings()) {
+    if (bind.grid) for (let k = 0; k < (bind.count ?? 0); k++) used.add(gridNumber(bind, k));
+    else if (bind.count) for (let i = 0; i < bind.count; i++) used.add(bind.note + i);
+    else if (bind.note != null) used.add(bind.note);
+  }
+  return used;
+}
+
+/** What the focused widget shows on a controller of profile `p` now, or null with nothing in focus. */
+export function focusView(p) {
+  const f = focusNow();
+  const free = freePadRows(p.grid, usedNotes());
+  if (!f) return { f: null, free, rows: [], lines: [], view: focusCells([], free, 0) };
+  const value = widgetValue(f.deck, f.at);
+  if (f.kind === 'acid') {
+    const steps = parseAcidRow(String(value ?? ''));
+    const acid = acidPads(steps, free, { scroll: focusScroll(), stepScroll: focusStepScroll(), cols: p.grid.cols, pool: focusPool(f.deck, f.at) });
+    return { f, free, rows: [], lines: [], steps, acid, view: { cells: acid.cells, canUp: acid.canUp, canDown: acid.canDown } };
+  }
+  const rows = value === undefined ? [] : FOCUS_ROWS[f.kind]?.(value) ?? [];
+  const lines = FOCUS_LAYOUTS[f.kind]?.(rows, p.grid.cols) ?? [];
+  return { f, free, rows, lines, view: focusCells(lines, free, focusScroll()) };
+}
+
+// A press on a pad or a button of a controller focus uses, that no binding takes.
+const focusDown = new Set(); // "device|channel|num" of the pads down now: a press is one going down
+onUnboundMessage((msg) => {
+  const p = profileOf(msg.device);
+  if (!p?.grid) return;
+  if (msg.type === 'note') {
+    const key = `${msg.device}|${msg.channel}|${msg.num}`;
+    if (!(msg.value > 0)) {
+      focusDown.delete(key);
+      stepsHeld.delete(key);
+      return;
+    }
+    if (focusDown.has(key)) return;
+    const { f, view, steps, acid } = focusView(p);
+    if (f?.kind === 'acid') {
+      acidPress(f, steps, acid, acid.cells.find((c) => p.grid.note(c.padRow, c.col) === msg.num), key);
+      focusDown.add(key);
+      return;
+    }
+    focusDown.add(key);
+    if (!f) return;
+    const cell = view.cells.find((c) => p.grid.note(c.padRow, c.col) === msg.num);
+    if (cell) toEditors({ type: 'focusPress', deck: f.deck, at: f.at, item: cell.item });
+    return;
+  }
+  if (msg.type !== 'cc' || !(msg.value > 0) || !p.buttons) return;
+  const b = p.buttons;
+  if (msg.num === b.up || msg.num === b.down) {
+    const { lines, free, acid } = focusView(p);
+    const by = msg.num === b.up ? -1 : 1;
+    if (!acid) scrollFocus(by, lines.length - free.length);
+    else if (acid.layoutMax) scrollFocus(by, acid.layoutMax);
+    else scrollFocusSteps(by, acid.stepMax);
+    return;
+  }
+  const list = focusTracks();
+  const pages = Math.ceil(list.length / b.tracks.length);
+  if (msg.num === b.back || msg.num === b.on) {
+    pageFocusTracks(msg.num === b.back ? -1 : 1, pages);
+    return;
+  }
+  const i = b.tracks.indexOf(msg.num);
+  const t = i >= 0 ? list[focusTrackPage() * b.tracks.length + i] : null;
+  if (!t) return;
+  setFocus({ deck: t.deck, at: t.at, kind: t.kind, color: t.color, label: t.label });
+  toEditors({ type: 'focused', deck: t.deck, at: t.at });
+});
+
+// A press on acid()'s layout. A step is selected; one pressed while another is held sets the loop
+// from one to the other. The rest edit the selected step, or the knobs, or throw a new line: what
+// they do is the editor's to do, the widget's own way (see inline-widgets.mjs's acid).
+const stepsHeld = new Map(); // "device|channel|num" -> the step a pad held down is
+function acidPress(f, steps, acid, cell, key) {
+  if (!cell) return;
+  const edit = (op) => toEditors({ type: 'acidEdit', deck: f.deck, at: f.at, op });
+  if (cell.role === 'steps') {
+    const other = [...stepsHeld.values()].find((i) => i !== cell.index);
+    stepsHeld.set(key, cell.index);
+    if (other != null) edit({ loop: [Math.min(other, cell.index), Math.max(other, cell.index) + 1] });
+    else selectFocusStep(cell.index);
+    return;
+  }
+  if (cell.role in ACID_PAD_KNOBS) {
+    edit({ knob: cell.role, value: acidKnob(cell.role, ACID_PAD_KNOBS[cell.role](cell.index)) });
+    return;
+  }
+  if (cell.role === 'flags' && cell.index === 7) {
+    edit({ new: true });
+    return;
+  }
+  const i = focusSelected();
+  const st = i == null ? null : steps[i];
+  if (!st) return;
+  if (cell.role === 'values') edit({ step: i, change: { value: acid.pool[cell.index] } });
+  else if (cell.index === 0) edit({ step: i, rest: true });
+  else if (cell.index === 1) edit({ step: i, change: { accent: !(st.kind === 'on' && st.accent) } });
+  else if (cell.index === 2) edit({ step: i, change: { long: !(st.kind === 'on' && st.long) } });
+  else if (cell.index === 3) edit({ step: i, change: { octave: Math.max(-1, (st.kind === 'on' ? st.octave : 0) - 1) } });
+  else if (cell.index === 4) edit({ step: i, change: { octave: Math.min(2, (st.kind === 'on' ? st.octave : 0) + 1) } });
+}
+
+// acid()'s colors: a step plays in its track's color, an accent full and a plain step lower, a
+// long gate a little whiter; a rest is dim; the selected step a color of its own.
+const ACID_PLAIN = 0.45;
+const ACID_LONG = 0.3;
+const SELECTED = Object.freeze([127, 90, 0]);
+const SELECTED_ELSE = Object.freeze([0, 90, 127]);
+const scale = (rgb, f) => rgb.map((c) => Math.round(c * f));
+const whiter = (rgb, f) => rgb.map((c) => Math.round(c + (127 - c) * f));
+const near = (a, b) => a.reduce((d, c, i) => d + Math.abs(c - b[i]), 0) < 90;
+/** The color of the selected step on a line of this color: one that is not the line's. */
+export const selectedColor = (rgb) => (rgb && near(rgb, SELECTED) ? SELECTED_ELSE : SELECTED);
+
+function acidLights(name, p, f, steps, acid, playhead, put) {
+  const own = hexToRgb127(f.color) ?? WHITE;
+  const playing = playhead(`${f.deck}:${f.at}`);
+  const sel = focusSelected();
+  const chosen = sel == null ? null : steps[sel];
+  const k = { ...Object.fromEntries(ACID_KNOBS.map((o) => [o.key, o.default])), ...(focusKnobs(f.deck, f.at) ?? {}) };
+  const lit = (n, on, rgb = own) => put(n, on ? ON_COLOR : 0, on ? rgb : dim(rgb, 0.25));
+  for (const cell of acid.cells) {
+    const n = p.grid.note(cell.padRow, cell.col);
+    if (cell.role === 'steps') {
+      const st = steps[cell.index];
+      if (cell.index === playing) put(n, PLAYHEAD_COLOR, WHITE);
+      else if (cell.index === sel) put(n, ON_COLOR, selectedColor(own));
+      else if (st.kind !== 'on') put(n, 0, dim(own));
+      else {
+        const c = st.accent ? own : scale(own, ACID_PLAIN);
+        put(n, ON_COLOR, st.long ? whiter(c, ACID_LONG) : c);
+      }
+    } else if (cell.role === 'values') {
+      lit(n, chosen?.kind === 'on' && chosen.value === acid.pool[cell.index]);
+    } else if (cell.role === 'flags') {
+      if (cell.index === 7) put(n, 2, dim(WHITE, 0.4));
+      else if (!chosen || cell.index > 4) put(n, 0, BLACK);
+      else {
+        const on = chosen.kind === 'on';
+        lit(n, [!on, on && chosen.accent, on && chosen.long, on && chosen.octave < 0, on && chosen.octave > 0][cell.index]);
+      }
+    } else lit(n, acidKnobLit(cell.role, cell.index, k[cell.role]));
+  }
+}
+
+// The lights of focus on one controller: its free pads, its track list and its arrows.
+function focusLights(name, p, playhead, put) {
+  const { f, free, rows, view, steps, acid } = focusView(p);
+  // every free pad dark first: what the focused widget does not reach is off
+  for (const r of free) for (let c = 0; c < p.grid.cols; c++) put(p.grid.note(r, c), 0, BLACK);
+  if (acid) acidLights(name, p, f, steps, acid, playhead, put);
+  else if (f) {
+    const own = hexToRgb127(f.color);
+    const tints = own ? (rows.length > 1 ? shades(own, rows.length) : [own]) : rows.map(() => null);
+    const playing = playhead(`${f.deck}:${f.at}`);
+    for (const cell of view.cells) {
+      const n = p.grid.note(cell.padRow, cell.col);
+      const on = rows[cell.row]?.[cell.item - rows.slice(0, cell.row).reduce((a, x) => a + x.length, 0)];
+      if (cell.item === playing) put(n, PLAYHEAD_COLOR, WHITE);
+      else if (on) put(n, ON_COLOR, tints[cell.row] ?? WHITE);
+      else put(n, 0, tints[cell.row] ? dim(tints[cell.row]) : BLACK);
+    }
+  }
+  const b = p.buttons;
+  if (!b) return;
+  const list = focusTracks();
+  const page = focusTrackPage();
+  b.tracks.forEach((cc, i) => {
+    const t = list[page * b.tracks.length + i];
+    if (!t) return put(cc, 0, BLACK);
+    const rgb = hexToRgb127(t.color) ?? WHITE;
+    const mine = !!f && t.deck === f.deck && (t.at === f.at || (f.label != null && t.label === f.label));
+    put(cc, mine ? ON_COLOR : 0, mine ? rgb : dim(rgb, 0.25));
+  });
+  const arrow = (cc, lit) => put(cc, lit ? 2 : 0, lit ? dim(WHITE, 0.4) : BLACK);
+  arrow(b.up, view.canUp);
+  arrow(b.down, view.canDown);
+  const pages = Math.ceil(list.length / b.tracks.length);
+  arrow(b.back, page > 0);
+  arrow(b.on, page < pages - 1);
+}
 
 /**
  * What every bound control wants lit now: `Map("device|channel|num" -> { vel, rgb })`, every number
@@ -59,9 +261,15 @@ setProbedRows(() => noteBindings()
  * on - white for the playhead; a control no track plays is white on and dark off. A matrix's rows
  * each take a shade of the color. `playhead(key)` is the item of the row at `key` heard now, or null.
  */
-export function desiredLights({ playhead = () => null, nowMs = Date.now() } = {}) {
+export function desiredLights({ playhead = () => null, nowMs = Date.now(), focusDevices = [] } = {}) {
   const out = new Map();
   const learnRgb = PALETTE[LEARNING_COLOR];
+  // Focus, on every controller that takes it (in its programmer mode now): drawn first, so a
+  // binding's own lights - on pads focus never uses - are not touched by it.
+  for (const name of focusDevices) {
+    const p = profileOf(name);
+    if (p?.grid) focusLights(name, p, playhead, (num, vel, rgb) => out.set(`${name}|1|${num}`, { vel, rgb }));
+  }
   for (const { deck, at, bind, device, tracing, color } of noteBindings()) {
     if (!device) continue;
     const ch = bind.channel ?? 1;
@@ -120,6 +328,7 @@ export function desiredLights({ playhead = () => null, nowMs = Date.now() } = {}
  */
 export function createWidgetLights(send, {
   sendSysex = () => {},
+  focusDevices = () => [],
   setTimer = setInterval, clearTimer = clearInterval,
   setTimeoutFn = setTimeout, clearTimeoutFn = clearTimeout,
   now = () => Date.now() / 1000, latency = () => 0,
@@ -170,7 +379,7 @@ export function createWidgetLights(send, {
     advance(t);
     // A stopped deck's queued changes will never be heard.
     queue = queue.filter((q) => pos(deckOf(q.key)) !== null);
-    const want = desiredLights({ playhead: (key) => playheads.get(key)?.item ?? null, nowMs: nowMs() });
+    const want = desiredLights({ playhead: (key) => playheads.get(key)?.item ?? null, nowMs: nowMs(), focusDevices: focusDevices() });
     const gen = bindingsGeneration();
     const full = gen !== seen;
     seen = gen;

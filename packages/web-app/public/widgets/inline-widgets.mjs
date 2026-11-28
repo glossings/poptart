@@ -85,6 +85,13 @@ const LEVEL_KEEP_MS = 20000;
 // `{ say, w, learner, unlisten, stopFor }` while on, else null.
 let learning = null;
 
+// Focus (see pattern-core's grid-focus.mjs): the steps(), matrix() or acid() a grid controller's
+// free pads follow - `{ deck, at }`, one for the page, whichever editor it is in - and each editor's
+// redraw of its rings when it moves.
+let focusKey = null;
+const focusRepaints = new Set();
+const FOCUSABLE = new Set(['steps', 'matrix', 'acid']);
+
 // What learn asks the hand to move, by the kind of control waiting.
 const MOVE_WHAT = {
   pads: 'the first pad',
@@ -1747,6 +1754,29 @@ export function createInlineWidgets({
         if (st.kind === 'on') kept.set(i, st);
         write(calls.setAcidStep(s.text, i, typeof what === 'function' ? what(st) : what));
       };
+      // An edit from a grid controller's pads (see pattern-core's grid-focus.mjs), done as the
+      // widget's own: the loop as the ruler sets it, a knob as its slider, a new line as [new].
+      w.acidOp = (op) => {
+        if (!op) return;
+        if (op.loop) write(calls.setAcidLoop(state().text, op.loop[0], op.loop[1]));
+        else if (op.new) w.randomize();
+        else if (op.knob) {
+          const by = thrownBy(state().text);
+          rethrow(by.seed ?? calls.newAcidSeed(), { ...by.knobs, [op.knob]: calls.acidKnob(op.knob, op.value) });
+        } else if (op.rest) change(op.step, (st) => (st.kind === 'on' ? '.' : { ...(kept.get(op.step) ?? {}) }));
+        else if (op.change) change(op.step, op.change);
+      };
+      // The knobs are the widget's, and so is the pool its seed gives: the host is told them, for the
+      // controller's lights and its values row. A line no seed threw has no pool to tell.
+      let toldKnobs = null;
+      const tellKnobs = ({ seed, knobs }) => {
+        const at = keyOf(w);
+        const pool = seed == null ? null : calls.acidPoolFor(seed, knobs.notes);
+        const said = `${at}:${JSON.stringify(knobs)}:${JSON.stringify(pool)}`;
+        if (at == null || said === toldKnobs) return;
+        toldKnobs = said;
+        Promise.resolve(api('POST', '/api/widgets/focus', { knobs: { deck, at, knobs, pool } })).catch(() => {});
+      };
       // A step's bar: dragged, its height is where the hand is; clicked, the step is turned off or
       // on. The drag is measured against the row as it was pressed.
       let drag = null;
@@ -1821,6 +1851,7 @@ export function createInlineWidgets({
           octaveEls = steps.map((_, i) => cell(octaves, i));
         }
         const by = thrownBy(s.text);
+        tellKnobs(by);
         const shown = (k, v) => {
           const { fill, val } = knobEls[calls.ACID_KNOBS.indexOf(k)];
           fill.style.width = `${((v - k.min) / (k.max - k.min)) * 100}%`;
@@ -2377,6 +2408,8 @@ export function createInlineWidgets({
     const f = { kind, at: null, entry: {}, mark: null, input: true, inline: false, folded: true, dirty: true };
     f.el = BUILDERS[kind](f);
     f.el.classList.add('iw', `iw-${kind}`, 'iw-fold');
+    // A click on the row focuses it (see focus above), before the click itself does its own work.
+    if (FOCUSABLE.has(kind)) f.el.addEventListener('pointerdown', () => { if (!learning) focusTo(f); }, true);
     // While learning, a press on the row picks it to learn (see build's).
     if (HARDWARE.has(kind)) {
       f.el.addEventListener('pointerdown', (e) => {
@@ -2946,29 +2979,138 @@ export function createInlineWidgets({
   // no size change - see inline-widgets.css), and lit so on the controller - the colors go to the
   // host, which lights the pads (see pattern-core's widget-lights.mjs). A control in no track's
   // block keeps a neutral ring, and its pads light white. Sent only when they change.
+  // The focused widget wears the same ring, once, whether or not it is bound too.
   let sentColors = '';
+  let sentTracks = '';
   function bindingColors() {
+    refocusAfterEval();
     const colors = {};
-    for (const w of [...widgets, ...folds]) {
-      if (w.gone || !w.el) continue;
-      const bound = HARDWARE.has(w.kind) && !!bindingOf(w);
-      w.el.classList.toggle('iw-bound', bound);
-      if (!bound) {
-        w.el.style.removeProperty('--iw-bound');
-        continue;
-      }
-      const start = startOf(w);
+    const tracks = [];
+    const seen = new Set();
+    const all = [...widgets, ...folds]
+      .filter((w) => !w.gone && w.el)
+      .map((w) => ({ w, start: startOf(w) }))
+      .sort((a, b) => (a.start && b.start ? cm.indexFromPos(a.start) - cm.indexFromPos(b.start) : 0));
+    for (const { w, start } of all) {
       const label = start && trackOfAt ? trackOfAt(cm.indexFromPos(start)) : null;
       const color = label && trackColor ? trackColor(label) : null;
-      if (color) w.el.style.setProperty('--iw-bound', color);
-      else w.el.style.removeProperty('--iw-bound');
       const at = keyOf(w);
-      if (at != null) colors[at] = color ?? null;
+      // The tracks with a widget focus follows, each with its first: the controller's track list.
+      if (FOCUSABLE.has(w.kind) && label && at != null && !seen.has(label)) {
+        seen.add(label);
+        tracks.push({ label, color, at, kind: w.kind });
+      }
+      const bound = HARDWARE.has(w.kind) && !!bindingOf(w);
+      const ringed = bound || (FOCUSABLE.has(w.kind) && isFocused(w));
+      w.el.classList.toggle('iw-bound', ringed);
+      if (ringed && color) w.el.style.setProperty('--iw-bound', color);
+      else w.el.style.removeProperty('--iw-bound');
+      if (bound && at != null) colors[at] = color ?? null;
+    }
+    syncFocusListening();
+    const t = JSON.stringify(tracks);
+    if (t !== sentTracks) {
+      sentTracks = t;
+      Promise.resolve(api('POST', '/api/widgets/focus', { deck, tracks })).catch(() => {});
     }
     const text = JSON.stringify(colors);
     if (text === sentColors) return;
     sentColors = text;
     Promise.resolve(api('POST', '/api/widgets/learn', { deck, colors })).catch(() => {});
+  }
+
+  // --- focus ---------------------------------------------------------------------------------------
+  //
+  // The steps(), matrix() or acid() the cursor is in, or the last one clicked, is what a grid
+  // controller's free pads show; clicking anywhere else in the code leaves it where it was. The host
+  // keeps it (grid-focus.mjs) and lights the pads; a press on one comes back here as a click.
+
+  let focusMark = null; // a bookmark at the focused call's name, in this editor
+  const isFocused = (w) => !!focusKey && focusKey.deck === deck && keyOf(w) === focusKey.at;
+  const labelOf = (w) => {
+    const start = startOf(w);
+    return start && trackOfAt ? trackOfAt(cm.indexFromPos(start)) : null;
+  };
+  const sendFocus = (w, at) => {
+    const label = labelOf(w);
+    const color = label && trackColor ? trackColor(label) : null;
+    Promise.resolve(api('POST', '/api/widgets/focus', { focus: { deck, at, kind: w.kind, color, label } })).catch(() => {});
+  };
+
+  function focusTo(w, { tell = true } = {}) {
+    const at = keyOf(w);
+    if (at == null || !FOCUSABLE.has(w.kind)) return;
+    if (focusKey && focusKey.deck === deck && focusKey.at === at) return;
+    focusKey = { deck, at };
+    focusMark?.clear();
+    const start = startOf(w);
+    focusMark = start ? cm.setBookmark(start, { insertLeft: false }) : null;
+    if (tell) sendFocus(w, at);
+    for (const fn of focusRepaints) fn();
+  }
+
+  // An evaluation gives every call a new key: the focused one keeps its focus under its new one.
+  function refocusAfterEval() {
+    if (!focusKey || focusKey.deck !== deck) return;
+    const pos = focusMark?.find();
+    if (!pos) return;
+    const idx = cm.indexFromPos(pos);
+    const w = [...folds, ...widgets].find((x) => !x.gone && FOCUSABLE.has(x.kind) && startOf(x) && cm.indexFromPos(startOf(x)) === idx);
+    const at = w ? keyOf(w) : null;
+    if (at == null || at === focusKey.at) return;
+    focusKey = { deck, at };
+    sendFocus(w, at);
+  }
+
+  focusRepaints.add(() => {
+    if (focusKey?.deck !== deck) {
+      focusMark?.clear();
+      focusMark = null;
+    }
+    bindingColors();
+  });
+
+  cm.on('cursorActivity', () => {
+    const idx = cm.indexFromPos(cm.getCursor());
+    for (const w of [...folds, ...widgets]) {
+      if (w.gone || !FOCUSABLE.has(w.kind)) continue;
+      const at = locate(w);
+      if (at && at.close >= 0 && idx >= at.base && idx <= at.base + at.close + 1) {
+        focusTo(w);
+        return;
+      }
+    }
+  });
+
+  // A press on a focused pad, or a track picked on the controller, as the host sends them.
+  let focusUnlisten = null;
+  function syncFocusListening() {
+    const want = !!listenHardware && [...folds, ...widgets].some((w) => !w.gone && FOCUSABLE.has(w.kind));
+    if (want && !focusUnlisten) {
+      focusUnlisten = listenHardware((msg) => {
+        if (msg?.type === 'focusPress' && msg.deck === deck) {
+          const w = [...folds, ...widgets].find((x) => !x.gone && keyOf(x) === msg.at);
+          w?.hw?.flip?.(msg.item);
+        } else if (msg?.type === 'acidEdit' && msg.deck === deck) {
+          const w = [...folds, ...widgets].find((x) => !x.gone && keyOf(x) === msg.at);
+          w?.acidOp?.(msg.op);
+        } else if (msg?.type === 'focused') {
+          // Every editor hears it; the one whose code it is keeps the bookmark, whichever hears it first.
+          focusKey = { deck: msg.deck, at: msg.at };
+          if (msg.deck === deck) {
+            const w = [...folds, ...widgets].find((x) => !x.gone && keyOf(x) === msg.at);
+            focusMark?.clear();
+            const start = w ? startOf(w) : null;
+            focusMark = start ? cm.setBookmark(start, { insertLeft: false }) : null;
+          }
+          for (const fn of focusRepaints) fn();
+        }
+      });
+    }
+    if (!want && focusUnlisten) {
+      focusUnlisten();
+      focusUnlisten = null;
+    }
   }
 
   // `level`: 'prompt' asks for the next thing to do, 'ok' says one went through.
