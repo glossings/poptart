@@ -129,12 +129,18 @@ _auto("sweep", "0,0 6,1,-2 8,0")</code></pre>
         <ul>
           <li>The braces <em>are</em> the membership: where a track is written is where it belongs.</li>
           <li>An <code>.fx()</code>, <code>.postgain()</code> or <code>.bus()</code> on the group applies to all of it, and the mixer shows it as one strip that unfolds.</li>
+          <li>Any other method on a group (<code>.when()</code>, <code>.ply()</code>, <code>.fast()</code>, <code>.degrade()</code>, ...) changes the notes of every member, as if written on each. A live input or <code>clips()</code> member is left as it is.</li>
           <li>Groups nest. A bare <code>main: group()</code> receives every ungrouped track: that's where a mastering chain goes.</li>
           <li><code>_drums:</code> mutes the lot, <code>Sdrums:</code> solos it. A marker on one member reaches only that member.</li>
           <li>The caret beside the group's line folds it away, in the code and in the arrangement (where its members' clips then draw on its row).</li>
           <li>A group's own row can be painted too: its clips bring the whole group in and out.</li>
           <li>Right-click a group to <strong>ungroup</strong> it, or a member to take it out.</li>
         </ul>
+        <p>One button fills the whole kit:</p>
+        <pre data-run><code>drums: group({
+  kick: s("bd*4")
+  hats: s("hh*8")
+}).when(button(), x =&gt; x.ply(2))</code></pre>
         <p>
           Within a loop, <code>&lt;a b&gt;</code>, <code>.when()</code> and <code>.preset("&lt;a b&gt;")</code>
           vary a part. A second track in a group is for a <em>section</em>: a fill, an outro.

@@ -35,7 +35,7 @@ export { recordingToMini, UNQUANTIZED_GRID, recordingToRoll, captureWindow, reco
 export { parseMidiFile, midiFileToLanes, midiLanesToPianoroll, pickGrid, detectKey, GRID_CANDIDATES, BEATS_PER_CYCLE } from './midifile.mjs';
 export { parseMini, getStepsForCycle, stepLocs } from './mini.mjs';
 export { splitLabeledBlocks, isBareCallBlock, isBusBlock, isBodylessGroup, isRowlessBlock } from './labels.mjs';
-export { isGroupSig, routeGroups, treeOfBlocks, normalizeGroupTree, parentsOf, ancestorsOf, descendantsOf, markerResolver, trackNames, monitorPicker, MONITOR_SUFFIX, groupOrder, GROUP_ROOT } from './groups.mjs';
+export { isGroupSig, applyGroupTransforms, routeGroups, treeOfBlocks, normalizeGroupTree, parentsOf, ancestorsOf, descendantsOf, markerResolver, trackNames, monitorPicker, MONITOR_SUFFIX, groupOrder, GROUP_ROOT } from './groups.mjs';
 export { injectLocations, injectLocationsMapped, isPatternPosition, miniOffRanges } from './locations.mjs';
 export { blockSource, noteBlockFailure, describeEvalError, warningWhere, withPosition, withDeepStacks, nearestName, plainText, locateStack, lineCol, bracketProblem, resetBlockSources } from './eval-errors.mjs';
 export { looksLikeShapeData, parseShapePoints, serializeShapePoints, sampleShape, sampleShapeTable, shapeFollows, curveInterp, SHAPE_PRESETS, parseAutoPoints, serializeAutoPoints, sampleAutoPoints, parseBendPoints, serializeBendPoints, sampleBendPoints, bendIsFlat } from './shape.mjs';

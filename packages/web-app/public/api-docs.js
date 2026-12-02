@@ -140,7 +140,7 @@ const API_DOCS = {
   group: {
     kind: 'builder',
     sig: 'group({ ...tracks })',
-    desc: 'Mixes the tracks in its braces into one channel.',
+    desc: 'Mixes the tracks in its braces into one channel; pattern methods on it reach every member.',
     eg: 'kick: group({\n  kickMain: s("mbd*4")\n  kickFill: s("mbd*8")\n}).postgain(0.8)',
   },
   copy: {

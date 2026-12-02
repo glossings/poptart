@@ -17,7 +17,7 @@
 // Like macros.mjs this keeps its own store, apart from signal.mjs: the host writes it (POST
 // /api/widgets/set) and every widget signal reads it when it is sampled.
 
-import { Sig, mini, channelAt, soundingEnd, timeShift, warnPattern, noteLiveRead, clipsOwnerNow, withTrackGate } from './signal.mjs';
+import { Sig, GROUP_OWN_METHODS, mini, channelAt, soundingEnd, timeShift, warnPattern, noteLiveRead, clipsOwnerNow, withTrackGate } from './signal.mjs';
 import { CURVES } from './curves.mjs';
 import { songSteps } from './arrange.mjs';
 import { notePress, forgetPresses } from './triggers.mjs';
@@ -1034,6 +1034,7 @@ Sig.prototype._display = function _displayMethod(at, kind, opts) {
 };
 
 for (const kind of DISPLAY_WIDGETS) {
+  GROUP_OWN_METHODS.add(kind); // a display on a group shows the group's own track
   Object.defineProperty(Sig.prototype, kind, {
     configurable: true,
     writable: true,

@@ -341,6 +341,11 @@ export class Sig {
     // through .fast()/.mapValue()/arithmetic, which transform the operand's values, not what is
     // to be done with them.
     this.pending = opts.pending ?? null;
+    // On a group() head only: the event transforms written on the group, each { path, args } -
+    // `.ply(2)` is { path: ['ply'], args: [2] }, `.add.in(x)` { path: ['add', 'in'], args: [x] } -
+    // in the order they were written. A group has no events of its own, so they are kept here and
+    // replayed on every member pattern (see group() and groups.mjs's applyGroupTransforms).
+    this.groupOps = opts.groupOps ?? null;
   }
 
   _clone(overrides) {
@@ -389,6 +394,7 @@ export class Sig {
       clipsHead: this.clipsHead,
       hitRow: this.hitRow,
       pending: this.pending,
+      groupOps: this.groupOps,
     };
   }
 
@@ -10036,7 +10042,69 @@ function envFollower(source, opts) {
  */
 export function group(_body) {
   // `_body` is the blanked `{}` the splitter leaves behind - nothing to read; see above.
-  return new Sig(() => null, { inputSource: { io: 'audio', name: 'bus:', group: true } });
+  return groupHandle(new Sig(() => null, { inputSource: { io: 'audio', name: 'bus:', group: true }, groupOps: [] }));
+}
+
+/**
+ * The methods that mean the same thing on a group as on any track: its channel strip, its chain,
+ * its sends and its displays - what the group's own bus does with the mix. Every OTHER method on a
+ * group is an event transform, and a group has no events of its own, so it is kept and replayed on
+ * each member pattern instead (see groups.mjs's applyGroupTransforms):
+ *
+ *   drums: group({
+ *     kick: s("bd*4")
+ *     hats: s("hh*8")
+ *   }).fx("Pro-C 2").when(button(), x => x.ply(2))   // one compressor on the mix; one fill for both
+ *
+ * widgets.mjs adds its display methods (.scope(), .punchcard(), ...) to this set as it defines them.
+ * A method added to Signal.prototype by userland is an event transform like any other.
+ */
+export const GROUP_OWN_METHODS = new Set([
+  'synth', 'fx', 'split', 'bands', 'wet', 'param', 'preset', 'midi', 'audio',
+  'gain', 'postgain', 'bend', 'pan', 'width', 'bassmono', 'o', 'bus', 'dry', 'bsend',
+  'log', 'color', 'record',
+]);
+
+const sigProtoHas = (prop) => Object.prototype.hasOwnProperty.call(Sig.prototype, prop);
+
+// A group() head, as the code sees it while the block is being built: methods in GROUP_OWN_METHODS
+// (and the internal `_` ones the host and the transpile call) run on the group's own Sig, and every
+// other Sig method is recorded onto its groupOps. The Proxy lasts only as long as the block's own
+// code does - applyGroupTransforms takes the plain Sig back out (`_groupTarget`) before anything
+// else reads it.
+function groupHandle(sig) {
+  return new Proxy(sig, GROUP_HANDLE);
+}
+
+const rewrapGroup = (v) => (v instanceof Sig && v.inputSource?.group ? groupHandle(v) : v);
+
+const GROUP_HANDLE = {
+  get(target, prop) {
+    if (prop === '_groupTarget') return target;
+    const own = typeof prop !== 'string' || prop === 'constructor' || prop.startsWith('_')
+      || Object.prototype.hasOwnProperty.call(target, prop) || GROUP_OWN_METHODS.has(prop) || !sigProtoHas(prop);
+    if (!own) return groupRecorder(target, [prop]);
+    const v = Reflect.get(target, prop, target);
+    // An own method runs with the plain Sig as `this`, so whatever it calls internally runs too
+    // rather than being recorded; what it returns is still a group, so the chain carries on.
+    if (typeof v === 'function' && sigProtoHas(prop)) return (...args) => rewrapGroup(v.apply(target, args));
+    return v;
+  },
+};
+
+// `.ply` on a group: callable to record the call, and its own properties reach the binop modifiers
+// (`.add.in(x)` records the path ['add', 'in']).
+function groupRecorder(target, path) {
+  const fn = function () {};
+  return new Proxy(fn, {
+    apply(_fn, _this, args) {
+      return groupHandle(target._clone({ groupOps: [...(target.groupOps ?? []), { path, args }] }));
+    },
+    get(f, prop) {
+      if (typeof prop !== 'string' || prop in f) return Reflect.get(f, prop);
+      return groupRecorder(target, [...path, prop]);
+    },
+  });
 }
 
 // How copy() reaches the rest of the buffer: the host installs a resolver for the duration of an

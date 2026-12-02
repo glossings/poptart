@@ -468,6 +468,9 @@ export function createEvaluator({ patternCore, engine, transport, prebakeDefs = 
       // and shapes it NAMES lazily, and the editor writes those definitions at the FOOT of the
       // buffer - so building a cycle inside the pass above would ask for definitions the pass
       // had not reached, and every drawn roll would report itself undefined on every evaluation.
+      // A group's event transforms become its members' own, before any of them is dry-run (see
+      // pattern-core's applyGroupTransforms).
+      patternCore.applyGroupTransforms(evaluated, { asBlock, fail: failed });
       d.arrangeClips = arrangementClipsOf(evaluated);
       const cps = clockOf(deck)?.cps ?? 0.5;
       for (const b of evaluated) {

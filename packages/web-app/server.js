@@ -8313,6 +8313,9 @@ const routes = {
       // a song would report every clips() track as having no arrangement on a buffer that has one.
       // The arrangement pass below is where they take effect for playback; this only makes sure
       // the dry run reads this buffer's rather than the last one's.
+      // A group's event transforms (`.when(button(), x => x.ply(2))`) become its members' own, before
+      // any of them is dry-run (see pattern-core's applyGroupTransforms).
+      patternCore.applyGroupTransforms(evaluated, { asBlock: (b, run) => evalAsBlock(b, run), fail: failed });
       arrangeClips[deck] = arrangementClipsOf(evaluated);
       for (const b of evaluated) {
         if (!(b.sig instanceof patternCore.Sig)) continue;

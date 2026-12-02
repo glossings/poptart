@@ -359,3 +359,17 @@ test('a track may be named with a word JavaScript keeps for itself', () => {
   assert.deepEqual(result.tracks.map((t) => t.label), ['break', 'default']);
   shutdown(rig);
 });
+
+test('a transform written on a group fills every member, and a failing one points at the group', () => {
+  const rig = makeRig();
+  const code = 'drums: group({\n  kick: s("bd*4")\n  hats: s("hh*8")\n}).fast(2)\nbass: s("bass*2")';
+  const result = rig.evaluator.evaluate(code);
+  const grid = (label) => result.tracks.find((t) => t.label === label).grid[0].steps.length;
+  assert.equal(grid('kick'), 8);
+  assert.equal(grid('hats'), 16);
+  assert.equal(grid('bass'), 2, 'a track outside the group is untouched');
+  shutdown(rig);
+  const bad = makeRig();
+  assert.throws(() => bad.evaluator.evaluate('drums: group({\n  kick: s("bd*4")\n}).when("1", () => 5)'), /^Error: drums: .*when\(\) callback must return a pattern/, "reported against the group");
+  shutdown(bad);
+});

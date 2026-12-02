@@ -224,6 +224,83 @@ export function isGroupSig(sig) {
 }
 
 /**
+ * Whether a member is a pattern a group's event transforms can reach. A member headed by a live
+ * input (audio("x"), midi("dev"), midikeys()) or by clips() has no step pattern written in the
+ * code to transform, so it is left as it is - the group's .ply() fills the members that have
+ * events and the rest keep playing.
+ */
+function isPatternMember(sig) {
+  return !!(sig && typeof sig === 'object' && typeof sig.stepsForCycle === 'function'
+    && !sig.inputSource && !sig.clipsHead && !sig.midiNotes && !sig.isDef);
+}
+
+// Replays one recorded call ({ path, args }, see signal.mjs's group()) on a member's Sig.
+function replayGroupOp(sig, { path, args }) {
+  let holder = sig;
+  let fn = sig[path[0]];
+  for (const prop of path.slice(1)) {
+    holder = fn;
+    fn = fn?.[prop];
+  }
+  const name = `.${path.join('.')}()`;
+  if (typeof fn !== 'function') throw new Error(`[group] ${name} on a group is not a method its members have`);
+  const out = fn.apply(holder, args);
+  if (!out || typeof out !== 'object' || typeof out._clone !== 'function') {
+    throw new Error(`[group] ${name} on a group must return a pattern for each member`);
+  }
+  return out;
+}
+
+/**
+ * The event transforms written on a group - `.when(button(), x => x.ply(2))`, `.fast(2)`,
+ * `.degrade(0.3)`, anything not in signal.mjs's GROUP_OWN_METHODS - applied to every member
+ * pattern under it, at any depth, exactly as if each had been written at the end of that member's
+ * own chain: the member's own code first, then its group's, then the group above that, out to the
+ * `main` root. Randomness decides per member, since each replay draws its own seed the way a call
+ * written on each member would; a seed given explicitly is shared, so members decide together.
+ *
+ * Run once per evaluation, after every block is built and before anything reads a Sig: it also
+ * takes each group's plain Sig back out of the handle group() wrapped it in. `blocks` are
+ * `{ label, parent, sig }`; their `sig`s are replaced in place. `asBlock(member, run)` runs a
+ * replay as the member's block (the host's clips owner); `fail(err, groupBlock)` turns a replay
+ * that throws into the error to throw, so it points at the group that wrote the call.
+ */
+export function applyGroupTransforms(blocks, { asBlock = (_b, run) => run(), fail = (err) => err } = {}) {
+  const groupBlocks = new Map();
+  for (const b of blocks ?? []) {
+    if (!isGroupSig(b?.sig)) continue;
+    if (b.sig._groupTarget) b.sig = b.sig._groupTarget;
+    if (!groupBlocks.has(b.label)) groupBlocks.set(b.label, b);
+  }
+  if (!groupBlocks.size) return;
+  const parents = parentsOf(treeOfBlocks(blocks));
+  const hasRoot = groupBlocks.has(GROUP_ROOT);
+  // The same rule routeGroups sends audio by, so a transform reaches exactly the tracks that mix
+  // into the group that wrote it.
+  const parentOf = (label) => {
+    const parent = parents.get(label);
+    if (parent != null && groupBlocks.has(parent)) return parent;
+    if (hasRoot && label !== GROUP_ROOT) return GROUP_ROOT;
+    return null;
+  };
+  for (const b of blocks) {
+    if (isGroupSig(b?.sig) || !isPatternMember(b?.sig)) continue;
+    const seen = new Set([b.label]);
+    for (let at = parentOf(b.label); at != null && !seen.has(at); at = parentOf(at)) {
+      seen.add(at);
+      const group = groupBlocks.get(at);
+      const ops = group.sig.groupOps;
+      if (!ops?.length) continue;
+      try {
+        b.sig = asBlock(b, () => ops.reduce(replayGroupOp, b.sig));
+      } catch (err) {
+        throw fail(err, group);
+      }
+    }
+  }
+}
+
+/**
  * Apply the tree's routing to the blocks of one evaluation. Each block is `{ label, sig }`
  * (labels.mjs's fields plus the evaluated Sig); `busOf(label)` names the bus a group reads - the
  * engine's key for the block, so two decks' `kick` groups don't share a bus. The tree defaults to

@@ -225,3 +225,138 @@ test("routeGroups: with no tree given, the blocks' own parent fields route", () 
   assert.deepEqual(sends(blocks[1].sig), [{ name: 'kick', amount: 1 }]);
   assert.deepEqual(sends(blocks[2].sig), []);
 });
+
+// ---------------------------------------------------------------------------------------------
+// Event transforms on a group: kept on the group and replayed on every member pattern.
+// ---------------------------------------------------------------------------------------------
+
+import { n, clips, Signal } from './src/signal.mjs';
+import { applyGroupTransforms } from './src/groups.mjs';
+
+const onsets = (sig, cycle = 0) => sig.stepsForCycle(cycle).filter((st) => st.value != null);
+const valuesOf = (sig, cycle = 0) => onsets(sig, cycle).map((st) => st.value);
+const tree = (entries) => entries.map(([label, sig, parent = null]) => ({ label, sig, parent }));
+
+test('a transform on a group no longer throws: .ply() is kept, not run on the group', () => {
+  const g = group({}).when(n('1'), (x) => x.ply(2));
+  assert.equal(isGroupSig(g), true);
+  assert.deepEqual(g.groupOps.map((op) => op.path), [['when']]);
+});
+
+test('applyGroupTransforms: every member pattern gets the group\'s fill', () => {
+  const blocks = tree([
+    ['drums', group({}).when(n('1'), (x) => x.ply(2))],
+    ['kick', s('bd*4'), 'drums'],
+    ['hats', s('hh*8'), 'drums'],
+    ['bass', s('bass*2')],
+  ]);
+  applyGroupTransforms(blocks);
+  const by = byLabel(blocks);
+  assert.equal(onsets(by.kick).length, 8);
+  assert.equal(onsets(by.hats).length, 16);
+  assert.equal(onsets(by.bass).length, 2, 'a track outside the group is untouched');
+});
+
+test('applyGroupTransforms: a falsy .when() condition leaves members as written', () => {
+  const blocks = tree([['drums', group({}).when(n('0'), (x) => x.ply(2))], ['kick', s('bd*4'), 'drums']]);
+  applyGroupTransforms(blocks);
+  assert.equal(onsets(byLabel(blocks).kick).length, 4);
+});
+
+test('applyGroupTransforms: nested groups apply nearest first, out to the top', () => {
+  const blocks = tree([
+    ['drums', group({}).mul(10)],
+    ['perc', group({}).add(1), 'drums'],
+    ['a', n('1'), 'perc'],
+    ['b', n('2'), 'drums'],
+  ]);
+  applyGroupTransforms(blocks);
+  const by = byLabel(blocks);
+  assert.deepEqual(valuesOf(by.a), [20], '(1 + 1) * 10: the member, then its group, then the one above');
+  assert.deepEqual(valuesOf(by.b), [20]);
+});
+
+test('applyGroupTransforms: a main root reaches every track that reaches it', () => {
+  const blocks = tree([['main', group().fast(2)], ['kick', s('bd')], ['drums', group({})], ['hat', s('hh'), 'drums']]);
+  applyGroupTransforms(blocks);
+  const by = byLabel(blocks);
+  assert.equal(onsets(by.kick).length, 2);
+  assert.equal(onsets(by.hat).length, 2);
+});
+
+test('methods with a group meaning stay on the group\'s own track', () => {
+  const g = group({}).fx('Reverb').param('Mix', 0.2).gain(0.5).postgain(0.8).pan(-0.3).bus('verb', 0.5).color('red');
+  assert.deepEqual(g.groupOps, []);
+  assert.equal(g.fxChain.length, 1);
+  assert.equal(g.channel.gain.constVal, 0.5);
+  assert.equal(g.channel.postgain.constVal, 0.8);
+  assert.equal(g.channel.pan.constVal, -0.3);
+  assert.deepEqual(sends(g), [{ name: 'verb', amount: 0.5 }]);
+  const blocks = tree([['drums', g], ['kick', s('bd*4'), 'drums']]);
+  applyGroupTransforms(blocks);
+  const kick = byLabel(blocks).kick;
+  assert.equal(kick.fxChain.length, 0);
+  assert.equal(kick.channel.gain, undefined);
+});
+
+test('a group\'s own methods and its transforms chain in any order', () => {
+  const g = group({}).ply(2).fx('Reverb').fast(2).postgain(0.5);
+  assert.deepEqual(g.groupOps.map((op) => op.path), [['ply'], ['fast']]);
+  assert.equal(g.fxChain.length, 1);
+  assert.equal(isGroupSig(g), true);
+});
+
+test('members that are not patterns (audio(), clips()) are left alone', () => {
+  const input = audio('mic');
+  const roll = clips();
+  const blocks = tree([['drums', group({}).ply(2)], ['mic', input, 'drums'], ['row', roll, 'drums'], ['kick', s('bd'), 'drums']]);
+  applyGroupTransforms(blocks);
+  const by = byLabel(blocks);
+  assert.equal(by.mic, input);
+  assert.equal(by.row, roll);
+  assert.equal(onsets(by.kick).length, 2);
+});
+
+test('randomness decides per member unless a seed is given', () => {
+  const pattern = () => s('hh*16');
+  const differ = (a, b) => [0, 1, 2, 3].some((c) => valuesOf(a, c).length !== valuesOf(b, c).length
+    || onsets(a, c).some((st, i) => st.start !== onsets(b, c)[i].start));
+  const free = tree([['drums', group({}).degrade(0.5)], ['a', pattern(), 'drums'], ['b', pattern(), 'drums']]);
+  applyGroupTransforms(free);
+  assert.equal(differ(byLabel(free).a, byLabel(free).b), true, 'each member draws its own seed');
+  const pinned = tree([['drums', group({}).degrade(0.5, 7)], ['a', pattern(), 'drums'], ['b', pattern(), 'drums']]);
+  applyGroupTransforms(pinned);
+  assert.equal(differ(byLabel(pinned).a, byLabel(pinned).b), false, 'a given seed is shared');
+  const some = tree([['drums', group({}).sometimes(0.5, (x) => x.ply(2), { seed: 3 })], ['a', pattern(), 'drums'], ['b', pattern(), 'drums']]);
+  applyGroupTransforms(some);
+  assert.equal(differ(byLabel(some).a, byLabel(some).b), false);
+});
+
+test('binop modifiers and userland methods are replayed too', () => {
+  Signal.prototype.twice = function twice() { return this.ply(2); };
+  try {
+    const blocks = tree([['g', group({}).add.squeeze(n('1')).twice()], ['a', n('1'), 'g']]);
+    applyGroupTransforms(blocks);
+    assert.deepEqual(valuesOf(byLabel(blocks).a), [2, 2]);
+  } finally {
+    delete Signal.prototype.twice;
+  }
+});
+
+test('applyGroupTransforms: the group block gets its plain Sig back, and still routes', () => {
+  const blocks = tree([['drums', group({}).ply(2)], ['kick', s('bd'), 'drums']]);
+  applyGroupTransforms(blocks);
+  assert.equal(blocks[0].sig._groupTarget, undefined);
+  assert.throws(() => blocks[0].sig.ply(2), /needs a step pattern/, 'outside the build, the group is an ordinary Sig');
+  const routed = routeGroups(blocks);
+  assert.deepEqual([...routed.groups], ['drums']);
+  assert.deepEqual(sends(byLabel(blocks).kick), [{ name: 'drums', amount: 1 }]);
+});
+
+test('applyGroupTransforms: a replay that throws is reported against the group', () => {
+  const blocks = tree([['drums', group({}).when(n('1'), () => 5)], ['kick', s('bd'), 'drums']]);
+  assert.throws(
+    () => applyGroupTransforms(blocks, { fail: (err, b) => new Error(`${b.label}: ${err.message}`) }),
+    /^Error: drums: .*\.when\(\) callback must return a pattern/,
+  );
+});
