@@ -12,7 +12,7 @@ import { warningWhere } from './eval-errors.mjs';
 import { parseMini, getStepsForCycle, warpSteps, stepLocs, joinLocs, withLocs, DIVISION_LABEL, euclidHits, miniStepCount } from './mini.mjs';
 import {
   parseNoteValue, noteToMidi, degreeToMidi, midiToDegree, parseScaleName, quantizeToScale,
-  globalScale, scaleAtOctave, scaleParts, DEFAULT_SCALE, DEFAULT_SCALE_OCTAVE, ARP_ORDERS,
+  globalScale, scaleAtOctave, scaleParts, scaleSize, DEFAULT_SCALE, DEFAULT_SCALE_OCTAVE, ARP_ORDERS,
 } from './notes.mjs';
 import { parseShapePoints, serializeShapePoints, SHAPE_PRESETS, sampleShape, parseAutoPoints, sampleAutoPoints, parseBendPoints, sampleBendPoints, bendIsFlat, smoothShape } from './shape.mjs';
 import { grooveRef, resolveGroove, grooveTimeAt, grooveVelAt, grooveNameLike, looksLikeGrooveData, parseGroove, serializeGroove, setSessionGroove, sessionGroove, GROOVE_NAMES } from './groove.mjs';
@@ -358,6 +358,10 @@ export class Sig {
     // Metadata like the rest, so it rides through the controls and arithmetic after it; the
     // transforms that change it (ply, struct, seg, the euclids) set their own.
     this.stepCount = opts.stepCount ?? null;
+    // An acid() line (see acidLine): its values are notes, and its steps carry the bar heights they
+    // were picked by. Metadata like the rest, so it rides through time transforms; .range(), .scale()
+    // and a control read the heights back (see Sig#_acidHeights).
+    this.acidLine = opts.acidLine ?? false;
   }
 
   _clone(overrides) {
@@ -369,6 +373,26 @@ export class Sig {
       eventAt: this.eventAt,
       ...this._meta(),
       ...overrides,
+    });
+  }
+
+  /**
+   * An acid() line's bar heights, 0 to 1, where its values are the notes picked by them (see
+   * acidLine): the line it was made from when this is that line, else the steps as they are with
+   * each note still the one its height picked put back to the height. A note something has moved
+   * since stays what it is now.
+   */
+  _acidHeights() {
+    if (this.acidHeights) return this.acidHeights;
+    const base = this.stepsForCycle;
+    const back = (s) => {
+      if (s.acidHeight === undefined) return s;
+      const { acidHeight, acidNote, ...rest } = s;
+      return s.value === acidNote ? { ...rest, value: acidHeight } : rest;
+    };
+    const stepsForCycle = base ? (cycle) => base(cycle).map(back) : null;
+    return new Sig(stepsForCycle ? (t, cps, pos) => sampleViaSteps(stepsForCycle, t, cps, pos) : this.sample, {
+      ...this._meta(), stepsForCycle, acidLine: false, pitchKind: null, scaleName: null, scaleNames: null,
     });
   }
 
@@ -408,6 +432,7 @@ export class Sig {
       pending: this.pending,
       groupOps: this.groupOps,
       stepCount: this.stepCount,
+      acidLine: this.acidLine,
     };
   }
 
@@ -534,6 +559,8 @@ export class Sig {
     if (!names && scaleName instanceof Sig) scaleName = typeof scaleName.miniText === 'string' ? scaleName.miniText.trim() : scaleName.constVal;
     if (names) scaleName = firstScaleName(names) ?? DEFAULT_SCALE;
     else parseScaleName(scaleName);
+    // An acid() line picks its notes again, from this scale's degrees (see acidLine).
+    if (!names && this.acidLine) return acidLine(this._acidHeights(), acidScale(scaleName));
     keys = literalWord(keys); // a "nearest" literal arrives wrapped by the editor's mini() transpile
     if (keys !== 'steps' && keys !== 'nearest') {
       warnUser(`[signal] .scale(${JSON.stringify(scaleName)}, ${JSON.stringify(keys)}) - live keys in a tuning are "steps" or "nearest". Using "steps".`);
@@ -617,7 +644,7 @@ export class Sig {
       keys = word;
       octave = undefined;
     }
-    if (octave === undefined || octave === null) return this.scale(name, keys);
+    if (octave === undefined || octave === null) return this.scale(this.acidLine ? scaleAtOctave(name, ACID_ROOT_OCTAVE) : name, keys);
     // A `"3"` literal in pattern position arrives as a constant Sig (the editor's mini() transpile),
     // so read through to the constant rather than NaN-ing on the object.
     const fixed = octave instanceof Sig ? octave.constVal : octave;
@@ -636,6 +663,8 @@ export class Sig {
    * whose values only exist engine-side, take signal bounds.
    */
   range(min, max) {
+    // An acid() line ranges its bar heights, 0 to 1, as it did before it played notes.
+    if (this.acidLine) return this._acidHeights().range(min, max);
     // A bound with a unit on it ("1x", "800hz") is its number, and the range is in that unit. A
     // division of the beat ("1/8") is its beats, whichever way it was handed over.
     const unit = unitOfValue(min) ?? unitOfValue(max);
@@ -1240,7 +1269,7 @@ export class Sig {
     if (slot === 0) {
       throw new Error('[signal] .wet() turns an effect down - put it after an .fx(...), e.g. .fx("ValhallaRoom").wet(0.3)');
     }
-    return this._clone({ channel: { ...this.channel, [`wet${slot}`]: toSignal(value) } });
+    return this._clone({ channel: { ...this.channel, [`wet${slot}`]: ctlSignal(value) } });
   }
 
   /**
@@ -1258,7 +1287,7 @@ export class Sig {
    * fast path; two signal gains multiply into one polled (Tier-1) signal.
    */
   gain(value) {
-    const incoming = toSignal(value);
+    const incoming = ctlSignal(value);
     const combined = this.channel.gain ? multiplyGain(this.channel.gain, incoming) : incoming;
     return this._clone({ channel: { ...this.channel, gain: combined } });
   }
@@ -1273,7 +1302,7 @@ export class Sig {
    * multiplies, so a level and a modulator compose and an appended literal is a clean trim.
    */
   postgain(value) {
-    const incoming = toSignal(value);
+    const incoming = ctlSignal(value);
     const combined = this.channel.postgain ? multiplyGain(this.channel.postgain, incoming) : incoming;
     return this._clone({ channel: { ...this.channel, postgain: combined } });
   }
@@ -1301,7 +1330,7 @@ export class Sig {
    * bend that silently flattens out where it was supposed to peak.
    */
   bend(value, range) {
-    const channel = { ...this.channel, bend: toSignal(value) };
+    const channel = { ...this.channel, bend: ctlSignal(value) };
     if (range !== undefined) {
       const r = toSignal(range);
       if (r.constVal != null && !(r.constVal > 0)) {
@@ -1322,7 +1351,7 @@ export class Sig {
 
   /** Channel strip: stereo pan, -1 (left) .. 1 (right), 0 = center. Signals welcome: `.pan(sine(0.2).range(-1, 1))`. */
   pan(value) {
-    return this._clone({ channel: { ...this.channel, pan: toSignal(value) } });
+    return this._clone({ channel: { ...this.channel, pan: ctlSignal(value) } });
   }
 
   /**
@@ -1340,7 +1369,7 @@ export class Sig {
    * that shows up - content past the ±45° safe lines is the part a mono system will lose.
    */
   width(value) {
-    return this._clone({ channel: { ...this.channel, width: toSignal(value) } });
+    return this._clone({ channel: { ...this.channel, width: ctlSignal(value) } });
   }
 
   /**
@@ -1365,7 +1394,7 @@ export class Sig {
    * as .postgain()/.pan(): `.o("1 2")` alternates pairs each half-cycle.
    */
   o(value) {
-    return this._clone({ channel: { ...this.channel, out: toSignal(value) } });
+    return this._clone({ channel: { ...this.channel, out: ctlSignal(value) } });
   }
 
   /**
@@ -1430,7 +1459,7 @@ export class Sig {
    * direct output while any bus sends keep carrying the signal - the basis of .bsend().
    */
   dry(value) {
-    return this._clone({ channel: { ...this.channel, dry: toSignal(value) } });
+    return this._clone({ channel: { ...this.channel, dry: ctlSignal(value) } });
   }
 
   /**
@@ -1451,7 +1480,7 @@ export class Sig {
    * mode), instead of one full-length sample.
    */
   vel(value) {
-    const sig = toSignal(value);
+    const sig = ctlSignal(value);
     // Velocity is a note channel (see Sig#noteChannels): a discrete/patterned vel cross-merges onto
     // the note steps, subdividing + retriggering the events it overlaps and carrying its value as
     // step.vel (right-winning any upstream per-step vel from .as("note:vel")/pianoroll); a
@@ -1480,7 +1509,7 @@ export class Sig {
     if (!this.stepsForCycle && !this.ctl) {
       throw new Error('[signal] .clip() needs a step pattern, e.g. n("0 3 5").clip(2)');
     }
-    const sig = toSignal(value);
+    const sig = ctlSignal(value);
     const stepsForCycle = crossMerge(this.stepsForCycle, sig, stampField('clip'));
     return this._keepCtl(this._clone({ noteChannels: { ...this.noteChannels, clip: sig }, stepsForCycle }));
   }
@@ -1494,7 +1523,7 @@ export class Sig {
     if (!this.stepsForCycle && !this.ctl) {
       throw new Error('[signal] .slide() needs a step pattern, e.g. n("0 3 5").slide("0 1 0")');
     }
-    const sig = toSignal(value);
+    const sig = ctlSignal(value);
     const stepsForCycle = crossMerge(this.stepsForCycle, sig, stampField('slide'));
     return this._keepCtl(this._clone({ noteChannels: { ...this.noteChannels, slide: sig }, stepsForCycle }));
   }
@@ -1508,7 +1537,7 @@ export class Sig {
     if (!this.stepsForCycle && !this.ctl) {
       throw new Error('[signal] .octave() needs a step pattern, e.g. n("0 3 5").octave("0 1 0")');
     }
-    const sig = toSignal(value);
+    const sig = ctlSignal(value);
     const stepsForCycle = crossMerge(this.stepsForCycle, sig, stampField('octave'));
     return this._keepCtl(this._clone({ noteChannels: { ...this.noteChannels, octave: sig }, stepsForCycle }));
   }
@@ -1582,7 +1611,7 @@ export class Sig {
     if (!this.stepsForCycle && !this.ctl) {
       throw new Error('[signal] .nudge() needs a step pattern, e.g. s("hh*8").nudge(0.05)');
     }
-    const sig = toSignal(value);
+    const sig = ctlSignal(value);
     const over = constOutOfRange(sig, MAX_NUDGE);
     if (over !== null) {
       warnUser(`[signal] .nudge(${over}) is more than half a step - clamping. nudge is a fraction of the event's OWN step width, so .nudge(0.1) plays it a tenth of a step late.`);
@@ -1723,7 +1752,7 @@ export class Sig {
     if (!this.stepsForCycle && !this.ctl) {
       throw new Error('[signal] .swinggrid() needs a step pattern, e.g. s("hh*16").swing(0.2, 16)');
     }
-    const sig = toSignal(value);
+    const sig = ctlSignal(value);
     const stepsForCycle = crossMerge(this.stepsForCycle, sig, stampField('swinggrid'));
     return this._keepCtl(this._clone({ noteChannels: { ...this.noteChannels, swinggrid: sig }, stepsForCycle }));
   }
@@ -1745,7 +1774,7 @@ export class Sig {
     if (!this.stepsForCycle && !this.ctl) {
       throw new Error('[signal] .swingvel() needs a step pattern, e.g. s("hh*16").swing(1, "myfeel").swingvel(0.5)');
     }
-    const sig = toSignal(value);
+    const sig = ctlSignal(value);
     const stepsForCycle = crossMerge(this.stepsForCycle, sig, stampField('swingvel'));
     return this._keepCtl(this._clone({ noteChannels: { ...this.noteChannels, swingvel: sig }, stepsForCycle }));
   }
@@ -1810,7 +1839,7 @@ export class Sig {
     // Any signal is the value, audio and expressions included: `.param("Osc 1 Phase",
     // audio("mod"))` is phase modulation, and `audio("a").mul(0.2).add(0.4)` moves the control
     // around 0.4 (see Expressions). The engine is handed what can't be sampled here.
-    return this._clone({ paramSignals: { ...this.paramSignals, [key]: { slot, name, sig: toSignal(value) } } });
+    return this._clone({ paramSignals: { ...this.paramSignals, [key]: { slot, name, sig: ctlSignal(value) } } });
   }
 
   /**
@@ -7636,6 +7665,49 @@ function toSignal(value) {
   throw new Error(`[signal] don't know how to turn ${JSON.stringify(value)} into a signal`);
 }
 
+/** The octave an acid() line's root sits in (c3 = 60): C1 is MIDI 36, F1 41, B1 47. */
+export const ACID_ROOT_OCTAVE = 1;
+
+/** The scale an acid() line picks from: `name`, its root in ACID_ROOT_OCTAVE unless the name says an octave. */
+export function acidScale(name) {
+  return scaleParts(name).octave == null ? scaleAtOctave(name, ACID_ROOT_OCTAVE) : String(name).trim();
+}
+
+/** The scale an acid() line picks from when it names none: the song's, else C minor - in the acid register either way. */
+export const acidSongScale = () => scaleAtOctave(globalScale() ?? 'c minor', ACID_ROOT_OCTAVE);
+
+/**
+ * An acid() line as notes: each bar's height, 0 to 1, picks a degree of `scaleName` from its root
+ * (0) to two octaves above it (1), rounded to the nearest. The steps keep the height they were picked
+ * by (acidHeight) beside the note (acidNote), so .range(), .scale() and a control can read the
+ * heights back (see Sig#_acidHeights).
+ */
+export function acidLine(heights, scaleName) {
+  const top = 2 * scaleSize(scaleName);
+  const noteOf = (h) => degreeToMidi(Math.round(Math.min(1, Math.max(0, Number(h) || 0)) * top), scaleName);
+  const base = heights.stepsForCycle;
+  const stepsForCycle = base
+    ? (cycle) => base(cycle).map((s) => {
+      if (s.value == null) return s;
+      const note = noteOf(s.value);
+      return { ...s, value: note, acidHeight: s.value, acidNote: note };
+    })
+    : null;
+  const out = new Sig((t, cps, pos) => {
+    const h = heights.sample(t, cps, pos);
+    return h == null ? null : noteOf(h);
+  }, { ...heights._meta(), stepsForCycle, pitchKind: 'note', scaleName, scaleNames: null, acidLine: true });
+  out.acidHeights = heights;
+  if (heights.sameEveryCycle) out.sameEveryCycle = true;
+  if (heights.widgetLive) out.widgetLive = true;
+  return out;
+}
+
+// A control's value: an acid() line given to a control is its bar heights, 0 to 1 (see acidLine).
+function ctlSignal(value) {
+  return value instanceof Sig && value.acidLine ? value._acidHeights() : toSignal(value);
+}
+
 // An LFO/env IR bound (min/max): a plain number stays a number (the fully-static fast path);
 // anything else becomes a Sig the scheduler polls (see Scheduler#_sendModulator).
 function toBound(value) {
@@ -8180,7 +8252,7 @@ function controlBuilder(name) {
       auto.ctlAuto = true;
       return auto;
     }
-    const out = bareSig(toSignal(value === undefined ? 1 : value));
+    const out = bareSig(ctlSignal(value === undefined ? 1 : value));
     out.ctl = name;
     return out;
   };

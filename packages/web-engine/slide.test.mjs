@@ -89,6 +89,25 @@ for (const s of SYNTHS) {
     assert.equal(s.env(v).stage, STAGE.RELEASE);
   });
 
+  test(`${s.name}: with Glide at zero a slide still glides, quickly; a plain note after it does not`, () => {
+    const { synth, run, sounding } = setup(s, { glide: 0 });
+    synth.queueNoteOn(48, 1, 0);
+    run(40);
+    const [v] = sounding();
+    synth.queueNoteOn(55, 1, 0, true);
+    run(1);
+    const hz = s.hz(v);
+    assert.ok(hz > midiToHz(48) && hz < midiToHz(55), `gliding (${hz})`);
+    run(60); // 160 ms: there
+    assert.ok(Math.abs(s.hz(v) - midiToHz(55)) < 0.5, `and arrives (${s.hz(v)})`);
+    synth.queueNoteOff(55, 0);
+    run(400);
+    // A plain note on that voice jumps straight to its pitch.
+    synth.queueNoteOn(43, 1, 0);
+    run(1);
+    for (const w of sounding()) assert.ok(Math.abs(s.hz(w) - midiToHz(43)) < 0.01, `no glide (${s.hz(w)})`);
+  });
+
   test(`${s.name}: a slide with nothing sounding is a plain note`, () => {
     const { synth, run, sounding } = setup(s);
     synth.queueNoteOn(55, 1, 0, true);

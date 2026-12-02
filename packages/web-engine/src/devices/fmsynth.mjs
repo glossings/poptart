@@ -31,6 +31,8 @@ export const FM_VOICES_KNOB = 128;
 
 const WAVES = Object.freeze(['sine', 'triangle', 'saw', 'square']);
 const FM_TWO_PI = Math.PI * 2;
+/** How long a slide glides with Glide at zero, as the glide's time constant: most of the way in 66 ms, as the Acid synth's Slide. */
+export const FM_SLIDE_SEC = 0.022;
 
 const opSeconds = (id, name, def, group, max = 10) => ({
   id, name, min: 0, max, default: def, unit: 's', curve: 'pow', curveExp: 3, group,
@@ -285,6 +287,7 @@ class FmVoice {
     this.velocity = velocity;
     this.releasing = false;
     this.targetHz = midiToHz(note);
+    this.sliding = false;
     this.currentHz = glideFrom != null && p.glide > 0 ? glideFrom : this.targetHz;
     this.sweep = Number.isFinite(p.sweep) ? p.sweep : 0;
     this.sweepK = sweepFactor(p.sweepTime, this.sampleRate);
@@ -305,6 +308,7 @@ class FmVoice {
     this.id = id;
     this.live.reset();
     this.targetHz = midiToHz(note);
+    this.sliding = true; // with Glide at zero it still glides, over FM_SLIDE_SEC
     if (this.releasing) {
       this.releasing = false;
       for (const e of this.envs) e.resume();
@@ -318,8 +322,9 @@ class FmVoice {
 
   process(outL, outR, count, offset, p) {
     if (!this.active) return;
-    if (p.glide > 0 && this.currentHz !== this.targetHz) {
-      const k = 1 - Math.exp(-(count / this.sampleRate) / Math.max(1e-4, p.glide));
+    const glide = p.glide > 0 ? p.glide : this.sliding ? FM_SLIDE_SEC : 0;
+    if (glide > 0 && this.currentHz !== this.targetHz) {
+      const k = 1 - Math.exp(-(count / this.sampleRate) / Math.max(1e-4, glide));
       this.currentHz += (this.targetHz - this.currentHz) * k;
       if (Math.abs(this.currentHz - this.targetHz) < 0.01) this.currentHz = this.targetHz;
     } else {

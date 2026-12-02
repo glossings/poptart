@@ -17,7 +17,7 @@
 // Like macros.mjs this keeps its own store, apart from signal.mjs: the host writes it (POST
 // /api/widgets/set) and every widget signal reads it when it is sampled.
 
-import { Sig, GROUP_OWN_METHODS, mini, toSignal, selectorJoin, channelAt, soundingEnd, timeShift, warnPattern, noteLiveRead, clipsOwnerNow, withTrackGate } from './signal.mjs';
+import { Sig, GROUP_OWN_METHODS, mini, toSignal, selectorJoin, channelAt, soundingEnd, timeShift, warnPattern, noteLiveRead, clipsOwnerNow, withTrackGate, acidLine, acidSongScale } from './signal.mjs';
 import { CURVES } from './curves.mjs';
 import { songSteps } from './arrange.mjs';
 import { notePress, forgetPresses, pressPosition, schedulingWindow } from './triggers.mjs';
@@ -1019,7 +1019,8 @@ export function shiftreg(...all) {
 }
 
 // A line of steps (see acid.mjs): each a value from 0 to 1, with an octave, an accent and a gate -
-// a pattern of the values like sliders()'s, scaled after it with .range(). The rest rides on each
+// played as notes, each value a degree of the song's scale (see signal.mjs's acidLine), and read
+// as the values themselves by .range() and by a control. The rest rides on each
 // note as its note controls: the accent as vel, the gate as clip, a slide as slide and the octave
 // as octave, which a transform of the values leaves alone. Written as a count (or nothing), the row
 // is thrown and the editor writes it into the call. Its one option, mutate, is sliders()'s.
@@ -1078,10 +1079,12 @@ function acidWidget(where, [cells]) {
   const sig = new Sig(sample, { stepsForCycle, stepCount });
   sig.sameEveryCycle = true;
   if (where) sig.widgetLive = true;
-  return sig;
+  // It plays notes: each height a degree of the song's scale (see acidLine). .range() and a control
+  // still read the heights.
+  return acidLine(sig, acidSongScale());
 }
 
-/** `acid("0 0! . 0.25 0~ 0.5'")` or `acid(16)` - an acid line drawn in the code: values 0 to 1, with accents, long gates, slides and octaves. */
+/** `acid("0 0! . 0.25 0~ 0.5'")` or `acid()` - an acid line drawn in the code: notes in the song's scale, with accents, long gates, slides and octaves. */
 export function acid(...all) {
   return acidWidget(null, splitArgs('acid', all).args);
 }

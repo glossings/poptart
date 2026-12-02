@@ -44,6 +44,8 @@ constexpr double kMinWidth = 0.02;
 constexpr double kTop = 0.45;
 constexpr double kVoiceGain = 0.5;
 constexpr double kGlideLand = 1e-6;
+/** How long a slide glides with Glide at zero, as the glide's time constant (analog.mjs's ANALOG_SLIDE_SEC). */
+constexpr double kSlideSec = 0.022;
 constexpr int kHeld = 64;
 constexpr double kTwoPi = 2 * 3.141592653589793;
 
@@ -119,7 +121,7 @@ inline double travel(BlepLine& line, int shape, double w, double gain, double fr
 struct Shared {
   int shape1 = 0, shape2 = 0, type = 0;
   bool sync = false;
-  double glideK = 1, driftK = 0;
+  double glideK = 1, slideK = 1, driftK = 0;
   double sweep = 0, sweepTime = 0.05;
   int driftStep = 1;
   double attack = 0.005, decay = 0.1, sustain = 0.8, release = 0.15, acurve = -4, dcurve = -4, rcurve = -4;
@@ -151,6 +153,7 @@ struct Voice {
   double sweep = 0, sweepK = 1;
   double target = 60;
   double pitch = 60;
+  bool sliding = false;  // a slide (slideTo): with Glide at zero it glides over kSlideSec
   double phase1 = 0, phase2 = 0, sub = 1;
   double drift1 = 0, drift2 = 0, drift1To = 0, drift2To = 0;
   int driftLeft = 0;
@@ -168,7 +171,7 @@ struct Voice {
     live.init(sr);
     note = -1; id = 0; velocity = 1; age = 0; releasing = false; holds = 0; fmIn = 0;
     sweep = 0; sweepK = 1;
-    target = 60; pitch = 60;
+    target = 60; pitch = 60; sliding = false;
     phase1 = 0; phase2 = 0; sub = 1;
     drift1 = drift2 = drift1To = drift2To = 0;
     driftLeft = 0;
@@ -208,6 +211,7 @@ struct Voice {
     velocity = vel;
     releasing = false;
     target = n;
+    sliding = false;
     pitch = glides ? glideFrom : n;
     ampEnv.gateOn(true);
     filterEnv.gateOn(true);
@@ -224,11 +228,13 @@ struct Voice {
     id = noteId;
     live.reset();
     target = n;
+    sliding = false;
   }
 
   /** A slide into `n` (see Sig#slide): as legato, and a voice letting go is taken back up. */
   void slideTo(double n, double noteId = 0) {
     slide(n, noteId);
+    sliding = true;
     if (releasing) {
       releasing = false;
       ampEnv.resume();
@@ -248,7 +254,7 @@ struct Voice {
     const int shape1 = s.shape1;
     const int shape2 = s.shape2;
     const bool sync = s.sync;
-    const double glideK = s.glideK;
+    const double glideK = sliding && s.glideK >= 1 ? s.slideK : s.glideK;
     const double driftK = s.driftK;
     const double vel = velocity;
     const bool on = character->on;
@@ -365,6 +371,7 @@ struct Device : Base {
     for (auto& v : voices) v.init(sr, &character, slot++);
     shared = Shared();
     shared.driftK = 1 - std::exp(-1 / (kDriftSmoothSec * sr));
+    shared.slideK = 1 - std::exp(-1 / (kSlideSec * sr));
     shared.driftStep = static_cast<int>(jsRound(kDriftStepSec * sr));
     voiceCount = 8;
     clock = 0;

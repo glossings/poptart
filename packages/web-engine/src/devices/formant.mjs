@@ -46,6 +46,9 @@ import { Stage2x } from '../dsp/oversample.mjs';
 import { midiToHz } from '../dsp/voice.mjs';
 import { Character, CharacterVoice } from '../dsp/character.mjs';
 
+/** How long a slide glides with Glide at zero, as the glide's time constant: most of the way in 66 ms, as the Acid synth's Slide. */
+const FORMANT_SLIDE_SEC = 0.022;
+
 /** The modes, in the order the control lists them. */
 export const FORMANT_MODES = Object.freeze(['vosim', 'square']);
 const FORMANT_SQUARE = 1;
@@ -227,6 +230,7 @@ class FormantVoice {
     this.velocity = velocity;
     this.releasing = false;
     this.targetHz = midiToHz(note);
+    this.sliding = false;
     this.currentHz = glideFrom >= 0 && s.glide > 0 ? glideFrom : this.targetHz;
     const on = this.character.on;
     if (on) this.cv.noteOn(note);
@@ -268,6 +272,7 @@ class FormantVoice {
   slideTo(note) {
     this.note = note;
     this.targetHz = midiToHz(note);
+    this.sliding = true; // with Glide at zero it still glides, over FORMANT_SLIDE_SEC
     if (this.releasing) {
       this.releasing = false;
       this.env.resume();
@@ -380,7 +385,8 @@ class FormantVoice {
       at(p['ampenv.release'], offset) * ae, s.acurve, s.dcurve, s.rcurve);
     const square = s.mode === FORMANT_SQUARE;
     const fast = sr * FORMANT_OVER;
-    const glideK = s.glide > 0 ? 1 - Math.exp(-1 / (sr * s.glide)) : 1;
+    const glide = s.glide > 0 ? s.glide : this.sliding ? FORMANT_SLIDE_SEC : 0;
+    const glideK = glide > 0 ? 1 - Math.exp(-1 / (sr * glide)) : 1;
     const dcR = 1 - (2 * Math.PI * FORMANT_DC_HZ) / fast;
     const airK = 1 - Math.exp(-1 / (FORMANT_AIR_SEC * sr));
     const pitchMoving = s.bendArray !== null || this.currentHz !== this.targetHz;

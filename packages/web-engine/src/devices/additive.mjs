@@ -62,6 +62,9 @@ import { hashPhase } from '../dsp/oscillator.mjs';
 import { midiToHz } from '../dsp/voice.mjs';
 import { Character, CharacterVoice } from '../dsp/character.mjs';
 
+/** How long a slide glides with Glide at zero, as the glide's time constant: most of the way in 66 ms, as the Acid synth's Slide. */
+const ADDITIVE_SLIDE_SEC = 0.022;
+
 /** The most partials a voice has. */
 export const ADDITIVE_PARTIALS = 64;
 /** How far the Voices knob reaches. Not a most: the count is open, as the Wavetable's is. */
@@ -291,6 +294,7 @@ class AdditiveVoice {
     this.velocity = velocity;
     this.releasing = false;
     this.targetHz = midiToHz(note);
+    this.sliding = false;
     this.currentHz = glideFrom != null && p.glide > 0 ? glideFrom : this.targetHz;
     const on = this.character.on;
     if (on) this.cv.noteOn(note);
@@ -308,6 +312,7 @@ class AdditiveVoice {
   slideTo(note) {
     this.note = note;
     this.targetHz = midiToHz(note);
+    this.sliding = true; // with Glide at zero it still glides, over ADDITIVE_SLIDE_SEC
     if (this.releasing) {
       this.releasing = false;
       this.env.resume();
@@ -323,8 +328,9 @@ class AdditiveVoice {
   process(outL, outR, count, offset, p) {
     if (!this.env.active) return;
     const sr = this.sampleRate;
-    if (p.glide > 0 && this.currentHz !== this.targetHz) {
-      const k = 1 - Math.exp(-(count / sr) / Math.max(1e-4, p.glide));
+    const glide = p.glide > 0 ? p.glide : this.sliding ? ADDITIVE_SLIDE_SEC : 0;
+    if (glide > 0 && this.currentHz !== this.targetHz) {
+      const k = 1 - Math.exp(-(count / sr) / Math.max(1e-4, glide));
       this.currentHz += (this.targetHz - this.currentHz) * k;
       if (Math.abs(this.currentHz - this.targetHz) < 0.01) this.currentHz = this.targetHz;
     } else {

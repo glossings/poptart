@@ -42,6 +42,8 @@ using namespace pd_own;
  * at before they were open, so anything a song asked for then plays at once.
  */
 constexpr int kFirstVoices = 16;
+/** How long a slide glides with Glide at zero, as the glide's time constant (dsp/voice.mjs's VOICE_SLIDE_SEC). */
+constexpr double kSlideSec = 0.022;
 constexpr int kFirstTableSlots = 64;
 /** Character's oscillators in a voice: osc 1's unison copies, then osc 2's, then the sub. */
 constexpr int kCharacterOsc2 = kMaxUnison;
@@ -123,6 +125,7 @@ struct Voice {
   unsigned claimMark = 0;  // which set of note-ons last took this voice (see Device::startNotes)
   double targetHz = 440;
   double currentHz = 440;
+  bool sliding = false;  // a slide (slideTo): with Glide at zero it glides over kSlideSec
   // Sweep: how far from the note the voice still is, and each oscillator's cents with it added.
   double sweep = 0, sweepK = 1;
   float sweepCents1[kBlock] = { 0 };
@@ -161,6 +164,7 @@ struct Voice {
     velocity = vel;
     releasing = false;
     targetHz = midiToHz(n);
+    sliding = false;
     currentHz = glideFrom > 0 && p.glide > 0 ? glideFrom : targetHz;
     sweep = isPlayable(p.sweep) ? p.sweep : 0;
     sweepK = sweepFactor(p.sweepTime, sampleRate);
@@ -199,6 +203,7 @@ struct Voice {
     id = noteId;
     live.reset();
     targetHz = midiToHz(n);
+    sliding = true;
     if (releasing) {
       releasing = false;
       ampEnv.resume();
@@ -260,9 +265,10 @@ struct Voice {
 
     // Glide is a per-block approach toward the target, which is plenty: a glide shorter than a
     // block is instant anyway, and anything audible lasts tens of blocks.
-    if (p.glide > 0 && currentHz != targetHz) {
+    const double glide = p.glide > 0 ? p.glide : sliding ? kSlideSec : 0;
+    if (glide > 0 && currentHz != targetHz) {
       const double blockSec = count / sampleRate;
-      const double k = 1 - std::exp(-blockSec / std::fmax(1e-4, p.glide));
+      const double k = 1 - std::exp(-blockSec / std::fmax(1e-4, glide));
       currentHz += (targetHz - currentHz) * k;
       if (std::fabs(currentHz - targetHz) < 0.01) currentHz = targetHz;
     } else {

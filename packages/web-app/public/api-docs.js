@@ -674,8 +674,8 @@ const API_DOCS = {
   acid: {
     kind: 'builder',
     sig: 'acid(row, { mutate }?)',
-    desc: 'Bars from 0 to 1 with accents, long gates, slides and octaves.',
-    eg: 'acid(16).range("F1", "F3").round().synth("Acid")',
+    desc: 'An acid line of notes in the song scale, with accents, slides and octaves.',
+    eg: 'acid().synth("Analog")',
   },
 
   // ----------------------------------------------------------------- inline displays

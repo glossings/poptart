@@ -2883,6 +2883,8 @@ const WAVETABLE_CHARACTER_OSCILLATORS = MAX_UNISON * 2 + 1;
 
 /** Concert pitch, and the MIDI note it sits on. Middle C is 60 here, as everywhere in poptart. */
 const A4_HZ = 440;
+/** How long a slide glides with Glide at zero, as the glide's time constant: most of the way in 66 ms, as the Acid synth's Slide. */
+const VOICE_SLIDE_SEC = 0.022;
 const A4_NOTE = 69;
 
 const midiToHz = (note) => A4_HZ * Math.pow(2, (note - A4_NOTE) / 12);
@@ -2989,6 +2991,7 @@ class WavetableVoice {
     this.holds = 0;          // note-ons on `note` still waiting for their offs (see WavetableSynth)
     this.targetHz = A4_HZ;
     this.currentHz = A4_HZ;
+    this.sliding = false;    // a slide (slideTo): with Glide at zero it glides over VOICE_SLIDE_SEC
     // Sweep: how far from the note the voice still is, in semitones, and while it is, each
     // oscillator's cents with it added, per sample.
     this.sweep = 0;
@@ -3027,6 +3030,7 @@ class WavetableVoice {
     this.velocity = velocity;
     this.releasing = false;
     this.targetHz = midiToHz(note);
+    this.sliding = false;
     this.currentHz = glideFrom != null && params.glide > 0 ? glideFrom : this.targetHz;
     this.sweep = Number.isFinite(params.sweep) ? params.sweep : 0;
     this.sweepK = sweepFactor(params.sweepTime, this.sampleRate);
@@ -3066,6 +3070,7 @@ class WavetableVoice {
     this.id = id;
     this.live.reset();
     this.targetHz = midiToHz(note);
+    this.sliding = true;
     if (this.releasing) {
       this.releasing = false;
       this.ampEnv.resume();
@@ -3124,9 +3129,10 @@ class WavetableVoice {
 
     // Glide is a per-block approach toward the target, which is plenty: a glide shorter than a
     // block is instant anyway, and anything audible lasts tens of blocks.
-    if (p.glide > 0 && this.currentHz !== this.targetHz) {
+    const glide = p.glide > 0 ? p.glide : this.sliding ? VOICE_SLIDE_SEC : 0;
+    if (glide > 0 && this.currentHz !== this.targetHz) {
       const blockSec = count / this.sampleRate;
-      const k = 1 - Math.exp(-blockSec / Math.max(1e-4, p.glide));
+      const k = 1 - Math.exp(-blockSec / Math.max(1e-4, glide));
       this.currentHz += (this.targetHz - this.currentHz) * k;
       if (Math.abs(this.currentHz - this.targetHz) < 0.01) this.currentHz = this.targetHz;
     } else {
@@ -4040,6 +4046,8 @@ const FM_VOICES_KNOB = 128;
 
 const WAVES = Object.freeze(['sine', 'triangle', 'saw', 'square']);
 const FM_TWO_PI = Math.PI * 2;
+/** How long a slide glides with Glide at zero, as the glide's time constant: most of the way in 66 ms, as the Acid synth's Slide. */
+const FM_SLIDE_SEC = 0.022;
 
 const opSeconds = (id, name, def, group, max = 10) => ({
   id, name, min: 0, max, default: def, unit: 's', curve: 'pow', curveExp: 3, group,
@@ -4294,6 +4302,7 @@ class FmVoice {
     this.velocity = velocity;
     this.releasing = false;
     this.targetHz = midiToHz(note);
+    this.sliding = false;
     this.currentHz = glideFrom != null && p.glide > 0 ? glideFrom : this.targetHz;
     this.sweep = Number.isFinite(p.sweep) ? p.sweep : 0;
     this.sweepK = sweepFactor(p.sweepTime, this.sampleRate);
@@ -4314,6 +4323,7 @@ class FmVoice {
     this.id = id;
     this.live.reset();
     this.targetHz = midiToHz(note);
+    this.sliding = true; // with Glide at zero it still glides, over FM_SLIDE_SEC
     if (this.releasing) {
       this.releasing = false;
       for (const e of this.envs) e.resume();
@@ -4327,8 +4337,9 @@ class FmVoice {
 
   process(outL, outR, count, offset, p) {
     if (!this.active) return;
-    if (p.glide > 0 && this.currentHz !== this.targetHz) {
-      const k = 1 - Math.exp(-(count / this.sampleRate) / Math.max(1e-4, p.glide));
+    const glide = p.glide > 0 ? p.glide : this.sliding ? FM_SLIDE_SEC : 0;
+    if (glide > 0 && this.currentHz !== this.targetHz) {
+      const k = 1 - Math.exp(-(count / this.sampleRate) / Math.max(1e-4, glide));
       this.currentHz += (this.targetHz - this.currentHz) * k;
       if (Math.abs(this.currentHz - this.targetHz) < 0.01) this.currentHz = this.targetHz;
     } else {
@@ -5836,6 +5847,9 @@ class Oversampler {
 // native-device-parity.test.mjs.
 
 
+/** How long a slide glides with Glide at zero, as the glide's time constant: most of the way in 66 ms, as the Acid synth's Slide. */
+const FORMANT_SLIDE_SEC = 0.022;
+
 /** The modes, in the order the control lists them. */
 const FORMANT_MODES = Object.freeze(['vosim', 'square']);
 const FORMANT_SQUARE = 1;
@@ -6017,6 +6031,7 @@ class FormantVoice {
     this.velocity = velocity;
     this.releasing = false;
     this.targetHz = midiToHz(note);
+    this.sliding = false;
     this.currentHz = glideFrom >= 0 && s.glide > 0 ? glideFrom : this.targetHz;
     const on = this.character.on;
     if (on) this.cv.noteOn(note);
@@ -6058,6 +6073,7 @@ class FormantVoice {
   slideTo(note) {
     this.note = note;
     this.targetHz = midiToHz(note);
+    this.sliding = true; // with Glide at zero it still glides, over FORMANT_SLIDE_SEC
     if (this.releasing) {
       this.releasing = false;
       this.env.resume();
@@ -6170,7 +6186,8 @@ class FormantVoice {
       at(p['ampenv.release'], offset) * ae, s.acurve, s.dcurve, s.rcurve);
     const square = s.mode === FORMANT_SQUARE;
     const fast = sr * FORMANT_OVER;
-    const glideK = s.glide > 0 ? 1 - Math.exp(-1 / (sr * s.glide)) : 1;
+    const glide = s.glide > 0 ? s.glide : this.sliding ? FORMANT_SLIDE_SEC : 0;
+    const glideK = glide > 0 ? 1 - Math.exp(-1 / (sr * glide)) : 1;
     const dcR = 1 - (2 * Math.PI * FORMANT_DC_HZ) / fast;
     const airK = 1 - Math.exp(-1 / (FORMANT_AIR_SEC * sr));
     const pitchMoving = s.bendArray !== null || this.currentHz !== this.targetHz;
@@ -6468,6 +6485,9 @@ class FormantSynth {
 // native-device-parity.test.mjs: change one, change both.
 
 
+/** How long a slide glides with Glide at zero, as the glide's time constant: most of the way in 66 ms, as the Acid synth's Slide. */
+const ADDITIVE_SLIDE_SEC = 0.022;
+
 /** The most partials a voice has. */
 const ADDITIVE_PARTIALS = 64;
 /** How far the Voices knob reaches. Not a most: the count is open, as the Wavetable's is. */
@@ -6697,6 +6717,7 @@ class AdditiveVoice {
     this.velocity = velocity;
     this.releasing = false;
     this.targetHz = midiToHz(note);
+    this.sliding = false;
     this.currentHz = glideFrom != null && p.glide > 0 ? glideFrom : this.targetHz;
     const on = this.character.on;
     if (on) this.cv.noteOn(note);
@@ -6714,6 +6735,7 @@ class AdditiveVoice {
   slideTo(note) {
     this.note = note;
     this.targetHz = midiToHz(note);
+    this.sliding = true; // with Glide at zero it still glides, over ADDITIVE_SLIDE_SEC
     if (this.releasing) {
       this.releasing = false;
       this.env.resume();
@@ -6729,8 +6751,9 @@ class AdditiveVoice {
   process(outL, outR, count, offset, p) {
     if (!this.env.active) return;
     const sr = this.sampleRate;
-    if (p.glide > 0 && this.currentHz !== this.targetHz) {
-      const k = 1 - Math.exp(-(count / sr) / Math.max(1e-4, p.glide));
+    const glide = p.glide > 0 ? p.glide : this.sliding ? ADDITIVE_SLIDE_SEC : 0;
+    if (glide > 0 && this.currentHz !== this.targetHz) {
+      const k = 1 - Math.exp(-(count / sr) / Math.max(1e-4, glide));
       this.currentHz += (this.targetHz - this.currentHz) * k;
       if (Math.abs(this.currentHz - this.targetHz) < 0.01) this.currentHz = this.targetHz;
     } else {
@@ -8528,6 +8551,8 @@ const ANALOG_TOP = 0.45;
 const ANALOG_VOICE_GAIN = 0.5;
 /** How close a glide gets, in semitones, before it lands. */
 const ANALOG_GLIDE_LAND = 1e-6;
+/** How long a slide glides with Glide at zero, as the glide's time constant: most of the way in 66 ms, as the Acid synth's Slide. */
+const ANALOG_SLIDE_SEC = 0.022;
 /** The most notes a monosynth remembers being held. */
 const ANALOG_HELD = 64;
 const ANALOG_TWO_PI = 2 * Math.PI;
@@ -8895,6 +8920,7 @@ class AnalogVoice {
     this.velocity = velocity;
     this.releasing = false;
     this.target = note;
+    this.sliding = false;
     this.pitch = glideFrom !== null ? glideFrom : note;
     this.ampEnv.gateOn(true);
     this.filterEnv.gateOn(true);
@@ -8912,11 +8938,13 @@ class AnalogVoice {
     this.id = id;
     this.live.reset();
     this.target = note;
+    this.sliding = false;
   }
 
   /** A slide into `note` (see Sig#slide): as legato, and a voice letting go is taken back up. */
   slideTo(note, id = 0) {
     this.slide(note, id);
+    this.sliding = true; // with Glide at zero it still glides, over ANALOG_SLIDE_SEC
     if (this.releasing) {
       this.releasing = false;
       this.ampEnv.resume();
@@ -8940,7 +8968,7 @@ class AnalogVoice {
     const shape1 = s.shape1;
     const shape2 = s.shape2;
     const sync = s.sync;
-    const glideK = s.glideK;
+    const glideK = this.sliding && s.glideK >= 1 ? s.slideK : s.glideK;
     const driftK = s.driftK;
     const velocity = this.velocity;
     // Character: the slot's tolerances, all ones while it is off.
@@ -9059,6 +9087,7 @@ class AnalogSynth {
       bendAt: (i) => (this.bendArray ? this.bendArray[i] : this.bend),
       shape1: 0, shape2: 0, sync: false, type: 0, sweep: 0, sweepTime: 0.05,
       glideK: 1,
+      slideK: 1 - Math.exp(-1 / (ANALOG_SLIDE_SEC * sampleRate)),
       driftK: 1 - Math.exp(-1 / (ANALOG_DRIFT_SMOOTH_SEC * sampleRate)),
       driftStep: Math.round(ANALOG_DRIFT_STEP_SEC * sampleRate),
       attack: 0.005, decay: 0.1, sustain: 0.8, release: 0.15, acurve: -4, dcurve: -4, rcurve: -4,

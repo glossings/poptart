@@ -25,6 +25,8 @@ namespace ids = pd_ids::FM;
 using namespace pd_own;
 
 constexpr int kOps = 8;
+/** How long a slide glides with Glide at zero, as the glide's time constant (fmsynth.mjs's FM_SLIDE_SEC). */
+constexpr double kSlideSec = 0.022;
 /** The voices a fresh device has room for: the old most, and no most (see the Wavetable's kFirstVoices). */
 constexpr int kFirstVoices = 12;
 
@@ -158,6 +160,7 @@ struct FmVoice {
   bool releasing = false;
   double targetHz = 440;
   double currentHz = 440;
+  bool sliding = false;  // a slide (slideTo): with Glide at zero it glides over kSlideSec
   double sweep = 0, sweepK = 1;  // how far from the note the voice still is (Sweep)
   const Character* character = nullptr;
   CharacterVoice<kOps> cv;
@@ -176,6 +179,7 @@ struct FmVoice {
     releasing = false;
     targetHz = 440;
     currentHz = 440;
+    sliding = false;
   }
 
   bool active() const {
@@ -190,6 +194,7 @@ struct FmVoice {
     velocity = vel;
     releasing = false;
     targetHz = midiToHz(n);
+    sliding = false;
     currentHz = glideFrom > 0 && p.glide > 0 ? glideFrom : targetHz;
     sweep = isPlayable(p.sweep) ? p.sweep : 0;
     sweepK = sweepFactor(p.sweepTime, sampleRate);
@@ -209,6 +214,7 @@ struct FmVoice {
     id = noteId;
     live.reset();
     targetHz = midiToHz(n);
+    sliding = true;
     if (releasing) {
       releasing = false;
       for (auto& e : envs) e.resume();
@@ -222,8 +228,9 @@ struct FmVoice {
 
   void process(float* outl, float* outr, int count, int offset, FmParams& p) {
     if (!active()) return;
-    if (p.glide > 0 && currentHz != targetHz) {
-      const double k = 1 - std::exp(-(count / sampleRate) / std::fmax(1e-4, p.glide));
+    const double glide = p.glide > 0 ? p.glide : sliding ? kSlideSec : 0;
+    if (glide > 0 && currentHz != targetHz) {
+      const double k = 1 - std::exp(-(count / sampleRate) / std::fmax(1e-4, glide));
       currentHz += (targetHz - currentHz) * k;
       if (std::fabs(currentHz - targetHz) < 0.01) currentHz = targetHz;
     } else {

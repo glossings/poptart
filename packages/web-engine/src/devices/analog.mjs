@@ -84,6 +84,8 @@ const ANALOG_TOP = 0.45;
 const ANALOG_VOICE_GAIN = 0.5;
 /** How close a glide gets, in semitones, before it lands. */
 const ANALOG_GLIDE_LAND = 1e-6;
+/** How long a slide glides with Glide at zero, as the glide's time constant: most of the way in 66 ms, as the Acid synth's Slide. */
+export const ANALOG_SLIDE_SEC = 0.022;
 /** The most notes a monosynth remembers being held. */
 const ANALOG_HELD = 64;
 const ANALOG_TWO_PI = 2 * Math.PI;
@@ -451,6 +453,7 @@ class AnalogVoice {
     this.velocity = velocity;
     this.releasing = false;
     this.target = note;
+    this.sliding = false;
     this.pitch = glideFrom !== null ? glideFrom : note;
     this.ampEnv.gateOn(true);
     this.filterEnv.gateOn(true);
@@ -468,11 +471,13 @@ class AnalogVoice {
     this.id = id;
     this.live.reset();
     this.target = note;
+    this.sliding = false;
   }
 
   /** A slide into `note` (see Sig#slide): as legato, and a voice letting go is taken back up. */
   slideTo(note, id = 0) {
     this.slide(note, id);
+    this.sliding = true; // with Glide at zero it still glides, over ANALOG_SLIDE_SEC
     if (this.releasing) {
       this.releasing = false;
       this.ampEnv.resume();
@@ -496,7 +501,7 @@ class AnalogVoice {
     const shape1 = s.shape1;
     const shape2 = s.shape2;
     const sync = s.sync;
-    const glideK = s.glideK;
+    const glideK = this.sliding && s.glideK >= 1 ? s.slideK : s.glideK;
     const driftK = s.driftK;
     const velocity = this.velocity;
     // Character: the slot's tolerances, all ones while it is off.
@@ -615,6 +620,7 @@ export class AnalogSynth {
       bendAt: (i) => (this.bendArray ? this.bendArray[i] : this.bend),
       shape1: 0, shape2: 0, sync: false, type: 0, sweep: 0, sweepTime: 0.05,
       glideK: 1,
+      slideK: 1 - Math.exp(-1 / (ANALOG_SLIDE_SEC * sampleRate)),
       driftK: 1 - Math.exp(-1 / (ANALOG_DRIFT_SMOOTH_SEC * sampleRate)),
       driftStep: Math.round(ANALOG_DRIFT_STEP_SEC * sampleRate),
       attack: 0.005, decay: 0.1, sustain: 0.8, release: 0.15, acurve: -4, dcurve: -4, rcurve: -4,

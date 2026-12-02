@@ -21,6 +21,8 @@ using namespace pd_own;
 
 /** The voices a fresh device has room for (see the Wavetable's kFirstVoices). */
 constexpr int kFirstVoices = 16;
+/** How long a slide glides with Glide at zero, as the glide's time constant (formant.mjs's FORMANT_SLIDE_SEC). */
+constexpr double kSlideSec = 0.022;
 constexpr int kModes = 2;
 constexpr int kSquare = 1;
 constexpr int kOver = 4;
@@ -78,6 +80,7 @@ struct Voice {
   bool releasing = false;
   int holds = 0;
   double targetHz = 440, currentHz = 440;
+  bool sliding = false;  // a slide (slideTo): with Glide at zero it glides over kSlideSec
   double phase = 0;
   double pulse = 0;
   bool pulsing = false;
@@ -119,6 +122,7 @@ struct Voice {
     velocity = vel;
     releasing = false;
     targetHz = midiToHz(n);
+    sliding = false;
     currentHz = glideFrom >= 0 && s.glide > 0 ? glideFrom : targetHz;
     const bool on = character->on;
     if (on) cv.noteOn(n);
@@ -155,6 +159,7 @@ struct Voice {
   void slideTo(double n) {
     note = n;
     targetHz = midiToHz(n);
+    sliding = true;
     if (releasing) {
       releasing = false;
       env.resume();
@@ -251,7 +256,8 @@ struct Voice {
     env.setStages(s.attack * ae, s.decay * ae, s.sustain, s.release * ae, s.acurve, s.dcurve, s.rcurve);
     const bool sq = s.mode == kSquare;
     const double fast = sr * kOver;
-    const double glideK = s.glide > 0 ? 1 - std::exp(-1 / (sr * s.glide)) : 1.0;
+    const double glide = s.glide > 0 ? s.glide : sliding ? kSlideSec : 0;
+    const double glideK = glide > 0 ? 1 - std::exp(-1 / (sr * glide)) : 1.0;
     const double dcR = 1 - (2 * kPi * kDcHz) / fast;
     const double airK = 1 - std::exp(-1 / (kAirSec * sr));
     const bool pitchMoving = s.bendA || currentHz != targetHz;

@@ -45,6 +45,8 @@ const WAVETABLE_CHARACTER_OSCILLATORS = MAX_UNISON * 2 + 1;
 
 /** Concert pitch, and the MIDI note it sits on. Middle C is 60 here, as everywhere in poptart. */
 const A4_HZ = 440;
+/** How long a slide glides with Glide at zero, as the glide's time constant: most of the way in 66 ms, as the Acid synth's Slide. */
+export const VOICE_SLIDE_SEC = 0.022;
 const A4_NOTE = 69;
 
 export const midiToHz = (note) => A4_HZ * Math.pow(2, (note - A4_NOTE) / 12);
@@ -151,6 +153,7 @@ export class WavetableVoice {
     this.holds = 0;          // note-ons on `note` still waiting for their offs (see WavetableSynth)
     this.targetHz = A4_HZ;
     this.currentHz = A4_HZ;
+    this.sliding = false;    // a slide (slideTo): with Glide at zero it glides over VOICE_SLIDE_SEC
     // Sweep: how far from the note the voice still is, in semitones, and while it is, each
     // oscillator's cents with it added, per sample.
     this.sweep = 0;
@@ -189,6 +192,7 @@ export class WavetableVoice {
     this.velocity = velocity;
     this.releasing = false;
     this.targetHz = midiToHz(note);
+    this.sliding = false;
     this.currentHz = glideFrom != null && params.glide > 0 ? glideFrom : this.targetHz;
     this.sweep = Number.isFinite(params.sweep) ? params.sweep : 0;
     this.sweepK = sweepFactor(params.sweepTime, this.sampleRate);
@@ -228,6 +232,7 @@ export class WavetableVoice {
     this.id = id;
     this.live.reset();
     this.targetHz = midiToHz(note);
+    this.sliding = true;
     if (this.releasing) {
       this.releasing = false;
       this.ampEnv.resume();
@@ -286,9 +291,10 @@ export class WavetableVoice {
 
     // Glide is a per-block approach toward the target, which is plenty: a glide shorter than a
     // block is instant anyway, and anything audible lasts tens of blocks.
-    if (p.glide > 0 && this.currentHz !== this.targetHz) {
+    const glide = p.glide > 0 ? p.glide : this.sliding ? VOICE_SLIDE_SEC : 0;
+    if (glide > 0 && this.currentHz !== this.targetHz) {
       const blockSec = count / this.sampleRate;
-      const k = 1 - Math.exp(-blockSec / Math.max(1e-4, p.glide));
+      const k = 1 - Math.exp(-blockSec / Math.max(1e-4, glide));
       this.currentHz += (this.targetHz - this.currentHz) * k;
       if (Math.abs(this.currentHz - this.targetHz) < 0.01) this.currentHz = this.targetHz;
     } else {

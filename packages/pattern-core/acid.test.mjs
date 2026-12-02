@@ -1,4 +1,4 @@
-// acid(): a line of 0..1 values with accents, long gates, slides and octaves, the throw and
+// acid(): a line of 0..1 values, played as notes of the song's scale, with accents, long gates, slides and octaves, the throw and
 // mutation that write it, and the widget the evaluation builds for the editor.
 
 import test from 'node:test';
@@ -51,8 +51,9 @@ test('a long gate into the same note is a tie; into another note, a slide', () =
   assert.equal(notes[4].slide, false);
 });
 
-test('acid(): a pattern of the values, 0 to 1; the rest rides on each note', () => {
-  assert.deepEqual(values(acid("0 0.25 0.5' 1,")), [0, 0.25, 0.5, 1]);
+test('acid(): notes picked by the values; the rest rides on each note', () => {
+  // C minor from C1 (36) to two octaves up: 0.25 is degree 4 (G1), 0.5 degree 7 (C2).
+  assert.deepEqual(values(acid("0 0.25 0.5' 1,")), [36, 43, 48, 60]);
   const st = acid("0! 0.2~ 0.4 . 0~ 0 0.5'").stepsForCycle(0);
   assert.deepEqual(st.map((s) => [s.vel, s.clip, s.slide ?? 0, s.octave ?? 0]), [
     [ACID_ACCENT_VEL, ACID_GATE, 0, 0],
@@ -84,7 +85,8 @@ test('acid(): the evaluation keys it, the host sets its row', () => {
   assert.equal(entry.value, '0 0.2 . 0.4');
   assert.equal(entry.opts.mutate, 0.1);
   assert.ok(setWidgetValue('a', entry.at, '1 1 1 1'));
-  assert.deepEqual(values(sigs[0]), [1, 1, 1, 1]);
+  assert.deepEqual(values(sigs[0]), [60, 60, 60, 60]);
+  assert.deepEqual(values(sigs[0].range(0, 10)), [10, 10, 10, 10]);
 });
 
 test('acid(): each note carries the span of its step, for the highlighter', () => {
@@ -173,5 +175,53 @@ test('loop marks: the steps between two | play, spread over the cycle', () => {
   assert.equal(setAcidLoop('0 0.2 0 0.4 . 0.2 0.3', 2, 6), '0 0.2 | 0 0.4 . 0.2 | 0.3');
   assert.equal(setAcidLoop('0 0.2 | 0 0.4 . 0.2 | 0.3', 0, 7), '0 0.2 0 0.4 . 0.2 0.3');
   const st = acid('0 0.2 | 0.4 . 0.5~ 0.7 | 0.9').stepsForCycle(0);
-  assert.deepEqual(st.map((s) => [s.value, s.start, s.end, s.slide ?? 0]), [[0.4, 0, 0.25, 0], [0.5, 0.5, 0.75, 0], [0.7, 0.75, 1, 1]]);
+  assert.deepEqual(st.map((s) => [s.acidHeight, s.start, s.end, s.slide ?? 0]), [[0.4, 0, 0.25, 0], [0.5, 0.5, 0.75, 0], [0.7, 0.75, 1, 1]]);
+});
+
+test('acid(): the notes are degrees of the song scale, root in octave 1, two octaves up', () => {
+  const { setGlobalScale, n } = core;
+  try {
+    setGlobalScale('F minor');
+    assert.deepEqual(values(acid('0 0.5 1')), [41, 53, 65]); // F1 F2 F3
+    // A setscale with an octave of its own still puts the line in the acid register.
+    setGlobalScale('F3 minor');
+    assert.deepEqual(values(acid('0 0.5 1')), [41, 53, 65]);
+    assert.deepEqual(values(acid('0 0.5 1').sc()), [41, 53, 65]);
+    // .scale() picks the notes again from its scale: root in octave 1, unless it names one.
+    assert.deepEqual(values(acid('0 0.5 1').scale('A:minor')), [45, 57, 69]);
+    assert.deepEqual(values(acid('0 0.5 1').scale('a2 minor')), [57, 69, 81]);
+    assert.deepEqual(values(acid('0 0.5 1').scale('c:minor:pentatonic')), [36, 48, 60]);
+    // Arithmetic moves the notes: .add(12) an octave, .add(n(1)) a step in the key.
+    assert.deepEqual(values(acid('0 0.5 1').add(12)), [53, 65, 77]);
+    assert.deepEqual(values(acid('0 0.5 1').add(n(1))), [43, 55, 67]);
+  } finally {
+    setGlobalScale(null);
+  }
+});
+
+test('acid(): .range() and a control read the bar heights, 0 to 1', () => {
+  const { setGlobalScale, note } = core;
+  const row = "0.13 0! . 0.92~ 0.5 0.71' 0,! 0.28~ 0.28";
+  try {
+    setGlobalScale('F minor');
+    // Straight on, after .synth() or a time transform, and after .scale(): the heights.
+    assert.deepEqual(values(acid(row).range(0, 100).round()), [13, 0, 92, 50, 71, 0, 28]);
+    assert.deepEqual(values(acid(row).synth('Analog').range(0, 100).round()), [13, 0, 92, 50, 71, 0, 28]);
+    assert.deepEqual(values(acid(row).fast(1).range(0, 100).round()), [13, 0, 92, 50, 71, 0, 28]);
+    assert.deepEqual(values(acid(row).scale('A minor').range(0, 100).round()), [13, 0, 92, 50, 71, 0, 28]);
+    // A control: .param() and the channel and note controls.
+    const p = note('c3').synth('Analog').param('Cutoff', acid(row));
+    assert.deepEqual(Object.values(p.paramSignals)[0].sig.stepsForCycle(0).map((s) => s.value), [0.13, 0, 0.92, 0.5, 0.71, 0, 0.28]);
+    assert.equal(note('c3').gain(acid('0.5')).channel.gain.sample(0, 1, 0.5), 0.5);
+    assert.equal(note('c3').pan(acid('0.25')).channel.pan.sample(0, 1, 0.5), 0.25);
+    // A note something moved is that note: .add() then .range() ranges the notes.
+    assert.deepEqual(values(acid('0 1').add(1).range(0, 1)), [42, 66]);
+  } finally {
+    setGlobalScale(null);
+  }
+});
+
+test('acid(): with no song scale it plays C minor from C1', () => {
+  core.setGlobalScale(null);
+  assert.deepEqual(values(acid('0 0.07 0.15 0.5 1')), [36, 38, 39, 48, 60]);
 });

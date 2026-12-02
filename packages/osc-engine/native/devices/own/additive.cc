@@ -30,6 +30,8 @@ using namespace pd_own;
 constexpr int kPartials = 64;
 /** The voices a fresh device has room for, as the browser makes at first. Not a most. */
 constexpr int kFirstVoices = 16;
+/** How long a slide glides with Glide at zero, as the glide's time constant (additive.mjs's ADDITIVE_SLIDE_SEC). */
+constexpr double kSlideSec = 0.022;
 /** The room a fresh device has for drawn spectra, past 'flat'. Not a most either. */
 constexpr int kFirstSpectrumSlots = 1 + 8;
 /** The points a drawn spectrum is sampled at: the browser engine's SHAPE_POINTS. */
@@ -100,6 +102,7 @@ struct Voice {
   int holds = 0;
   bool fresh = false;
   double targetHz = 440;
+  bool sliding = false;  // a slide (slideTo): with Glide at zero it glides over kSlideSec
   double currentHz = 440;
   const Character* character = nullptr;
   CharacterVoice<1> cv;
@@ -129,6 +132,7 @@ struct Voice {
     velocity = vel;
     releasing = false;
     targetHz = midiToHz(n);
+    sliding = false;
     currentHz = glideFrom > 0 && p.glide > 0 ? glideFrom : targetHz;
     const bool on = character->on;
     if (on) cv.noteOn(n);
@@ -144,6 +148,7 @@ struct Voice {
   void slideTo(double n) {
     note = n;
     targetHz = midiToHz(n);
+    sliding = true;
     if (releasing) {
       releasing = false;
       env.resume();
@@ -158,8 +163,9 @@ struct Voice {
   void process(float* outL, float* outR, int count, int offset, const Params& p) {
     if (!env.active()) return;
     const double sr = sampleRate;
-    if (p.glide > 0 && currentHz != targetHz) {
-      const double k = 1 - std::exp(-(count / sr) / std::fmax(1e-4, p.glide));
+    const double glide = p.glide > 0 ? p.glide : sliding ? kSlideSec : 0;
+    if (glide > 0 && currentHz != targetHz) {
+      const double k = 1 - std::exp(-(count / sr) / std::fmax(1e-4, glide));
       currentHz += (targetHz - currentHz) * k;
       if (std::fabs(currentHz - targetHz) < 0.01) currentHz = targetHz;
     } else {
