@@ -407,6 +407,17 @@ function isToggle(param) {
   return param.ui === 'toggle' || (param.min === 0 && param.max === 1 && param.step === 1 && !param.options);
 }
 
+/**
+ * Whether a control is a count, whose `.param()` number is the value itself rather than a position
+ * (descriptor.mjs's isCount, rule for rule): an open count, or one stepped in whole numbers with no
+ * unit that is not a list or a switch.
+ */
+function isCount(param) {
+  if (!param || param.options || isToggle(param)) return false;
+  if (param.open) return true;
+  return !param.unit && Number.isInteger(param.step) && param.step >= 1;
+}
+
 function clampParam(param, value) {
   let v = Number(value);
   if (!Number.isFinite(v)) return param.default;
@@ -456,7 +467,8 @@ function denormalize(param, position) {
  *     no-op: `.param("Engine", 14)` is Plaits' chord engine, and passed through as a position it
  *     would pin the control at the last engine in the list instead.
  *   - a toggle takes 0 or 1, and anything from a half up is on.
- *   - an open count (a synth's voices) takes the count itself, past the knob's reach too.
+ *   - an open count (a synth's voices) takes the count itself, past the knob's reach too, and
+ *     any other count (a looper's slot) the count itself, clamped to its range.
  *   - everything else takes a position already, and comes back unchanged but for its clamping.
  *
  * A plugin parameter stays what it was - a bare number, nothing else - and goes nowhere near
@@ -491,6 +503,8 @@ function paramPosition(device, name, arg) {
     const legacy = param.legacyMax != null && n > 0 && n < 1;
     return normalize(param, clampParam(param, legacy ? param.min + (param.legacyMax - param.min) * n : n));
   }
+  // Any other count (a looper's slot, a phaser's stages) takes the number itself, clamped.
+  if (isCount(param)) return normalize(param, clampParam(param, n));
   return normalize(param, denormalize(param, n));
 }
 
@@ -536,6 +550,7 @@ function characterArgs(device, settings) {
 
 module.exports = {
   characterArgs,
+  isCount,
   isStepped,
   shippedPresets,
   internalDevice,

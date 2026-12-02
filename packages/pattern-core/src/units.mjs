@@ -5,7 +5,8 @@
 // (Sig#unit) through arithmetic, range() and snap(). Only at the control is it turned into the
 // 0..1 position the control takes, along the control's own curve - so the math, the range and the
 // snapping all happen in ratios, hertz or decibels, never in knob positions. A bare number is a
-// position, as it always was.
+// position, as it always was - except on a count (isCountSpec): there a number is the count
+// itself, and a signal is converted the way a value in units is.
 //
 // The conversion is the scheduler's, so both engines get it: a value is converted as it is sent,
 // and a modulator or an expression is sent as an expression whose root is the conversion (a `map`
@@ -70,6 +71,20 @@ export function isCatalogDevice(device) {
   return typeof device === 'string' && devices.has(device.trim().toLowerCase());
 }
 
+/**
+ * Whether a control is a count - a looper's slot, a number of partials, stages or voices, an
+ * octave - whose `.param()` number is the value itself rather than a position: one stepped in
+ * whole numbers with no unit that is not a list or a switch, or an open count. web-engine's
+ * descriptor.mjs isCount, rule for rule.
+ */
+export function isCountSpec(spec) {
+  if (!spec || spec.options) return false;
+  const toggle = spec.ui === 'toggle' || (spec.min === 0 && spec.max === 1 && spec.step === 1);
+  if (toggle) return false;
+  if (spec.open) return true;
+  return !spec.unit && Number.isInteger(spec.step) && spec.step >= 1;
+}
+
 /** A device's control by name or id, ignoring case, or null where the catalog has neither. */
 export function deviceParamSpec(device, name) {
   if (typeof device !== 'string' || typeof name !== 'string') return null;
@@ -92,6 +107,7 @@ export function unitConversion(spec, unit) {
     return { spec: { min: spec.alt.min, max: spec.alt.max, curve: 'lin' }, divide: alt.scale };
   }
   const own = unitOf(spec.unit);
+  if (!own && isCountSpec(spec)) return 'it is a count, so it takes a plain number';
   if (!own) return 'it has no unit, so it takes a 0 to 1 position';
   if (own.family !== unit) return `it is in ${spec.unit}`;
   return { spec, divide: own.scale };
@@ -189,13 +205,14 @@ function numberText(v, digits) {
  * a turn in a device window can be put back into the code without changing how the code reads:
  *
  *   "-6db"   -> "-20.4db"   a value in units stays in that unit, in the quotes it had
- *   0.4      -> 0.9        a bare number stays a position (an index, for a choice or a switch)
+ *   0.4      -> 0.9        a bare number stays a position (an index, for a choice or a switch;
+ *                          the number itself, for a count)
  *   "sine"   -> "saw"      an option stays a name
  *   "c3"     -> "523hz"    a note on a control in hertz is written in hertz
  *
  * `to` is the control as it is now: `{ value }` in the control's own unit, `position` (0..1),
  * `unit` (the control's, e.g. "hz"), `options` and `label` (a choice's names, and the one it is
- * on), `index` (true for a choice or a switch), `decimals` (the readout's), `alt` (a second
+ * on), `index` (true for a choice, a switch or a count), `decimals` (the readout's), `alt` (a second
  * reading: `{ unit, min, max, decimals }` along the knob's travel). null where `written` is not one plain value -
  * a pattern, a signal, a variable - which the hand does not get to rewrite.
  */

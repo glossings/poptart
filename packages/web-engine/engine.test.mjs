@@ -160,8 +160,8 @@ test('a re-evaluation keeps a looper, and with it its loops', () => {
   engine.createTrack('t1');
   engine.loadEffect('t1', 'Looper', 1);
   const first = engine.tracks.get('t1').slots.get(1).built;
-  // A bare number is a position, as on every control: slot 3 of 1..8.
-  engine.setParam('t1', 1, 'Slot', 2 / 7, 0);
+  // A count takes the number itself: slot 3.
+  engine.setParam('t1', 1, 'Slot', 3, 0);
   engine.loadEffect('t1', 'Looper', 1);
   assert.equal(engine.tracks.get('t1').slots.get(1).built, first, 'the same looper should not be rebuilt');
   assert.equal(engine.tracks.get('t1').slots.get(1).values.slot, 3, 'nor its slot moved');

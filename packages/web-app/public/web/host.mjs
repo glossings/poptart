@@ -1033,10 +1033,11 @@ export function createHost({
         : panel.valueFromPosition(state.descriptor, found.id, body.position);
       // Kept for the header's capture (pattern-core's feedParamMove): a sweep or a switch, not a
       // choice, a file or a control a state never holds. In the units `.param()` takes: a
-      // position 0..1 for a sweep, the value itself for an open one.
+      // position 0..1 for a sweep, the value itself for a count.
+      const count = panel.isCount(found);
       if (!found.options && !found.takes && found.saved !== false) {
         const toggle = found.ui === 'toggle';
-        const swept = !toggle && !found.open;
+        const swept = !toggle && !count;
         patternCore.feedParamMove?.({
           deck: label.startsWith('b:') ? 'b' : 'a', trackId: label, slot, id: found.id, name: found.name,
           ...(swept
@@ -1051,10 +1052,10 @@ export function createHost({
       // states is stepped instead: gliding through an enum sweeps the ones in between.
       const stepped = !!(found.options || found.step || found.ui === 'toggle');
       // The engine takes what `.param()` takes: a position for a sweep, an index for a choice, the
-      // count itself for an open count.
+      // count itself for a count.
       const arg = found.options ? Math.round(value)
         : found.ui === 'toggle' ? (value >= 0.5 ? 1 : 0)
-          : found.open ? value : panel.normalize(found, value);
+          : count ? value : panel.normalize(found, value);
       // The hand's value stays rather than the code's being polled back over it; the editor writes
       // it into the code's `.param()`, and the next evaluation plays that.
       if (found.saved !== false) evaluator.schedulers?.get(label)?.takeParamByHand?.(slot, [found.id, found.name]);

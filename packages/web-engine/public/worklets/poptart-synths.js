@@ -23,8 +23,9 @@
 // MEANS: `min`, `max` and `curve` turn it into the real number the DSP wants and the readout prints
 // (a cutoff sweeps by ratio, a semitone knob lands on whole steps), and `unit` labels it. The two
 // exceptions are the controls that are not a sweep at all: an enum takes its option's label (or an
-// index), and a toggle takes 0 or 1. See argToValue() and valueToArg(), which are the two
-// directions of that rule and the only place it is written.
+// index), a toggle takes 0 or 1, and a count takes the number itself (see isCount). See
+// argToValue() and valueToArg(), which are the two directions of that rule and the only place it
+// is written.
 //
 // The descriptor is also the auto-UI. `ui` says which widget the parameter wants, `group` says
 // which panel section it sits in, `unit` labels the readout, and `options` labels an enum's
@@ -745,11 +746,25 @@ function isToggle(param) {
 }
 
 /**
+ * Whether a control is a COUNT - a slot, a number of partials, of stages, of voices, an octave -
+ * whose `.param()` number is the value itself rather than a 0..1 position: an open count, or any
+ * control stepped in whole numbers with no unit that is not a list or a switch. `.param("Slot",
+ * 3)` is slot 3, as `.euclid(3, 8)` is three hits. A control with a unit, or one that moves in
+ * fractions, is a sweep, and takes a position.
+ */
+function isCount(param) {
+  if (!param || param.options || isToggle(param)) return false;
+  if (param.open) return true;
+  return !param.unit && Number.isInteger(param.step) && param.step >= 1;
+}
+
+/**
  * What a `.param()` argument means, as the parameter's real value - or null for one it cannot
  * take, which the caller turns into the warning userland sees.
  *
  *   - an enum takes its option's label, spelled any way, or a whole-number index;
  *   - a toggle takes 0 or 1 (anything from a half up is on);
+ *   - a count takes the number itself, clamped to its range (see isCount);
  *   - everything else takes a 0..1 position on its curve.
  *
  * A parameter that takes a sample is not resolved here: a string that is not one of its labels
@@ -772,6 +787,7 @@ function argToValue(param, arg) {
   if (!Number.isFinite(n)) return null;
   if (isToggle(param)) return n >= 0.5 ? 1 : 0;
   if (param.open) return openCount(param, n);
+  if (isCount(param)) return clampParam(param, n);
   return denormalize(param, n);
 }
 
@@ -796,7 +812,7 @@ function valueToArg(param, value) {
   const v = clampParam(param, value);
   if (param.options) return JSON.stringify(param.options[Math.round(v)] ?? String(Math.round(v)));
   if (isToggle(param)) return v >= 0.5 ? '1' : '0';
-  if (param.open) return trimNumber(v);
+  if (isCount(param)) return trimNumber(v);
   return trimNumber(normalize(param, v));
 }
 

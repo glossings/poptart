@@ -72,6 +72,15 @@ test('a bare position is rewritten as a position', () => {
   assert.deepEqual(e.undo, ['+param'], 'one origin, so a drag merges into one undo step');
 });
 
+test('a count is rewritten as the count, not a position', () => {
+  const SLOT = { id: 'slot', name: 'Slot', widget: 'knob', unit: '', count: true, decimals: 0, options: null, value: 1, position: 0 };
+  const e = editor('loop: s("hh*8").fx("Looper").param("Slot", 1)\n');
+  e.specs.set('slot', SLOT);
+  e.lib.writeWindowParam('loop', 1, answer(SLOT, 3, 2 / 7, '3'));
+  assert.equal(e.text(), 'loop: s("hh*8").fx("Looper").param("Slot", 3)\n');
+  assert.equal(e.lib.setByCodeOnly('loop', 1, { ...SLOT, value: 3, position: 2 / 7 }), false, 'a turn there is written back');
+});
+
 test('a value in units stays in its unit, and its spelling', () => {
   const e = editor('add: n("0 3").synth("Additive").param("Tilt", "-6db").param("Stretch", 0.55)\n');
   e.specs.set('tilt', TILT);

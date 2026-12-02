@@ -37,7 +37,7 @@ import { playsPads, withPadsNow, padPlayed } from './pads.mjs';
 import { probedRows, withRowProbe, rowStep } from './row-probe.mjs';
 import { stepLocs } from './mini.mjs';
 import { routePlan, routeLatencies, routeControlDefault, routeItems } from './route.mjs';
-import { deviceParamSpec, unitConversion, unitPosition, unitTree, noteHz, midiHz, midiHzTree, takesHz } from './units.mjs';
+import { deviceParamSpec, isCountSpec, unitConversion, unitPosition, unitTree, noteHz, midiHz, midiHzTree, takesHz } from './units.mjs';
 import { plainText } from './eval-errors.mjs';
 import { ENV_DEFAULTS } from './envctl.mjs';
 
@@ -1128,6 +1128,10 @@ export class Scheduler {
     const spec = deviceParamSpec(typeof device === 'string' ? device : null, c.name);
     if (!spec) return null; // a plugin: a mapping file is what gives its numbers units
     if (!unit) {
+      // A count's number is the count (see units.mjs's isCountSpec): the engine reads a value sent
+      // to it as one, and anything the engine runs - a modulator, an expression - is converted to
+      // the position it drives the control at, as a value in units is.
+      if (isCountSpec(spec)) return { spec, divide: 1, count: true };
       // A note on a control in hertz is that note's frequency.
       return takesHz(spec) ? { spec, divide: 1, notes: true } : null;
     }
@@ -1166,7 +1170,7 @@ export class Scheduler {
             return hz == null ? v : unitPosition(conv, hz);
           }) };
         }
-      } else if (conv) {
+      } else if (conv && !conv.count) {
         c = { ...raw, sig: raw.sig.mapValue((v) => unitPosition(conv, v)) };
       }
       const converts = conv && (!conv.notes || midi);

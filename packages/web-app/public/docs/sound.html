@@ -377,7 +377,8 @@ ruin: note("&lt;d2 a1&gt;").slow(8).synth("Drone").preset("ruin").param("Shimmer
           range (Cutoff runs 20 Hz to 20 kHz, so 0.5 is about 630 Hz). A list control takes its option's
           name (<code>"ladder"</code>, or <code>"'Saw Sub'"</code> for a name with a space in it) or
           index; a switch takes 0 or 1. So an LFO or a macro drives any
-          control as it is.
+          control as it is. A count (Slot, Partials, Stages, Voices) takes its number:
+          <code>.param("Slot", 3)</code> is slot 3, and an LFO on one needs a <code>.range()</code>.
         </p>
         <p>
           A value written with a unit is in the control's own units: <code>"3x"</code>, <code>"800hz"</code>,

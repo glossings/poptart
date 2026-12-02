@@ -7700,7 +7700,8 @@ function codeParamCall(trackLabel, slot, { id, name }) {
 
 /** A device control as restateParamArg reads it: an answer from the host, and what the control is. */
 function restateTarget(res, spec) {
-  const index = !!spec?.options || spec?.widget === 'toggle';
+  // A count is written as the number itself, as a choice is written as its index.
+  const index = !!spec?.options || spec?.widget === 'toggle' || !!spec?.count;
   let label = null;
   if (spec?.options) {
     try { label = JSON.parse(res.arg); } catch { label = spec.options[Math.round(res.value)] ?? null; }
@@ -7790,11 +7791,13 @@ function deviceControlItems(trackLabel, slot, widget) {
   const range = { min: widget.min, max: widget.max, step: widget.step ?? null, curve: widget.curve ?? 'lin', curveExp: null };
   const now = formatInRange(widget.value, range);
   // Bare numbers in a .param() are positions on the control's range: the envelope rises from
-  // where the control is set now to the top of it.
+  // where the control is set now to the top of it. A count's numbers are counts, so its envelope
+  // and LFO say the range in them.
   const from = Math.round((widget.position ?? 0) * 100) / 100;
+  const envText = widget.count ? `env({ min: ${now}, max: ${widget.max} })` : from > 0 && from < 1 ? `env({ min: ${from} })` : 'env()';
   return [
-    ['envelope', put(from > 0 && from < 1 ? `env({ min: ${from} })` : 'env()', 'env'), 'every note sweeps it, from where it is now to the top'],
-    ['LFO', put('lfo()', 'lfo'), 'a drawn shape moves it over its whole range'],
+    ['envelope', put(envText, 'env'), 'every note sweeps it, from where it is now to the top'],
+    ['LFO', put(widget.count ? `lfo().range(${widget.min}, ${widget.max})` : 'lfo()', 'lfo'), 'a drawn shape moves it over its whole range'],
     '-',
     ['knob', put(controlCallText('knob', now, range)), 'a knob drawn in the code, over its range'],
     ['slider', put(controlCallText('slider', now, range)), 'a slider drawn in the code, over its range'],

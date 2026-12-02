@@ -22,7 +22,7 @@ import { fileURLToPath } from 'node:url';
 import * as patternCore from '@poptart/pattern-core';
 import { FakeAudioContext, fakeWorkletFor } from '../web-engine/fake-context.mjs';
 import { catalog } from '../web-engine/src/catalog.mjs';
-import { clampParam, findParam, formatValue, normalize } from '../web-engine/src/descriptor.mjs';
+import { clampParam, findParam, formatValue, isCount, normalize } from '../web-engine/src/descriptor.mjs';
 import { buildPanel, paramArgFor, valueFromPosition } from '../web-engine/src/panel.mjs';
 import { figuresFor } from '../web-engine/src/figures.mjs';
 import { sharedBuiltInTables } from '../web-engine/src/dsp/tables.mjs';
@@ -84,7 +84,7 @@ function makeHost({ builtIn = [], library = { packs: [], problems: [], urlFor: c
   const storage = createStorage(store, { meta, blobs });
   const host = createHost({
     patternCore, engine, transport, evaluator, storage, samples, catalog,
-    panel: { buildPanel, valueFromPosition, paramArgFor, formatValue, clampParam, normalize, findParam, figuresFor },
+    panel: { buildPanel, valueFromPosition, paramArgFor, formatValue, clampParam, normalize, isCount, findParam, figuresFor },
     tables: sharedBuiltInTables,
     builtIn,
     builtInUrl: (id, file) => `/web-engine/packs/${id}/${file}`,
@@ -318,6 +318,20 @@ test('a number box on an open count sets the count itself, not a position along 
   const res = await rig.host.call('POST', '/api/deviceParam', { trackId: 'lead', slot: 1, id: 'bands', value: 17 });
   assert.equal(res.value, 17);
   assert.equal(rig.engine.deviceState(rig.evaluator.trackIds.get('lead'), 1).values.bands, 17);
+  shutdown(rig);
+});
+
+test('a count turned in its window sets the count and is written as the count', async () => {
+  const rig = makeHost();
+  await rig.host.call('POST', '/api/evaluate', { code: 'lead: n("0 2").synth("Wavetable").fx("Looper").param("Slot", 2)', start: true });
+  const tid = rig.evaluator.trackIds.get('lead');
+  rig.ctx.advance(0.05);
+  for (const s of rig.evaluator.schedulers.values()) s._tick();
+  assert.equal(rig.engine.deviceState(tid, 1).values.slot, 2, 'the code\'s 2 is slot 2');
+  const res = await rig.host.call('POST', '/api/deviceParam', { trackId: 'lead', slot: 1, id: 'slot', position: 2 / 7 });
+  assert.equal(res.value, 3);
+  assert.equal(res.arg, '3', 'written as the count, which is what .param() takes');
+  assert.equal(rig.engine.deviceState(tid, 1).values.slot, 3);
   shutdown(rig);
 });
 

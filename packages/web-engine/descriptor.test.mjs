@@ -9,6 +9,7 @@ import {
   denormalize,
   findParam,
   formatValue,
+  isCount,
   isToggle,
   migrateState,
   normalize,
@@ -255,23 +256,26 @@ test('a readout prints enough digits to see a change, with the unit', () => {
   assert.equal(formatValue(voices, 8), '8');
 });
 
-test('a param() argument is a position, a label or a switch, and comes back the same way', () => {
+test('a param() argument is a position, a label, a switch or a count, and comes back the same way', () => {
   const d = defineDevice(minimal({
     params: [
       { id: 'freq', name: 'Freq', min: 20, max: 20000, default: 1000, curve: 'exp', unit: 'Hz' },
-      { id: 'semi', name: 'Semi', min: -24, max: 24, default: 0, step: 1, ui: 'number' },
+      { id: 'semi', name: 'Semi', min: -24, max: 24, default: 0, step: 1, ui: 'number', unit: 'st' },
       { id: 'mode', name: 'Mode', default: 0, options: ['soft', 'hard', 'fold'] },
       { id: 'on', name: 'On', min: 0, max: 1, default: 0, ui: 'toggle' },
       { id: 'table', name: 'Table', default: 0, options: ['Basic'], takes: 'sample' },
       { id: 'voices', name: 'Voices', min: 1, open: true, uiMax: 128, legacyMax: 16, default: 8, step: 1, ui: 'number' },
+      { id: 'slot', name: 'Slot', min: 1, max: 8, default: 1, step: 1 },
+      { id: 'stages', name: 'Stages', min: 2, max: 12, default: 6, step: 2, ui: 'number' },
+      { id: 'curve', name: 'Curve', min: -8, max: 8, default: 0, step: 0.5, ui: 'number' },
     ],
   }));
-  const [freq, semi, mode, on, table, voices] = d.params;
+  const [freq, semi, mode, on, table, voices, slot, stages, curve] = d.params;
   // A sweep takes a position on its own curve.
   assert.ok(Math.abs(argToValue(freq, 0.5) - Math.sqrt(20 * 20000)) < 1e-6);
   assert.equal(argToValue(freq, 2), 20000, 'past the end is the end');
   assert.equal(valueToArg(freq, Math.sqrt(20 * 20000)), '0.5');
-  // A stepped one lands on its steps.
+  // A stepped one with a unit is a sweep, and lands on its steps.
   assert.equal(argToValue(semi, 0.5), 0);
   assert.equal(argToValue(semi, 0.75), 12);
   assert.equal(valueToArg(semi, 12), '0.75');
@@ -304,6 +308,21 @@ test('a param() argument is a position, a label or a switch, and comes back the 
   assert.equal(argToValue(voices, 0.4667), 8);
   assert.equal(argToValue(voices, 0.5), 9);
   assert.equal(argToValue(voices, 0.0667), 2);
+  // A count with a top is the count too, clamped to its range and written back as it is.
+  assert.equal(isCount(slot), true);
+  assert.equal(argToValue(slot, 3), 3);
+  assert.equal(argToValue(slot, '3'), 3);
+  assert.equal(argToValue(slot, 3.4), 3, 'on its steps');
+  assert.equal(argToValue(slot, 20), 8, 'no more than its top');
+  assert.equal(argToValue(slot, 0.2857), 1, 'a fraction is no position here');
+  assert.equal(valueToArg(slot, 3), '3');
+  assert.equal(argToValue(stages, 8), 8);
+  assert.equal(argToValue(stages, 0), 2, 'no fewer than its bottom');
+  assert.equal(valueToArg(stages, 8), '8');
+  // A switch, a list, a control with a unit and one stepped in fractions are not counts.
+  for (const p of [freq, semi, mode, on, table, curve]) assert.equal(isCount(p), false, p.name);
+  assert.equal(isCount(voices), true);
+  assert.equal(argToValue(curve, 0.75), 4, 'a half-stepped control is a sweep');
 });
 
 test('a descriptor can lay its panel out, and a sample-taking enum reserves room past its list', () => {

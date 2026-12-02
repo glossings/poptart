@@ -7192,11 +7192,11 @@ function widgetsOf(panel) {
  */
 // A sweep or a switch moved in a device window, kept for the header's capture (pattern-core's
 // feedParamMove): a choice, a file and a control a state never holds are not movements.
-// In the units `.param()` takes: a position 0..1 for a sweep, the value itself for an open one.
-function notePanelMove(trackLabel, slot, param, value, position) {
+// In the units `.param()` takes: a position 0..1 for a sweep, the value itself for a count.
+function notePanelMove(trackLabel, slot, param, value, position, count) {
   if (param.options || param.takes || param.saved === false) return;
   const toggle = param.ui === 'toggle';
-  const swept = !toggle && !param.open;
+  const swept = !toggle && !count;
   patternCore.feedParamMove({
     deck: deckOfKey(trackLabel), trackId: trackLabel, slot, id: param.id, name: param.name,
     ...(swept
@@ -7298,13 +7298,14 @@ async function setDeviceParam(body) {
   const value = body.position === undefined
     ? kit.descriptor.clampParam(found, Number(body.value))
     : kit.panel.valueFromPosition(descriptor, found.id, body.position);
-  notePanelMove(trackLabel, slot, found, value, kit.descriptor.normalize(found, value));
+  const count = kit.descriptor.isCount(found);
+  notePanelMove(trackLabel, slot, found, value, kit.descriptor.normalize(found, value), count);
   // The engine takes what `.param()` takes: a position for a sweep, an index for a choice, the
-  // count itself for an open count.
+  // count itself for a count.
   const arg = found.options
     ? Math.round(value)
     : found.ui === 'toggle' ? (value >= 0.5 ? 1 : 0)
-      : found.open ? value : kit.descriptor.normalize(found, value);
+      : count ? value : kit.descriptor.normalize(found, value);
   // The hand's value stays rather than the code's being polled back over it; the editor writes it
   // into the code's `.param()`, and the next evaluation plays that.
   if (found.saved !== false) schedulers.get(trackLabel)?.takeParamByHand(slot, [found.id, found.name]);

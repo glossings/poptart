@@ -8,7 +8,7 @@
 // The layout rule is the descriptor's own `group` field, in declaration order, and its `panel`
 // hint says which sections sit beside one another. Nothing here invents sections.
 
-import { argToValue, clampParam, decimalsFor, formatValue, isToggle, normalize, paramGroups, valueToArg, widestText } from './descriptor.mjs';
+import { argToValue, clampParam, decimalsFor, formatValue, isCount, isToggle, normalize, paramGroups, valueToArg, widestText } from './descriptor.mjs';
 import { buildFigures, subsumedParams } from './figures.mjs';
 
 /** How wide a device window is when its descriptor does not say. */
@@ -89,6 +89,9 @@ export function buildPanel(descriptor, values = {}, modulated = new Map(), opts 
         // A second reading of the knob, which the editor writes values in that unit back with.
         alt: p.alt ? { unit: p.alt.unit, min: p.alt.min, max: p.alt.max, decimals: decimalsFor({ decimals: null, step: null, min: p.alt.min, max: p.alt.max }) } : null,
         unit: p.unit,
+        // A count's `.param()` number is the value itself (see descriptor.mjs's isCount), which is
+        // how a turn here is written back.
+        count: isCount(p),
         min: p.min,
         max: p.max,
         step: p.step,
@@ -206,8 +209,8 @@ export function valueFromPosition(descriptor, paramId, position) {
 
 /**
  * How a value is written in code: the second argument of the `.param()` call - a position for a
- * sweep, a label for an enum, 0 or 1 for a switch. A loaded sample keeps the name it was loaded
- * by, so the call that comes back is the one that loads it again.
+ * sweep, a label for an enum, 0 or 1 for a switch, the number itself for a count. A loaded sample
+ * keeps the name it was loaded by, so the call that comes back is the one that loads it again.
  *
  * Separate from the call around it because the editor has its own writer, which overwrites the
  * argument of a call that is already there rather than appending a second one - so it needs the

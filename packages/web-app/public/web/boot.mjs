@@ -525,6 +525,7 @@ export async function boot({
       formatValue: webEngine.formatValue,
       clampParam: webEngine.clampParam,
       normalize: webEngine.normalize,
+      isCount: webEngine.isCount,
       findParam: webEngine.findParam,
       // The pictures. `figuresFor` is the one a drag uses: it recomputes only the figures the
       // parameter that moved appears in, so turning a cutoff does not rebuild a wavetable stack.

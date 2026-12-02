@@ -22,6 +22,7 @@ export {
   denormalize,
   findParam,
   formatValue,
+  isCount,
   isToggle,
   normalize,
   paramGroups,
