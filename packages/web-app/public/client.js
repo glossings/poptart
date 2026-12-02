@@ -3574,8 +3574,10 @@ function paramHints(cur, typed, textBefore, editor, target = null) {
   return hintResult(cur, typed, completions);
 }
 
-function pluginHints(cur, typed) {
-  const pool = knownPlugins.map((p) => ({ key: p.name, plugin: p }));
+// synth(" takes an instrument and fx(" an effect, so each lists only its own: a device by its
+// catalog kind, a plugin by what its scan says it is (both arrive here as isInstrument).
+function pluginHints(cur, typed, instruments) {
+  const pool = knownPlugins.filter((p) => !!p.isInstrument === instruments).map((p) => ({ key: p.name, plugin: p }));
   const completions = rankedMatches(pool, typed, 40).map((item) => ({
     text: item.plugin.name,
     displayText: `${item.plugin.name}  (${item.plugin.format}${item.plugin.isInstrument ? ', instrument' : ''})`,
@@ -4015,6 +4017,16 @@ function bareWordHints(cur, typed, editor) {
   return result;
 }
 
+// Preset names for .preset(": this buffer's and the library's, narrowed to the plugin of the device
+// the call aims at (the last one before it in the chain) when that is known.
+function presetNameHints(cur, typed, at, editor) {
+  const token = typed.match(/[^\s<>[\]{}(),*!?~@|:/"'`.]*$/)[0];
+  const code = editor.getValue();
+  const plugin = presetTargetAt(code, at)?.plugin || null;
+  const pool = [...new Set(presetDefs.allIds(plugin, code).map((r) => r.id))].map((id) => ({ key: id }));
+  return hintResult(cur, token, rankedMatches(pool, token, 40).map((item) => ({ text: item.key })));
+}
+
 // CodeMirror hands the hint source the editor asking for completions, so every branch below
 // reads (and completes into) whichever pane has focus - the main buffer or deck B's.
 function poptartHint(editor) {
@@ -4030,8 +4042,8 @@ function poptartHint(editor) {
 
   // Inside the name string of synth(" or .fx(" → scanned plugin names. \b instead of a literal
   // dot: chains can *start* with synth(...), so the call isn't always in method position.
-  m = before.match(/\b(?:synth|fx)\s*\(\s*["']([^"']*)$/);
-  if (m) return pluginHints(cur, m[1]);
+  m = before.match(/\b(synth|fx)\s*\(\s*["']([^"']*)$/);
+  if (m) return pluginHints(cur, m[2], m[1] === 'synth');
 
   // Inside the keys string of .scale(name, " / .sc(octave, " / .sc(" → steps or nearest.
   m = before.match(/\.(?:scale\s*\(\s*(["'])[^"']*\1\s*,|sc\s*\(\s*[^,()"']*,|sc\s*\()\s*["']([^"']*)$/);
@@ -4040,6 +4052,11 @@ function poptartHint(editor) {
   // Inside the name string of setscale(" or .scale(" → roots, then modes and tunings.
   m = before.match(/(?<![\w$])\.?(?:setscale|scale)\s*\(\s*["']([^"']*)$/);
   if (m) return scaleNameHints(cur, m[1]);
+
+  // Inside the name string of .preset(" → the presets the device before it can load. The string is
+  // mini notation (`.preset("<init growl>")`), so only the word under the cursor is completed.
+  m = before.match(/\.\s*preset\s*\(\s*["']([^"']*)$/);
+  if (m) return presetNameHints(cur, m[1], before.length, editor);
 
   // Inside the preset string of character(" → its presets.
   m = before.match(/(?<![\w$.])character\s*\(\s*["']([^"']*)$/);
@@ -4323,6 +4340,21 @@ function attachEditorWiring(editor) {
     if (ed.state.completionActive) return;
     const typedChar = change.text[change.text.length - 1].slice(-1);
     if (/[\w"'( ]/.test(typedChar)) showPoptartHint(ed);
+  });
+  // The caret just inside an empty string - the opening quote typed (auto-close puts the pair in
+  // itself, so inputRead never sees it), the caret moved there, or the string backspaced empty -
+  // asks for the list straight away: a string that completes lists everything it takes, any other
+  // gets an empty list and so no popup. A session already listing for this very spot keeps going.
+  editor.on('cursorActivity', (ed) => {
+    if (!ed.hasFocus() || ed.somethingSelected() || ed.listSelections().length > 1) return;
+    const cur = ed.getCursor();
+    const line = ed.getLine(cur.line);
+    const quote = line.charAt(cur.ch - 1);
+    if ((quote !== '"' && quote !== "'") || line.charAt(cur.ch) !== quote) return;
+    const active = ed.state.completionActive;
+    const from = active?.data?.from;
+    if (active?.widget && from && from.line === cur.line && from.ch === cur.ch) return;
+    showPoptartHint(ed);
   });
   // Backstop for show-hint's asymmetry: a completion session that already lost its popup closes
   // without signalling its result, so hang the panel's last word on the editor-level event.
