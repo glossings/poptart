@@ -4951,7 +4951,9 @@ function setscale(name) {
 const TUNINGS_DIR = process.env.POPTART_TUNINGS_DIR || path.join(poptartHome(), 'tunings');
 const tuningFiles = new Map(); // name as written -> { file, mtimeMs }
 function registerBufferTunings(code) {
-  const names = new Set(String(code).match(/[^\s"'`:]+\.scl\b/gi) ?? []);
+  // The lookbehind starts a match only at the beginning of a token: without it every position of a
+  // long token (a preset blob) restarts the scan, which takes quadratic time.
+  const names = new Set(String(code).match(/(?<![^\s"'`:])[^\s"'`:]+\.scl\b/gi) ?? []);
   for (const name of names) {
     const file = name.startsWith('~/') ? path.join(os.homedir(), name.slice(2))
       : path.isAbsolute(name) ? name : path.join(TUNINGS_DIR, name);
