@@ -190,6 +190,23 @@ function defineParam(deviceId, spec, seen) {
   if (!isFiniteNumber(min) || !isFiniteNumber(max)) fail(deviceId, `param "${id}" needs numeric min and max`);
   if (!(max > min)) fail(deviceId, `param "${id}": max must be above min`);
 
+  // Values past the knob's nominal ends: `beyond: { min, max }` (either or both) lets a linear
+  // control go further than `min` and `max` without moving what a position between them means.
+  // A position is still `min` at 0 and `max` at 1, as it always was - so a `.param()` number, a
+  // knob() or slider() in the code, a MIDI mapping and a saved song keep their meaning - and runs
+  // on past them, a position below 0 down to `beyond.min` and one above 1 up to `beyond.max`. The
+  // device window's own knob sweeps the whole of it.
+  let beyond = null;
+  if (spec.beyond !== undefined) {
+    const b = spec.beyond ?? {};
+    const lo = b.min ?? spec.min;
+    const hi = b.max ?? spec.max;
+    if (options || open || curve !== 'lin' || !isFiniteNumber(lo) || !isFiniteNumber(hi) || lo > spec.min || hi < spec.max || (lo === spec.min && hi === spec.max)) {
+      fail(deviceId, `param "${id}": beyond takes a min below the min or a max above the max, on a linear control`);
+    }
+    beyond = Object.freeze({ min: lo, max: hi });
+  }
+
   const def = spec.default;
   if (!isFiniteNumber(def)) fail(deviceId, `param "${id}" needs a numeric default`);
   if (def < min || (!open && def > max)) fail(deviceId, `param "${id}": default ${def} is outside ${min}..${max}`);
@@ -274,6 +291,13 @@ function defineParam(deviceId, spec, seen) {
   if (typeof follow !== 'boolean') fail(deviceId, `param "${id}": follow is true or false`);
   if (follow && takes !== 'shape') fail(deviceId, `param "${id}": only a control that takes a curve can follow the note`);
 
+  // Whether a control in seconds also takes a division of the beat written like the sync options
+  // ("3/16", "1/8T", "1/4."): the scheduler turns it into seconds at the tempo, and follows the
+  // tempo as it moves (pattern-core's units.mjs).
+  const beats = spec.beats ?? false;
+  if (typeof beats !== 'boolean') fail(deviceId, `param "${id}": beats is true or false`);
+  if (beats && (options || !['s', 'ms'].includes(unit))) fail(deviceId, `param "${id}": only a control in seconds takes beats`);
+
   if (seen.has(normalizeKey(id))) fail(deviceId, `duplicate param id "${id}"`);
   if (seen.has(normalizeKey(name))) fail(deviceId, `param name "${name}" collides with another param's id or name`);
   seen.add(normalizeKey(id));
@@ -305,6 +329,8 @@ function defineParam(deviceId, spec, seen) {
     saved,
     latch,
     follow,
+    beats,
+    beyond,
     group: String(spec.group ?? '').trim() || null,
     description: String(spec.description ?? '').trim() || null,
   });
@@ -670,9 +696,23 @@ function clampParam(param, value) {
   let v = Number(value);
   if (!Number.isFinite(v)) return param.default;
   if (param.step) v = Math.round(v / param.step) * param.step;
-  if (v < param.min) return param.min;
-  if (v > param.max && !param.open) return param.max;
+  const lo = param.beyond ? param.beyond.min : param.min;
+  const hi = param.beyond ? param.beyond.max : param.max;
+  if (v < lo) return lo;
+  if (v > hi && !param.open) return hi;
   return v;
+}
+
+/**
+ * How far a control's position runs: 0 to 1, or past either end for a control that goes beyond
+ * its nominal range (`beyond`), or with no top for an open one.
+ */
+function positionBounds(param) {
+  if (param.beyond) {
+    const span = param.max - param.min;
+    return [(param.beyond.min - param.min) / span, (param.beyond.max - param.min) / span];
+  }
+  return [0, param.open ? Infinity : 1];
 }
 
 /**
@@ -686,8 +726,10 @@ function clampParam(param, value) {
  * reads. The knob and the readout go through the same function, so the three can never disagree.
  */
 function denormalize(param, position) {
-  // An open control's position runs past 1 for a value past the knob's reach (see defineParam).
-  const t = Math.min(param.open ? Infinity : 1, Math.max(0, Number(position) || 0));
+  // An open control's position runs past 1 for a value past the knob's reach, and one that goes
+  // beyond its range past either end (see defineParam).
+  const [lo, hi] = positionBounds(param);
+  const t = Math.min(hi, Math.max(lo, Number(position) || 0));
   let v;
   if (param.curve === 'exp') {
     v = param.min * Math.pow(param.max / param.min, t);
@@ -716,7 +758,8 @@ function normalize(param, value) {
   } else {
     t = (v - param.min) / (param.max - param.min);
   }
-  return Math.min(param.open ? Infinity : 1, Math.max(0, t));
+  const [lo, hi] = positionBounds(param);
+  return Math.min(hi, Math.max(lo, t));
 }
 
 /**
@@ -927,8 +970,9 @@ function widestText(param, extras = null) {
     return Math.max(0, ...labels.filter((s) => typeof s === 'string').map((s) => s.length));
   }
   if (param.ui === 'toggle') return 3;
-  const hi = param.open ? param.max * 10 : param.max;
-  let widest = fixed(param.min, hi, decimalsFor(param), param.unit);
+  // A control that goes beyond its range keeps room for the far ends too.
+  const hi = param.open ? param.max * 10 : (param.beyond?.max ?? param.max);
+  let widest = fixed(param.beyond?.min ?? param.min, hi, decimalsFor(param), param.unit);
   const alt = param.alt;
   if (alt) widest = Math.max(widest, fixed(alt.min, alt.max, decimalsFor({ decimals: null, step: null, min: alt.min, max: alt.max }), alt.unit));
   return widest;
@@ -1932,6 +1976,17 @@ const COMB_MAX_SEC = 0.05;
 const ALLPASS_STAGES = 4;
 
 /**
+ * Below zero the resonance is ANTI-resonance: the response at the cutoff dips into a notch,
+ * deeper toward -1. On the classical shapes, the peak and the circuit models the filter runs as
+ * it does at zero and a notch at the cutoff follows it - a bandpass taken back out of the signal,
+ * by as much as the resonance is below zero, of this width (on the core's resonance scale: a Q of
+ * about one). On the comb and the allpass, the copy they sum with the signal turns over instead,
+ * so the cutoff (and each of the comb's teeth) goes from a peak through flat to a notch. The notch
+ * and the formant bank have no anti-resonance: below zero they are as they are at zero.
+ */
+const DIP_RESONANCE = 0.5;
+
+/**
  * Every filter response behind one interface, so a device switching mode does not switch code.
  *
  * The four classical shapes and their slopes come off a state-variable core; the circuit models
@@ -1960,6 +2015,12 @@ class MultiFilter {
     // Three bandpasses for the formant mode, and the mix that picks the vowel.
     this.formant = [new Svf(sampleRate), new Svf(sampleRate), new Svf(sampleRate)];
     this.formantGain = new Float64Array(3);
+    // Anti-resonance (see DIP_RESONANCE): the notch's bandpass and how deep it goes, and the sign
+    // the comb's and the allpass's copies are summed with.
+    this.dip = new Svf(sampleRate);
+    this.dipDepth = 0;
+    this.combMix = 1;
+    this.apMix = 1;
   }
 
   reset() {
@@ -1971,6 +2032,7 @@ class MultiFilter {
     this.combAt = 0;
     for (const a of this.allpass) a.reset();
     for (const f of this.formant) f.reset();
+    this.dip.reset();
   }
 
   set drive(value) { this.analog.setDrive(value); }
@@ -1980,6 +2042,16 @@ class MultiFilter {
 
   /** Tunes whichever structure the mode uses. Cheap for the ones it does not. */
   setCutoff(hz, resonance, mode) {
+    // Below zero, the filter as it is at zero with an anti-resonance (see DIP_RESONANCE).
+    const anti = resonance < 0 ? Math.min(1, -resonance) : 0;
+    if (anti > 0) resonance = 0;
+    const nyquist = this.sampleRate * 0.5;
+    const f = Math.min(nyquist * 0.49, Math.max(MIN_CUTOFF_HZ, hz));
+    const turns = mode === MODE.comb || mode === MODE.allpass;
+    const dips = !turns && mode !== MODE.notch && mode !== MODE.formant;
+    this._setDip(dips ? anti : 0, f);
+    this.combMix = 1 - 2 * (turns ? anti : 0);
+    this.apMix = this.combMix;
     // The circuit models run oversampled, so they take their own ceiling rather than this one.
     const model = ANALOG_OF_MODE[mode] ?? -1;
     if (model >= 0) {
@@ -1988,8 +2060,6 @@ class MultiFilter {
       this.analog.setResonance(resonance);
       return;
     }
-    const nyquist = this.sampleRate * 0.5;
-    const f = Math.min(nyquist * 0.49, Math.max(MIN_CUTOFF_HZ, hz));
     switch (mode) {
       case MODE['lowpass 6']:
       case MODE['highpass 6']:
@@ -2046,8 +2116,22 @@ class MultiFilter {
     }
   }
 
+  /** The anti-resonance's notch: `depth` 0..1 at `hz`. Starts from rest whenever it comes in. */
+  _setDip(depth, hz) {
+    if (depth > 0) {
+      if (this.dipDepth === 0) this.dip.reset();
+      this.dip.setCutoff(hz, DIP_RESONANCE);
+    }
+    this.dipDepth = depth;
+  }
+
   /** Takes another's tuning, for the other channel of a stereo pair. */
   follow(other) {
+    if (other.dipDepth > 0 && this.dipDepth === 0) this.dip.reset();
+    this.dip.follow(other.dip);
+    this.dipDepth = other.dipDepth;
+    this.combMix = other.combMix;
+    this.apMix = other.apMix;
     this.svf[0].follow(other.svf[0]);
     this.svf[1].follow(other.svf[1]);
     this.analog.follow(other.analog);
@@ -2075,6 +2159,13 @@ class MultiFilter {
   }
 
   next(x, mode) {
+    const y = this._next(x, mode);
+    if (this.dipDepth === 0) return y;
+    // The anti-resonance's notch: the normalized band at the cutoff taken back out.
+    return y - this.dip.next(y, 2) * this.dip.k * this.dipDepth;
+  }
+
+  _next(x, mode) {
     if ((ANALOG_OF_MODE[mode] ?? -1) >= 0) return this.analog.process(x);
     switch (mode) {
       case MODE['lowpass 6']:
@@ -2103,14 +2194,14 @@ class MultiFilter {
         this.comb[this.combAt] = Number.isFinite(write) ? write : 0;
         this.combAt = (this.combAt + 1) % this.comb.length;
         // Summed rather than replaced: a comb is the sound of a signal against a copy of itself.
-        return (x + read) * 0.5;
+        return (x + read * this.combMix) * 0.5;
       }
       case MODE.allpass: {
         let y = x + this.apFb * (this.apGain ?? 0);
         for (const stage of this.allpass) y = stage.next(y);
         this.apFb = Number.isFinite(y) ? y : 0;
         // The phase-turned copy against the original, which is where the notches come from.
-        return (x + y) * 0.5;
+        return (x + y * this.apMix) * 0.5;
       }
       case MODE.formant: {
         let y = 0;
@@ -3115,6 +3206,12 @@ const FLOOR = 1e-20;
  */
 const MOD_DEPTH = 48;
 
+/**
+ * How long a freeze takes to close and to open again, in seconds. Held, the network keeps all it
+ * has: no feedback loss, no damping and no new input, the Householder matrix being lossless.
+ */
+const REVERB_FREEZE_SEC = 0.02;
+
 /** A delay line with a movable read point, sized once and never reallocated. */
 class DelayLine {
   constructor(maxSamples) {
@@ -3222,7 +3319,14 @@ class Reverb {
     this.modDepth = 0;
     this.lowCutState = 0;
     this.lowCutCoef = 0;
+    // A freeze: where it is going (0 or 1), how far it is held now, and how far it moves a sample.
+    this.freezeTo = 0;
+    this.hold = 0;
+    this.holdStep = 1 / (REVERB_FREEZE_SEC * sampleRate);
   }
+
+  /** Holds the tail as it is (on), or lets it decay again (off), crossing over in REVERB_FREEZE_SEC. */
+  setFreeze(on) { this.freezeTo = on ? 1 : 0; }
 
   reset() {
     for (const l of this.lines) l.reset();
@@ -3232,6 +3336,7 @@ class Reverb {
     this.damp.fill(0);
     this.preDelay.reset();
     this.lowCutState = 0;
+    this.hold = 0;
   }
 
   /**
@@ -3291,16 +3396,31 @@ class Reverb {
       this.modPhase += modRate;
       if (this.modPhase > Math.PI * 2) this.modPhase -= Math.PI * 2;
 
+      // Held, the loop gain goes to one, the damping opens and the input stops coming in.
+      if (this.hold !== this.freezeTo) {
+        this.hold = this.freezeTo > this.hold ? Math.min(1, this.hold + this.holdStep) : Math.max(0, this.hold - this.holdStep);
+      }
+      const hold = this.hold;
+      const gain = hold === 0 ? g : g + (1 - g) * hold;
+      const dampK = hold === 0 ? dampCoef : dampCoef + (1 - dampCoef) * hold;
+      const inGain = hold === 0 ? INPUT_GAIN : INPUT_GAIN * (1 - hold);
+
       // Read every line, damp it, and sum for the matrix.
       let sum = 0;
       for (let k = 0; k < 8; k++) {
         const wobble = this.modDepth > 0 ? this.modDepth * Math.sin(this.modPhase + k) : 0;
-        const want = lengths[k] * size + wobble;
+        let want = lengths[k] * size + wobble;
+        // Held, each length settles on a whole number of samples, so the lines are copied round
+        // rather than interpolated - which would take a little of the top on every pass.
+        if (hold > 0) {
+          const whole = Math.round(lengths[k] * size);
+          want = whole + (want - whole) * (1 - hold);
+        }
         const delay = Math.min(lines[k].mask - 2, Math.max(2, want));
-        let v = this.modDepth > 0 ? lines[k].readLinear(delay) : lines[k].read(Math.round(delay));
+        let v = this.modDepth > 0 || hold > 0 ? lines[k].readLinear(delay) : lines[k].read(Math.round(delay));
         // A one-pole in each loop: the tail loses its top as it goes round, which is what stops
         // an algorithmic reverb sounding like a metal pipe.
-        damp[k] += dampCoef * (v - damp[k]);
+        damp[k] += dampK * (v - damp[k]);
         v = damp[k];
         fb[k] = v;
         sum += v;
@@ -3308,9 +3428,9 @@ class Reverb {
       const share = (2 / 8) * sum;
 
       for (let k = 0; k < 8; k++) {
-        const routed = (fb[k] - share) * g;
+        const routed = (fb[k] - share) * gain;
         // The input goes in on alternate lines from each side, so the two channels stay apart.
-        lines[k].write(routed + (k % 2 === 0 ? l : r) * INPUT_GAIN + FLOOR);
+        lines[k].write(routed + (k % 2 === 0 ? l : r) * inGain + FLOOR);
       }
 
       // Two different sums for the two outputs, so the result is genuinely stereo.
@@ -3339,6 +3459,10 @@ class Reverb {
 // a 0..1 "amount". It is the one control people already have a feel for, it survives the size
 // control changing the network's delay lengths underneath it, and it is a physical unit like
 // every other time in poptart.
+//
+// Freeze holds the tail where it is: the network's loop gain goes to one, its damping opens and
+// the input stops coming in, so what is ringing rings on unchanged until it is let go, and then
+// decays as it would have. Both ways it crosses over in a few tens of milliseconds.
 
 
 /** Starting points for the preset menu: each the defaults with these controls changed. */
@@ -3369,6 +3493,8 @@ const REVERB = defineDevice({
     { id: 'predelay', name: 'Predelay', min: 0, max: 0.25, default: 0.01, unit: 's', group: 'Room' },
     { id: 'modulation', name: 'Modulation', min: 0, max: 1, default: 0.2, group: 'Room',
       description: 'Moves the delay lengths slowly, which breaks up the ringing a still network develops. Turned up, the tail takes on a slow chorus.' },
+    { id: 'freeze', name: 'Freeze', min: 0, max: 1, default: 0, ui: 'toggle', rate: 'k', group: 'Room',
+      description: 'Holds the tail as it is, for as long as it is on, and lets nothing new in. Let go, it decays.' },
     { id: 'damping', name: 'Damping', min: 200, max: 20000, default: 6000, unit: 'Hz', curve: 'exp', group: 'Tone',
       description: 'Where the tail starts losing its top as it decays. Lower is a softer room.' },
     { id: 'lowcut', name: 'Low Cut', min: 10, max: 2000, default: 120, unit: 'Hz', curve: 'exp', group: 'Tone' },
@@ -3430,6 +3556,7 @@ class ReverbProcessor {
       this.reverb.set(want);
       this.last = want;
     }
+    this.reverb.setFreeze(at(params.freeze, 0) >= 0.5);
 
     const inL = inputs[0] ?? this.silence;
     const inR = inputs[1] ?? inL;
@@ -3456,6 +3583,9 @@ class ReverbProcessor {
 // The cutoff and resonance are read PER SAMPLE when a signal moves them, which is what makes an
 // envelope on the cutoff a sweep rather than a staircase - the one thing a stock biquad node
 // cannot do, since it retunes at the block rate and was the reason to write this.
+//
+// Below zero the resonance is anti-resonance: the response at the cutoff dips into a notch,
+// deeper toward -1 (dsp/filters.mjs's DIP_RESONANCE says how each mode does it).
 
 
 /** Starting points for the preset menu: each the defaults with these controls changed. */
@@ -3469,6 +3599,7 @@ const FILTER_PRESETS = Object.freeze({
   combring: { mode: 11, cutoff: 220, resonance: 0.85, mix: 0.6 },
   vowel: { mode: 13, cutoff: 485, resonance: 0.8 },
   phasey: { mode: 12, cutoff: 800, resonance: 0.6, mix: 0.5 },
+  hollow: { cutoff: 1200, resonance: -0.85 },
 });
 
 const FILTER = defineDevice({
@@ -3483,7 +3614,8 @@ const FILTER = defineDevice({
     { id: 'mode', name: 'Mode', default: FILTER_MODES.indexOf('lowpass'), options: [...FILTER_MODES], rate: 'k',
       description: 'The numbered modes are slopes in decibels per octave. Comb tunes an echo to the cutoff, allpass is a fixed phaser, formant sweeps through five vowels. The rest are analog circuits. Ladder: the transistor four-pole, losing bass as the resonance rises and singing at the top. Diode: the diode four-pole of the classic bass line, rubbery, about 18 dB an octave, its peak moving with the resonance. Sallen: a two-pole whose clipped feedback screams. Statevar: a smooth two-pole that never quite sings, morphing through a notch. Cmos: a gritty, lopsided two-pole. Ota: a creamy four-pole that keeps its bass. Polar: a harsh two-pole whose integrators run out of slew. DiodePair: a two-pole of diode pairs with a squelchy peak.' },
     { id: 'cutoff', name: 'Cutoff', min: 20, max: 20000, default: 2000, unit: 'Hz', curve: 'exp' },
-    { id: 'resonance', name: 'Resonance', min: 0, max: 1, default: 0.2 },
+    { id: 'resonance', name: 'Resonance', min: 0, max: 1, beyond: { min: -1 }, default: 0.2,
+      description: 'How hard the filter rings at the cutoff. Below zero, down to -1, it dips there instead, into a notch at -1; the notch and formant modes go no lower than zero.' },
     { id: 'drive', name: 'Drive', min: 1, max: 8, default: 1, unit: 'x',
       active: { param: 'mode', is: [...DRIVEN_MODES] },
       description: 'Level into the circuit. Higher saturates its stages, and the resonance with them.' },
@@ -3800,7 +3932,23 @@ class ClockedLine {
 
   /** One sample into the line. */
   write(input) {
-    if (this.mode === 0) { this.line.write(input); return; }
+    this.line.write(this.encode(input));
+  }
+
+  /**
+   * One sample into a line being held (a delay's Freeze): `keep` is what the line already holds a
+   * whole loop back, written again untouched, and `hold` (0..1) how far the write has crossed
+   * over to it from `input`. Held all the way, the line is a loop that loses nothing - no filter,
+   * compander or rounding goes round it again - and its clock-side state waits where it was.
+   */
+  writeHeld(input, keep, hold) {
+    if (hold >= 1) { this.line.write(keep); return; }
+    this.line.write(this.encode(input) * (1 - hold) + keep * hold);
+  }
+
+  /** What `input` is stored as: the clean line's sample, a bucket's charge or a chip's word. */
+  encode(input) {
+    if (this.mode === 0) return input;
     const x = this.carried(input);
     if (this.mode === 1) {
       // The compressor listens to its own output, so its detector and the expander's hear the
@@ -3816,14 +3964,12 @@ class ClockedLine {
       // shape of a loud one without draining a quiet one pass after pass. The compressor lifts a
       // quiet signal into the curve, so without it no level would be left alone.
       const e = BBD_DRIVE * this.env;
-      const s = (softClip(c * BBD_DRIVE) / BBD_DRIVE) * (1 + BBD_MAKEUP * e * e);
-      this.line.write(s);
-    } else {
-      const f = this.fixedPre.next(x, 0);
-      this.phase += this.step;
-      if (this.phase >= 1) { this.phase -= 1; this.held = this.word(f); }
-      this.line.write(this.held);
+      return (softClip(c * BBD_DRIVE) / BBD_DRIVE) * (1 + BBD_MAKEUP * e * e);
     }
+    const f = this.fixedPre.next(x, 0);
+    this.phase += this.step;
+    if (this.phase >= 1) { this.phase -= 1; this.held = this.word(f); }
+    return this.held;
   }
 
   /**
@@ -3981,6 +4127,24 @@ function migrateSyncLists(ids) {
 // that much early, so they stay on the grid; a time shorter than the way round is held at it.
 // With no chain the device is the plain delay, sample for sample.
 //
+// The Time also takes a division of the beat written like the sync options ("3/16", "1/8T",
+// "1/4."): the scheduler turns it into seconds at the tempo and follows the tempo as it moves
+// (pattern-core's units.mjs), so a synced length can still be swept, wobbled and patterned with
+// the sync left on free.
+//
+// Feedback goes past one. There the loop grows on its own until it saturates: past one the
+// signal fed back is bent by a soft curve, more of it the further past one the Feedback is, which
+// rounds the repeats off into the soft clip the way tape compresses rather than letting them
+// square off against it. Up to one the loop is as it always was.
+//
+// The Low Cut is a highpass in the loop beside the Tone's lowpass, so the repeats thin out as
+// they go round. At the bottom of its range it is out of the loop altogether.
+//
+// Freeze holds what the loop has in it: the line is written with what it held a whole loop
+// back, untouched - no input, no Tone or Low Cut, no Feedback and no clip - so it loops for as
+// long as Freeze is on, and decays as before once it is let go. Both ways it crosses over in
+// DELAY_FREEZE_SEC.
+//
 // A Time with a signal patched onto it is followed every sample, so an LFO or another track's
 // audio moves the read head at audio rate: chorus and flanger smear at small depths, frequency
 // modulation of the repeats at large ones. A jump in it still glides, as a set value does.
@@ -3992,6 +4156,12 @@ function migrateSyncLists(ids) {
 
 
 const DELAY_MAX_SEC = 4;
+
+/** The Low Cut's floor, in Hz: there it is out of the loop. */
+const DELAY_LOWCUT_MIN = 20;
+
+/** How long Freeze, and the Low Cut leaving or joining the loop, take to cross over. */
+const DELAY_FREEZE_SEC = 0.01;
 
 /** Starting points for the preset menu: each the defaults with these controls changed. */
 const DELAY_PRESETS = Object.freeze({
@@ -4007,6 +4177,7 @@ const DELAY_PRESETS = Object.freeze({
   murk: { mode: 1, time: 1.3, feedback: 0.75, tone: 4000, spread: 0.15, mix: 0.4 },
   chip: { mode: 2, time: 0.28, feedback: 0.45, tone: 9000, mix: 0.3 },
   crumble: { mode: 2, time: 3.2, feedback: 0.7, tone: 5000, mix: 0.4 },
+  runaway: { sync: 9, feedback: 1.15, tone: 2500, lowcut: 300, mix: 0.4 },
 });
 
 const DELAY = defineDevice({
@@ -4028,13 +4199,18 @@ const DELAY = defineDevice({
       description: 'A division of the beat overrides the time control and follows the tempo. Free reads the time control.' },
     { id: 'time', name: 'Time', min: 0.001, max: DELAY_MAX_SEC, default: 0.375, unit: 's', curve: 'exp',
       active: { param: 'sync', is: 'free' },
-      description: 'The delay in seconds, when the sync is free. A signal patched onto it moves the repeats every sample.' },
-    { id: 'feedback', name: 'Feedback', min: 0, max: 1, default: 0.4,
-      description: 'How much of each repeat goes round again. At one the repeats hold their level, and the soft clip in the loop keeps them from running away.' },
+      beats: true,
+      description: 'The delay in seconds, or a division of the beat written like the sync options ("3/16"), which follows the tempo. Read when the sync is free. A signal patched onto it moves the repeats every sample.' },
+    { id: 'feedback', name: 'Feedback', min: 0, max: 1, beyond: { max: 1.5 }, default: 0.4,
+      description: 'How much of each repeat goes round again. At one the repeats hold their level; past it, up to 1.5, the loop grows on its own until its saturation holds it.' },
     { id: 'tone', name: 'Tone', min: 200, max: 20000, default: 8000, unit: 'Hz', curve: 'exp',
       description: 'A lowpass inside the feedback loop, so each repeat is darker than the last.' },
+    { id: 'lowcut', name: 'Low Cut', min: DELAY_LOWCUT_MIN, max: 2000, default: DELAY_LOWCUT_MIN, unit: 'Hz', curve: 'exp',
+      description: 'A highpass inside the feedback loop, so each repeat is thinner than the last. Out of the loop at the bottom.' },
     { id: 'pingpong', name: 'Ping Pong', min: 0, max: 1, default: 0, ui: 'toggle', rate: 'k',
       description: 'Bounces the repeats between the sides.' },
+    { id: 'freeze', name: 'Freeze', min: 0, max: 1, default: 0, ui: 'toggle', rate: 'k',
+      description: 'Holds what is in the loop, round and round with nothing lost and no new input, until it is let go.' },
     { id: 'spread', name: 'Spread', min: 0, max: 1, default: 0, unit: '',
       description: 'Offsets the right channel\'s time from the left\'s, for width without ping-pong.' },
     { id: 'mix', name: 'Mix', min: 0, max: 1, default: 0.35 },
@@ -4059,6 +4235,19 @@ const DELAY = defineDevice({
  */
 const clipTail = (x) => (x >= 1.5 ? 1 : x <= -1.5 ? -1 : x - (4 * x * x * x) / 27);
 
+/**
+ * What is fed back at a Feedback past one, before the soft clip: bent toward a curve that leans
+ * over toward 1.5 and never reaches it (x / sqrt(1 + (x / 1.5)^2)), by as much as the Feedback is
+ * past one, all of it at 1.5. So a loop that grows on its own meets the clip already rounded and
+ * settles into it, and a Feedback swept through one moves smoothly from the plain clip into it.
+ */
+function bendTail(x, fb) {
+  if (fb <= 1) return x;
+  const k = Math.min(1, (fb - 1) * 2);
+  const u = x / 1.5;
+  return x + (x / Math.sqrt(1 + u * u) - x) * k;
+}
+
 
 /**
  * A step in a moving Time larger than this, in seconds within one sample, is a jump rather than a
@@ -4077,6 +4266,14 @@ class DelayProcessor {
     this.clocked = DELAY_SEEDS.map((seed) => new ClockedLine(sampleRate, size, seed));
     this.lines = this.clocked.map((c) => c.line);
     this.tones = [new OnePole(sampleRate), new OnePole(sampleRate)];
+    // The Low Cut: a lowpass whose output is taken away, so what is left is the highpass. `cut`
+    // is how far it is in the loop, 0..1, gliding in and out at the bottom of its range.
+    this.lows = [new OnePole(sampleRate), new OnePole(sampleRate)];
+    this.cut = 0;
+    this.lastLowcut = -1;
+    // How far the loop is held (Freeze), 0..1.
+    this.hold = 0;
+    this.fade = 1 / (DELAY_FREEZE_SEC * sampleRate);
     // And a DC blocker after the Tone and the clip: what goes round the loop is AC-coupled, as a
     // tape or an analog delay's is. Without it an offset - or the sub a chain in the loop adds, or
     // the DC the clip makes of a lopsided repeat - is fed back with everything else, and at a
@@ -4098,7 +4295,10 @@ class DelayProcessor {
   reset() {
     for (const c of this.clocked) c.reset();
     for (const t of this.tones) t.reset();
+    for (const l of this.lows) l.reset();
     for (const d of this.dcs) d.reset();
+    this.cut = 0;
+    this.hold = 0;
   }
 
   /**
@@ -4110,9 +4310,51 @@ class DelayProcessor {
     for (const c of this.clocked) c.setMode(mode);
     const tone = at(params.tone, 0);
     if (tone !== this.lastTone) { for (const t of this.tones) t.glideTo(tone, count); this.lastTone = tone; }
+    const lowcut = at(params.lowcut, 0);
+    if (lowcut !== this.lastLowcut) { for (const l of this.lows) l.glideTo(lowcut, count); this.lastLowcut = lowcut; }
     const sync = Math.round(at(params.sync, 0));
     const moving = isMoving(params.time) && syncedSeconds(sync, this.bpm, -1) < 0;
-    return { mode, sync, moving };
+    return {
+      mode, sync, moving,
+      cutTo: lowcut > DELAY_LOWCUT_MIN ? 1 : 0,
+      holdTo: at(params.freeze, 0) >= 0.5 ? 1 : 0,
+    };
+  }
+
+  /** Moves the Low Cut's place in the loop and the Freeze one sample toward where they are going. */
+  step(b) {
+    if (this.cut !== b.cutTo) this.cut = b.cutTo > this.cut ? Math.min(1, this.cut + this.fade) : Math.max(0, this.cut - this.fade);
+    if (this.hold !== b.holdTo) this.hold = b.holdTo > this.hold ? Math.min(1, this.hold + this.fade) : Math.max(0, this.hold - this.fade);
+  }
+
+  /**
+   * A repeat on its way back into channel `c`'s line: the Tone, the Low Cut, the Feedback, its
+   * bend past one, the soft clip and the DC blocker. The Low Cut's lowpass starts from nothing
+   * each time it joins the loop, so it fades in from no cut at all.
+   */
+  feed(c, x, fb) {
+    let y = this.tones[c].next(x);
+    if (this.cut > 0) y -= this.lows[c].next(y) * this.cut;
+    else this.lows[c].reset();
+    return this.dcs[c].next(clipTail(bendTail(y * fb, fb)));
+  }
+
+  /**
+   * Writes a sample into each line. Held (Freeze), a line is written what it held a whole loop
+   * back, a whole number of samples so it is copied and not filtered: its own, or in ping-pong the
+   * other side's, which is where the repeat it is fed would have come from.
+   */
+  writeLines(wL, wR, lenL, lenR, pingpong) {
+    const [clockL, clockR] = this.clocked;
+    if (this.hold === 0) {
+      clockL.write(wL);
+      clockR.write(wR);
+      return;
+    }
+    const keepL = this.lines[0].read(Math.max(1, Math.round(lenL)));
+    const keepR = this.lines[1].read(Math.max(1, Math.round(lenR)));
+    clockL.writeHeld(wL, pingpong ? keepR : keepL, this.hold);
+    clockR.writeHeld(wR, pingpong ? keepL : keepR, this.hold);
   }
 
   /** A channel's line `length` back: linear for a clean line at a set time, as it always was. */
@@ -4125,7 +4367,8 @@ class DelayProcessor {
     if (this.loopSec >= 0) { this.processLoop(inputs, outputs, count, params, key, more); return; }
     // No chain in the loop: nothing goes out of the second output.
     if (more?.[0]) for (const ch of more[0]) ch?.fill(0, 0, count);
-    const { mode, sync, moving } = this.begin(params, count);
+    const b = this.begin(params, count);
+    const { mode, sync, moving } = b;
     const seconds = Math.min(DELAY_MAX_SEC, Math.max(0.001, syncedSeconds(sync, this.bpm, at(params.time, 0))));
     const pingpong = at(params.pingpong, 0) >= 0.5;
     const spread = at(params.spread, 0);
@@ -4145,13 +4388,13 @@ class DelayProcessor {
     const outL = outputs[0];
     const outR = outputs[1] ?? outputs[0];
     const [clockL, clockR] = this.clocked;
-    const [toneL, toneR] = this.tones;
     let lenL = this.length[0] || firstL;
     let lenR = this.length[1] || firstR;
     let targetL = moving && this.target[0] ? this.target[0] : firstL;
     let targetR = moving && this.target[1] ? this.target[1] : firstR;
 
     for (let i = 0; i < count; i++) {
+      this.step(b);
       if (moving) {
         const nextL = Math.min(DELAY_MAX_SEC, Math.max(0.001, at(params.time, i))) * this.sampleRate;
         const nextR = Math.min(most, nextL * (1 + 0.5 * spread));
@@ -4172,15 +4415,10 @@ class DelayProcessor {
       const readR = this.tapAt(1, lenR, mode, cubic, clockR.main);
       // Ping-pong feeds each side's repeat into the other line; a plain delay feeds it back
       // into its own. The input enters on the left in ping-pong, so the first repeat is right.
-      const fedL = this.dcs[0].next(clipTail(toneL.next(pingpong ? readR : readL) * fb));
-      const fedR = this.dcs[1].next(clipTail(toneR.next(pingpong ? readL : readR) * fb));
-      if (pingpong) {
-        clockL.write((dryL + dryR) * 0.5 + fedL);
-        clockR.write(fedR);
-      } else {
-        clockL.write(dryL + fedL);
-        clockR.write(dryR + fedR);
-      }
+      const fedL = this.feed(0, pingpong ? readR : readL, fb);
+      const fedR = this.feed(1, pingpong ? readL : readR, fb);
+      if (pingpong) this.writeLines((dryL + dryR) * 0.5 + fedL, fedR, lenL, lenR, true);
+      else this.writeLines(dryL + fedL, dryR + fedR, lenL, lenR, false);
       // A lofi line's lost charge and its clock's whine are heard and not fed back.
       const wetL = mode === 2 ? clockL.main.heard + clockL.whine() : readL;
       const wetR = mode === 2 ? clockR.main.heard + clockR.whine() : readR;
@@ -4203,7 +4441,8 @@ class DelayProcessor {
    * own (the line's `second`), so a bbd or lofi line sounds the same round the chain as without.
    */
   processLoop(inputs, outputs, count, params, key, more) {
-    const { mode, sync, moving } = this.begin(params, count);
+    const b = this.begin(params, count);
+    const { mode, sync, moving } = b;
     const seconds = Math.min(DELAY_MAX_SEC, Math.max(0.001, syncedSeconds(sync, this.bpm, at(params.time, 0))));
     const pingpong = at(params.pingpong, 0) >= 0.5;
     const spread = at(params.spread, 0);
@@ -4224,13 +4463,13 @@ class DelayProcessor {
     const sendL = more?.[0]?.[0] ?? null;
     const sendR = more?.[0]?.[1] ?? null;
     const [clockL, clockR] = this.clocked;
-    const [toneL, toneR] = this.tones;
     let lenL = this.length[0] || firstL;
     let lenR = this.length[1] || firstR;
     let targetL = moving && this.target[0] ? this.target[0] : firstL;
     let targetR = moving && this.target[1] ? this.target[1] : firstR;
 
     for (let i = 0; i < count; i++) {
+      this.step(b);
       if (moving) {
         const s = Math.min(DELAY_MAX_SEC, Math.max(0.001, at(params.time, i))) * this.sampleRate;
         const nextL = Math.max(trip, s);
@@ -4252,15 +4491,12 @@ class DelayProcessor {
       const readR = this.tapAt(1, lenR, mode, cubic, clockR.main);
       const retL = backL ? backL[i] : 0;
       const retR = backR ? backR[i] : 0;
-      const fedL = this.dcs[0].next(clipTail(toneL.next(pingpong ? retR : retL) * fb));
-      const fedR = this.dcs[1].next(clipTail(toneR.next(pingpong ? retL : retR) * fb));
-      if (pingpong) {
-        clockL.write((dryL + dryR) * 0.5 + fedL);
-        clockR.write(fedR);
-      } else {
-        clockL.write(dryL + fedL);
-        clockR.write(dryR + fedR);
-      }
+      // Held, the line loops on its own and what comes back from the chain is left out, so the
+      // chain does not go on working on a loop that is meant to stay as it is.
+      const fedL = this.feed(0, pingpong ? retR : retL, fb);
+      const fedR = this.feed(1, pingpong ? retL : retR, fb);
+      if (pingpong) this.writeLines((dryL + dryR) * 0.5 + fedL, fedR, lenL, lenR, true);
+      else this.writeLines(dryL + fedL, dryR + fedR, lenL, lenR, false);
       // After the write, a tap of one is the sample just written: what goes out now comes back,
       // and is written, `trip` samples later - one length after it was written itself.
       // A length still gliding up to a longer way round reads no nearer than that sample. The tap
@@ -7525,6 +7761,10 @@ class LooperProcessor {
 // offset, and round the loop it would build up.
 // Repitched or sprayed, the grains read places drifting apart and partly cancel, so what is heard
 // is lifted by as much as they canceled, and the echo is as loud at any pitch.
+//
+// Freeze stops the writing: no input and no feedback go into the buffer, and its write head
+// stands still, so the grains go on reading what it caught, around the same place, for as long as
+// it is held. The write crosses over to what is already there in GRAINECHO_FREEZE_SEC either way.
 
 
 const GRAIN_MAX_SEC = 4;
@@ -7535,6 +7775,8 @@ const GRAINECHO_DC_HZ = 20;
 const GRAINECHO_MATCH_SEC = 0.03;
 /** The most the level match lifts the grains: 30 dB. */
 const GRAINECHO_MATCH_MAX = 32;
+/** How long Freeze takes to stop the writing, and to start it again. */
+const GRAINECHO_FREEZE_SEC = 0.01;
 
 /** Starting points for the preset menu: each the defaults with these controls changed. */
 const GRAINECHO_PRESETS = Object.freeze({
@@ -7562,7 +7804,8 @@ const GRAINECHO = defineDevice({
     { id: 'sync', name: 'Sync', default: 0, options: [...SYNC_OPTIONS], rate: 'k',
       description: 'A division of the beat overrides the time and follows the tempo.' },
     { id: 'time', name: 'Time', min: 0.01, max: 2, default: 0.25, unit: 's', curve: 'exp',
-      active: { param: 'sync', is: 'free' } },
+      active: { param: 'sync', is: 'free' }, beats: true,
+      description: 'The delay in seconds, or a division of the beat written like the sync options ("3/16"), which follows the tempo. Read when the sync is free.' },
     { id: 'size', name: 'Size', min: 5, max: 500, default: 80, unit: 'ms', curve: 'exp',
       description: 'How long each grain is.' },
     { id: 'density', name: 'Density', min: 1, max: 200, default: 20, unit: 'Hz', curve: 'exp',
@@ -7574,6 +7817,8 @@ const GRAINECHO = defineDevice({
     { id: 'spray', name: 'Spray', min: 0, max: 1, default: 0.2,
       description: 'How far a grain may start from the delay time, as a share of it.' },
     { id: 'feedback', name: 'Feedback', min: 0, max: 0.95, default: 0.3 },
+    { id: 'freeze', name: 'Freeze', min: 0, max: 1, default: 0, ui: 'toggle', rate: 'k',
+      description: 'Stops writing into the buffer, so the grains go on reading what it holds until it is let go.' },
     { id: 'spread', name: 'Spread', min: 0, max: 1, default: 0.5,
       description: 'How far grains are panned either way.' },
     { id: 'mix', name: 'Mix', min: 0, max: 1, default: 0.5 },
@@ -7673,6 +7918,8 @@ class GrainEchoProcessor {
     this.dcInL = 0; this.dcInR = 0; this.dcOutL = 0; this.dcOutR = 0;
     this.matchK = Math.exp(-1 / (GRAINECHO_MATCH_SEC * sampleRate));
     this.heard = 0; this.whole = 0;
+    this.hold = 0;         // how far the writing is stopped (Freeze), 0..1
+    this.holdStep = 1 / (GRAINECHO_FREEZE_SEC * sampleRate);
   }
 
   setTempo(bpm) { this.bpm = bpm; }
@@ -7690,9 +7937,13 @@ class GrainEchoProcessor {
     const outR = outputs[1] ?? outputs[0];
     const sr = this.sampleRate;
     const sync = Math.round(at(params.sync, 0));
+    const holdTo = at(params.freeze, 0) >= 0.5 ? 1 : 0;
     for (let i = 0; i < count; i++) {
       const l = inL ? inL[i] : 0;
       const r = inR ? inR[i] : 0;
+      if (this.hold !== holdTo) this.hold = holdTo > this.hold ? Math.min(1, this.hold + this.holdStep) : Math.max(0, this.hold - this.holdStep);
+      // Held all the way, the write head stands still, and a grain gains on it by its whole rate.
+      const still = this.hold === 1;
       // Start a grain when one is due.
       if (--this.until <= 0) {
         const density = at(params.density, i);
@@ -7709,8 +7960,9 @@ class GrainEchoProcessor {
           // recorded audio for its whole life: start it far enough back that it never reaches
           // the head, where it would read what was written a whole buffer ago, and not so far
           // that it runs off the far end. A grain too long to fit either way is shortened.
-          if (rate > 1 && (rate - 1) * len > this.size - 8) len = Math.max(32, Math.floor((this.size - 8) / (rate - 1)));
-          const gains = rate > 1 ? (rate - 1) * len : 0;
+          const ahead = still ? rate : rate - 1;
+          if (ahead > 0 && ahead * len > this.size - 8) len = Math.max(32, Math.floor((this.size - 8) / ahead));
+          const gains = ahead > 0 ? ahead * len : 0;
           const loses = rate < 1 ? (1 - rate) * len : 0;
           const start = Math.min(this.size - 2 - loses, Math.max(2 + gains, back + len * 0.5));
           g.len = len;
@@ -7772,9 +8024,19 @@ class GrainEchoProcessor {
       // the feedback for as long as the device lives.
       const keepL = l + Math.tanh(wetL * fb);
       const keepR = r + Math.tanh(wetR * fb);
-      this.bufL[this.write] = Number.isFinite(keepL) ? keepL : 0;
-      this.bufR[this.write] = Number.isFinite(keepR) ? keepR : 0;
-      this.write = (this.write + 1) % this.size;
+      // Freezing, what is written crosses over to what the buffer already holds there; frozen,
+      // nothing is written and the head stands still.
+      if (!still) {
+        let wl = Number.isFinite(keepL) ? keepL : 0;
+        let wr = Number.isFinite(keepR) ? keepR : 0;
+        if (this.hold > 0) {
+          wl = wl * (1 - this.hold) + this.bufL[this.write] * this.hold;
+          wr = wr * (1 - this.hold) + this.bufR[this.write] * this.hold;
+        }
+        this.bufL[this.write] = wl;
+        this.bufR[this.write] = wr;
+        this.write = (this.write + 1) % this.size;
+      }
       const mix = at(params.mix, i);
       outL[i] = l + (wetL * lift - l) * mix;
       if (outR !== outL) outR[i] = r + (wetR * lift - r) * mix;
@@ -12843,9 +13105,10 @@ function parameterDescriptorsFor(descriptor) {
   const params = descriptor.params.map((p) => ({
     name: p.id,
     defaultValue: positionOfDefault(p),
-    minValue: 0,
-    // An open control's position runs past 1 for a value past the knob's reach (see defineParam).
-    maxValue: p.open ? 3.4e38 : 1,
+    // An open control's position runs past 1 for a value past the knob's reach, and one that goes
+    // beyond its range past either end (see defineParam).
+    minValue: positionBounds(p)[0],
+    maxValue: p.open ? 3.4e38 : positionBounds(p)[1],
     automationRate: p.rate === 'a' ? 'a-rate' : 'k-rate',
   }));
   if (descriptor.kind === 'synth') params.push({ name: TRACK_BEND_PARAM, defaultValue: 0, automationRate: 'a-rate' });

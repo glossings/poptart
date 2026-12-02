@@ -11,6 +11,10 @@
 // offset, and round the loop it would build up.
 // Repitched or sprayed, the grains read places drifting apart and partly cancel, so what is heard
 // is lifted by as much as they canceled, and the echo is as loud at any pitch.
+//
+// Freeze stops the writing: no input and no feedback go into the buffer, and its write head
+// stands still, so the grains go on reading what it caught, around the same place, for as long as
+// it is held. The write crosses over to what is already there in GRAINECHO_FREEZE_SEC either way.
 
 import { defineDevice } from '../descriptor.mjs';
 import { at } from '../dsp/control.mjs';
@@ -24,6 +28,8 @@ const GRAINECHO_DC_HZ = 20;
 const GRAINECHO_MATCH_SEC = 0.03;
 /** The most the level match lifts the grains: 30 dB. */
 const GRAINECHO_MATCH_MAX = 32;
+/** How long Freeze takes to stop the writing, and to start it again. */
+const GRAINECHO_FREEZE_SEC = 0.01;
 
 /** Starting points for the preset menu: each the defaults with these controls changed. */
 export const GRAINECHO_PRESETS = Object.freeze({
@@ -51,7 +57,8 @@ export const GRAINECHO = defineDevice({
     { id: 'sync', name: 'Sync', default: 0, options: [...SYNC_OPTIONS], rate: 'k',
       description: 'A division of the beat overrides the time and follows the tempo.' },
     { id: 'time', name: 'Time', min: 0.01, max: 2, default: 0.25, unit: 's', curve: 'exp',
-      active: { param: 'sync', is: 'free' } },
+      active: { param: 'sync', is: 'free' }, beats: true,
+      description: 'The delay in seconds, or a division of the beat written like the sync options ("3/16"), which follows the tempo. Read when the sync is free.' },
     { id: 'size', name: 'Size', min: 5, max: 500, default: 80, unit: 'ms', curve: 'exp',
       description: 'How long each grain is.' },
     { id: 'density', name: 'Density', min: 1, max: 200, default: 20, unit: 'Hz', curve: 'exp',
@@ -63,6 +70,8 @@ export const GRAINECHO = defineDevice({
     { id: 'spray', name: 'Spray', min: 0, max: 1, default: 0.2,
       description: 'How far a grain may start from the delay time, as a share of it.' },
     { id: 'feedback', name: 'Feedback', min: 0, max: 0.95, default: 0.3 },
+    { id: 'freeze', name: 'Freeze', min: 0, max: 1, default: 0, ui: 'toggle', rate: 'k',
+      description: 'Stops writing into the buffer, so the grains go on reading what it holds until it is let go.' },
     { id: 'spread', name: 'Spread', min: 0, max: 1, default: 0.5,
       description: 'How far grains are panned either way.' },
     { id: 'mix', name: 'Mix', min: 0, max: 1, default: 0.5 },
@@ -162,6 +171,8 @@ export class GrainEchoProcessor {
     this.dcInL = 0; this.dcInR = 0; this.dcOutL = 0; this.dcOutR = 0;
     this.matchK = Math.exp(-1 / (GRAINECHO_MATCH_SEC * sampleRate));
     this.heard = 0; this.whole = 0;
+    this.hold = 0;         // how far the writing is stopped (Freeze), 0..1
+    this.holdStep = 1 / (GRAINECHO_FREEZE_SEC * sampleRate);
   }
 
   setTempo(bpm) { this.bpm = bpm; }
@@ -179,9 +190,13 @@ export class GrainEchoProcessor {
     const outR = outputs[1] ?? outputs[0];
     const sr = this.sampleRate;
     const sync = Math.round(at(params.sync, 0));
+    const holdTo = at(params.freeze, 0) >= 0.5 ? 1 : 0;
     for (let i = 0; i < count; i++) {
       const l = inL ? inL[i] : 0;
       const r = inR ? inR[i] : 0;
+      if (this.hold !== holdTo) this.hold = holdTo > this.hold ? Math.min(1, this.hold + this.holdStep) : Math.max(0, this.hold - this.holdStep);
+      // Held all the way, the write head stands still, and a grain gains on it by its whole rate.
+      const still = this.hold === 1;
       // Start a grain when one is due.
       if (--this.until <= 0) {
         const density = at(params.density, i);
@@ -198,8 +213,9 @@ export class GrainEchoProcessor {
           // recorded audio for its whole life: start it far enough back that it never reaches
           // the head, where it would read what was written a whole buffer ago, and not so far
           // that it runs off the far end. A grain too long to fit either way is shortened.
-          if (rate > 1 && (rate - 1) * len > this.size - 8) len = Math.max(32, Math.floor((this.size - 8) / (rate - 1)));
-          const gains = rate > 1 ? (rate - 1) * len : 0;
+          const ahead = still ? rate : rate - 1;
+          if (ahead > 0 && ahead * len > this.size - 8) len = Math.max(32, Math.floor((this.size - 8) / ahead));
+          const gains = ahead > 0 ? ahead * len : 0;
           const loses = rate < 1 ? (1 - rate) * len : 0;
           const start = Math.min(this.size - 2 - loses, Math.max(2 + gains, back + len * 0.5));
           g.len = len;
@@ -261,9 +277,19 @@ export class GrainEchoProcessor {
       // the feedback for as long as the device lives.
       const keepL = l + Math.tanh(wetL * fb);
       const keepR = r + Math.tanh(wetR * fb);
-      this.bufL[this.write] = Number.isFinite(keepL) ? keepL : 0;
-      this.bufR[this.write] = Number.isFinite(keepR) ? keepR : 0;
-      this.write = (this.write + 1) % this.size;
+      // Freezing, what is written crosses over to what the buffer already holds there; frozen,
+      // nothing is written and the head stands still.
+      if (!still) {
+        let wl = Number.isFinite(keepL) ? keepL : 0;
+        let wr = Number.isFinite(keepR) ? keepR : 0;
+        if (this.hold > 0) {
+          wl = wl * (1 - this.hold) + this.bufL[this.write] * this.hold;
+          wr = wr * (1 - this.hold) + this.bufR[this.write] * this.hold;
+        }
+        this.bufL[this.write] = wl;
+        this.bufR[this.write] = wr;
+        this.write = (this.write + 1) % this.size;
+      }
       const mix = at(params.mix, i);
       outL[i] = l + (wetL * lift - l) * mix;
       if (outR !== outL) outR[i] = r + (wetR * lift - r) * mix;

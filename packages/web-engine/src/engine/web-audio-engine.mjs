@@ -1732,7 +1732,7 @@ export class WebAudioEngine {
     if (!Number.isFinite(position)) return;
     const found = this.tracks.get(trackId)?.slots.get(slot)?.paramFor(name);
     if (found?.param && found.audioParam) {
-      this.tracks.get(trackId).slots.get(slot).values[found.param.id] = denormalize(found.param, Math.max(0, position));
+      this.tracks.get(trackId).slots.get(slot).values[found.param.id] = denormalize(found.param, position);
     }
   }
 

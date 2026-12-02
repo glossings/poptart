@@ -2790,3 +2790,95 @@ test('the sampler stretch plays a window the same on both engines', { skip: comp
       + `${worst.toExponential(2)} at sample ${worstAt} - compare KeylockVoice in web-engine/src/dsp/keylock.mjs and native/devices/own/dsp/keylock.h`);
   }
 });
+
+// ---- Feedback past one, the Low Cut and Freeze ---------------------------------------------------
+//
+// The Delay at a Feedback of 1.5 in every mode, plain, ping-pong and with a chain in its loop; the
+// Low Cut in the loop; and Freeze switched on and off again on a block edge, on the Delay (every
+// mode, both ways round), the Reverb and the GrainEcho. A control switched mid-run reaches the
+// compiled device as a patched control, the browser's as a block-long array, as any other does.
+
+/** A switch that is off, on from `on` and off again from `off` (frames, on block edges). */
+function switched(frames, on, off) {
+  return Float32Array.from({ length: frames }, (_, i) => (i >= on && i < off ? 1 : 0));
+}
+
+test('the Delay past one, with its Low Cut and with Freeze, sounds the same on both engines', { skip: compiler ? false : 'no clang++' }, () => {
+  const binary = buildHarness(devices);
+  const { device } = devices.find((d) => d.id === 'Delay');
+  const at = (pin) => device.params.map((p) => (p.id in pin ? pin[p.id] : p.default));
+  const frames = BLOCK * 600;
+  const input = testSignal(frames, 4, 7, true);
+  const freezeIndex = device.params.findIndex((p) => p.id === 'freeze');
+  const hold = switched(frames, BLOCK * 200, BLOCK * 400);
+  const file = writeFile(path.join(WORK, 'Delay-freeze.f32'), hold);
+  let loudest = 0;
+  for (const loop of [null, BLOCK / SAMPLE_RATE + 0.0021]) {
+    const where = loop === null ? 'plain' : 'looped';
+    for (const mode of [0, 1, 2]) {
+      const settings = [
+        ['feedback 1.5', at({ mode, time: 0.013, feedback: 1.5, mix: 1 })],
+        ['feedback 1.25, ping-pong, low cut', at({ mode, time: 0.021, feedback: 1.25, pingpong: 1, spread: 0.4, lowcut: 400, tone: 3000, mix: 1 })],
+        ['low cut at the top', at({ mode, time: 0.017, feedback: 0.9, lowcut: 2000, mix: 1 })],
+      ];
+      for (const [what, values] of settings) {
+        const native = runNative(binary, { id: 'Delay', values, input, frames, outs: 4, loop });
+        const browser = runBrowser(device, { values, input, frames, channels: 4, keyed: true, loop });
+        compare('Delay', `${where}, mode ${mode}, ${what}`, native, browser);
+        for (let i = 0; i < frames * 2; i++) loudest = Math.max(loudest, Math.abs(browser[i]));
+      }
+      for (const pingpong of [0, 1]) {
+        const values = at({ mode, time: 0.031, feedback: 0.7, pingpong, lowcut: 300, mix: 1 });
+        const native = runNative(binary, { id: 'Delay', values, input, frames, outs: 4, loop, moving: [{ param: freezeIndex, file }] });
+        const browser = runBrowserMovingFx(device, { values, input, frames, loop, sweptId: 'freeze', swept: hold });
+        compare('Delay', `${where}, mode ${mode}, ping-pong ${pingpong}, frozen and let go`, native, browser);
+      }
+    }
+  }
+  assert.ok(loudest > 1e-2, 'the Delay never made a sound');
+});
+
+test('the Reverb and the GrainEcho freeze and let go the same on both engines', { skip: compiler ? false : 'no clang++' }, () => {
+  const binary = buildHarness(devices);
+  const frames = BLOCK * 900;
+  const input = testSignal(frames, 2);
+  const hold = switched(frames, BLOCK * 300, BLOCK * 600);
+  for (const [id, pin] of [['Reverb', { decay: 1.5, mix: 1 }], ['Reverb', { decay: 4, modulation: 0.6 }], ['GrainEcho', { time: 0.05, feedback: 0.6 }], ['GrainEcho', { time: 0.1, pitch: 7, spray: 0.5, mix: 1 }]]) {
+    const { device } = devices.find((d) => d.id === id);
+    const index = device.params.findIndex((p) => p.id === 'freeze');
+    const file = writeFile(path.join(WORK, `${id}-freeze.f32`), hold);
+    const values = device.params.map((p) => (p.id in pin ? pin[p.id] : p.default));
+    const native = runNative(binary, { id, values, input, frames, moving: [{ param: index, file }] });
+    const browser = runBrowserSwept(device, { values, input, frames, notes: [], channels: 2, sweptId: 'freeze', swept: hold });
+    const { rmsA } = compare(id, `${JSON.stringify(pin)}, frozen and let go`, native, browser);
+    assert.ok(rmsA > 1e-3, `${id}: nothing came out`);
+  }
+});
+
+// ---- the Filter's anti-resonance -------------------------------------------------------------------
+//
+// Every mode below zero, and the resonance swept through zero at audio rate, so the notch comes in
+// and goes out again as it does when a knob or an LFO crosses the middle.
+
+test('the Filter below zero resonance sounds the same on both engines', { skip: compiler ? false : 'no clang++' }, () => {
+  const binary = buildHarness(devices);
+  const { device } = devices.find((d) => d.id === 'Filter');
+  const frames = BLOCK * 48;
+  const input = testSignal(frames, 2);
+  const index = device.params.findIndex((p) => p.id === 'resonance');
+  const swept = Float32Array.from({ length: frames }, (_, i) => Math.fround(0.9 * Math.sin((2 * Math.PI * 40 * i) / SAMPLE_RATE)));
+  const file = writeFile(path.join(WORK, 'Filter-antiresonance.f32'), swept);
+  FILTER_MODES.forEach((name, mode) => {
+    for (const resonance of [-0.4, -1]) {
+      const values = device.params.map((p) => ({ mode, cutoff: 700, resonance, drive: 2, morph: 0.3 }[p.id] ?? p.default));
+      const native = runNative(binary, { id: 'Filter', values, input, frames });
+      const browser = runBrowser(device, { values, input, frames, channels: 2 });
+      const { rmsA } = compare('Filter', `${name} at resonance ${resonance}`, native, browser);
+      assert.ok(rmsA > 1e-4, `Filter ${name} at ${resonance}: nothing came out`);
+    }
+    const values = device.params.map((p) => ({ mode, cutoff: 700, drive: 2 }[p.id] ?? p.default));
+    const native = runNative(binary, { id: 'Filter', values, input, frames, moving: [{ param: index, file }] });
+    const browser = runBrowserSwept(device, { values, input, frames, notes: [], channels: 2, sweptId: 'resonance', swept });
+    compare('Filter', `${name} with its resonance swept through zero`, native, browser);
+  });
+});

@@ -422,10 +422,22 @@ function clampParam(param, value) {
   let v = Number(value);
   if (!Number.isFinite(v)) return param.default;
   if (param.step) v = Math.round(v / param.step) * param.step;
-  if (v < param.min) return param.min;
+  // A control that goes beyond its nominal range (descriptor.mjs's `beyond`) runs to its ends.
+  const lo = param.beyond ? param.beyond.min : param.min;
+  const hi = param.beyond ? param.beyond.max : param.max;
+  if (v < lo) return lo;
   // An open control (descriptor.mjs's: an enum that takes files, a voice count) has no top.
-  if (v > param.max && !param.open) return param.max;
+  if (v > hi && !param.open) return hi;
   return v;
+}
+
+/** How far a control's position runs: descriptor.mjs's positionBounds. */
+function positionBounds(param) {
+  if (param.beyond) {
+    const span = param.max - param.min;
+    return [(param.beyond.min - param.min) / span, (param.beyond.max - param.min) / span];
+  }
+  return [0, param.open ? Infinity : 1];
 }
 
 /** A real value as the 0..1 position its control sits at. */
@@ -439,11 +451,13 @@ function normalize(param, value) {
     const u = (v - (param.min + param.max) / 2) / (span / 2);
     t = (1 + Math.sign(u) * Math.abs(u) ** (1 / param.curveExp)) / 2;
   } else t = span === 0 ? 0 : (v - param.min) / span;
-  return Math.min(param.open ? Infinity : 1, Math.max(0, t));
+  const [lo, hi] = positionBounds(param);
+  return Math.min(hi, Math.max(lo, t));
 }
 
 function denormalize(param, position) {
-  const t = Math.min(param.open ? Infinity : 1, Math.max(0, Number(position) || 0));
+  const [lo, hi] = positionBounds(param);
+  const t = Math.min(hi, Math.max(lo, Number(position) || 0));
   let v;
   if (param.curve === 'exp') v = param.min * (param.max / param.min) ** t;
   else if (param.curve === 'pow') v = param.min + (param.max - param.min) * t ** param.curveExp;

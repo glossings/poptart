@@ -123,7 +123,8 @@ test('a field drag cannot be pushed past either end of the parameter', () => {
   assert.equal(at(50, 0, 'cutoff'), 1);
   assert.equal(at(-50, 0, 'cutoff'), 0);
   assert.equal(at(0, -50, 'resonance'), 1);
-  assert.equal(at(0, 50, 'resonance'), 0);
+  // The resonance goes beyond its nominal range, down to -1, and the picture reaches it.
+  assert.equal(at(0, 50, 'resonance'), -1);
 });
 
 test('an axis something else is driving does not drag, and a figure driven throughout does not either', () => {

@@ -15,8 +15,16 @@
 // The controls' ranges and curves come from the device catalog, which each host hands over at
 // startup (registerDeviceParams). A device the catalog does not hold - a plugin - converts
 // nothing: a mapping file that gives a plugin's parameter units already reads numbers in them.
+//
+// A division of the beat written like a sync option ("1/8", "3/16", "1/4.", "1/8T", "2 bars") is
+// a value in beats, on a control in seconds that says it takes them (a descriptor's `beats`: a
+// Delay's Time). Seconds a beat are a matter of the tempo, so the conversion reads the tempo as
+// it is sent - each value at the tempo of the moment, and a modulator or an expression through a
+// polled input that is the seconds one beat lasts - and a tempo that moves takes the time with it.
+// On a control with options (a Sync switch) the division stays the option's label.
 
 import { noteToMidi } from './notes.mjs';
+import { divisionCycles } from './slices.mjs';
 
 /**
  * Each unit a value can be written in: the family it belongs to and what one of it is in the
@@ -37,11 +45,20 @@ const UNITS = Object.freeze({
 
 const UNIT_VALUE = /^\s*(-?(?:\d+\.?\d*|\.\d+))\s*(khz|hz|ms|s|db|st|ct|x|bit|cyc)\s*$/i;
 
-/** `"3x"` as `{ value: 3, unit: 'x' }` in the family's base (`"250ms"` is 0.25 of `s`), or null. */
+/** The family a division of the beat is in, its value counted in beats (quarter notes). */
+export const BEATS = 'beats';
+
+/**
+ * `"3x"` as `{ value: 3, unit: 'x' }` in the family's base (`"250ms"` is 0.25 of `s`), or null.
+ * A division of the beat (`"3/16"`) is `{ value: 0.75, unit: 'beats' }`.
+ */
 export function parseUnitValue(text) {
   if (typeof text !== 'string') return null;
   const m = UNIT_VALUE.exec(text);
-  if (!m) return null;
+  if (!m) {
+    const cycles = divisionCycles(text);
+    return cycles == null ? null : { value: cycles * 4, unit: BEATS };
+  }
   const [family, scale] = UNITS[m[2].toLowerCase()];
   return { value: Number(m[1]) * scale, unit: family };
 }
@@ -101,6 +118,12 @@ export function deviceParamSpec(device, name) {
  */
 export function unitConversion(spec, unit) {
   if (spec.options) return 'it picks from a list of options';
+  // A division of the beat: seconds at the tempo, on a control that takes them.
+  if (unit === BEATS) {
+    const secs = unitOf(spec.unit);
+    if (!spec.beats || secs?.family !== 's') return spec.unit ? `it is in ${spec.unit}` : 'it has no unit, so it takes a 0 to 1 position';
+    return { spec, divide: secs.scale, beats: true };
+  }
   // A second reading of the knob (a Kick's Click Pitch in semitones): straight along its travel.
   const alt = unitOf(spec.alt?.unit);
   if (alt && alt.family === unit && unitOf(spec.unit)?.family !== unit) {
@@ -118,7 +141,10 @@ export function unitConversion(spec, unit) {
 function position(spec, v) {
   const { min, max } = spec;
   const k = spec.curveExp ?? 1;
-  v = Math.min(Math.max(v, min), spec.open ? Infinity : max);
+  // A control that goes beyond its nominal range (a descriptor's `beyond`) runs past its ends.
+  const lo = spec.beyond?.min ?? min;
+  const hi = spec.beyond?.max ?? max;
+  v = Math.min(Math.max(v, lo), spec.open ? Infinity : hi);
   let t;
   if (spec.curve === 'exp') t = Math.log(v / min) / Math.log(max / min);
   else if (spec.curve === 'pow') t = Math.pow((v - min) / (max - min), 1 / k);
@@ -127,6 +153,7 @@ function position(spec, v) {
     t = (1 + Math.sign(u) * Math.pow(Math.abs(u), 1 / k)) / 2;
   } else t = max === min ? 0 : (v - min) / (max - min);
   if (!Number.isFinite(t)) return 0;
+  if (spec.beyond && spec.curve !== 'exp' && spec.curve !== 'pow' && spec.curve !== 'sym') return t;
   return Math.min(spec.open ? Infinity : 1, Math.max(0, t));
 }
 
@@ -135,15 +162,22 @@ export function takesHz(spec) {
   return String(spec?.unit ?? '').trim().toLowerCase() === 'hz' && !spec.options;
 }
 
+/** The seconds one beat lasts at `cps` cycles a second, four beats to the cycle (setbpm's). */
+export function secondsPerBeat(cps) {
+  return 0.25 / Math.max(1e-9, cps);
+}
+
 /**
  * One value as the control's position. A number is in the signal's unit; a note name on a
  * control in hertz is that note's frequency (c3 = MIDI 60). Anything else is passed as it is.
+ * A value in beats is turned into seconds at `cps`, the tempo it is sent at.
  */
-export function unitPosition(conv, value) {
-  if (typeof value === 'number') return position(conv.spec, value / conv.divide);
+export function unitPosition(conv, value, cps = 0.5) {
+  const scale = conv.beats ? secondsPerBeat(cps) : 1;
+  if (typeof value === 'number') return position(conv.spec, (value * scale) / conv.divide);
   if (typeof value === 'string') {
     const u = parseUnitValue(value);
-    if (u) return position(conv.spec, u.value / conv.divide);
+    if (u) return position(conv.spec, (u.value * (u.unit === BEATS ? scale : 1)) / conv.divide);
     const hz = takesHz(conv.spec) ? noteHz(value) : null;
     if (hz != null) return position(conv.spec, hz);
   }
@@ -172,12 +206,15 @@ export function midiHzTree(node) {
 
 /**
  * An expression tree whose value is in the signal's unit, as one whose value is the control's
- * position: the same curve as `position`, in nodes both engines evaluate per sample.
+ * position: the same curve as `position`, in nodes both engines evaluate per sample. A value in
+ * beats is multiplied by `perBeat` first: a node that is the seconds a beat lasts (the scheduler's
+ * polled input, which follows the tempo).
  */
-export function unitTree(conv, node) {
+export function unitTree(conv, node, perBeat = null) {
   const { spec, divide } = conv;
   const k = spec.curveExp ?? 1;
-  const x = divide === 1 ? node : OP('div', node, C(divide));
+  const secs = conv.beats && perBeat ? OP('mul', node, perBeat) : node;
+  const x = divide === 1 ? secs : OP('div', secs, C(divide));
   if (spec.curve === 'exp') return { k: 'map', min: spec.min, max: spec.max, curve: 'log', a: [x] };
   const lin = { k: 'map', min: spec.min, max: spec.max, curve: 'lin', a: [x] };
   if (spec.curve === 'pow') return OP('pow', lin, C(1 / k));

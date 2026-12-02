@@ -8,7 +8,7 @@
 // The layout rule is the descriptor's own `group` field, in declaration order, and its `panel`
 // hint says which sections sit beside one another. Nothing here invents sections.
 
-import { argToValue, clampParam, decimalsFor, formatValue, isCount, isToggle, normalize, paramGroups, valueToArg, widestText } from './descriptor.mjs';
+import { argToValue, clampParam, decimalsFor, formatValue, isCount, isToggle, normalize, paramGroups, positionBounds, valueToArg, widestText } from './descriptor.mjs';
 import { buildFigures, subsumedParams } from './figures.mjs';
 
 /** How wide a device window is when its descriptor does not say. */
@@ -83,6 +83,9 @@ export function buildPanel(descriptor, values = {}, modulated = new Map(), opts 
         widget: widgetFor(p),
         value,
         position: normalize(p, value),
+        // How far the knob's position runs: 0 to 1, or past either end for a control that goes
+        // beyond its nominal range, which the window's knob sweeps the whole of.
+        reach: positionBounds(p),
         text: formatValue(p, value, loaded, values),
         // The most characters `text` can ever be (see widestText): the room its readout keeps.
         widest: widestText(p, loaded),
@@ -196,7 +199,8 @@ function optionsWithExtras(param, loaded) {
 export function valueFromPosition(descriptor, paramId, position) {
   const param = descriptor.params.find((p) => p.id === paramId);
   if (!param) return null;
-  const t = Math.min(1, Math.max(0, Number(position) || 0));
+  const [lo, hi] = positionBounds(param);
+  const t = Math.min(hi, Math.max(lo, Number(position) || 0));
   let v;
   if (param.curve === 'exp') v = param.min * Math.pow(param.max / param.min, t);
   else if (param.curve === 'pow') v = param.min + (param.max - param.min) * Math.pow(t, param.curveExp);

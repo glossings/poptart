@@ -4800,7 +4800,12 @@ function deviceKnob(widget, { onDrag, onCommit, register }) {
   knob.className = 'mix-knob';
   let pos = widget.position;
   let dragging = false;
-  const paint = () => knob.style.setProperty('--ang', `${-135 + pos * 270}deg`);
+  // The sweep covers the whole of where the position runs: 0 to 1, or past either end for a
+  // control that goes beyond its nominal range (descriptor.mjs's `beyond`).
+  const [lo, hi] = Array.isArray(widget.reach) && Number.isFinite(widget.reach[1]) ? widget.reach : [0, 1];
+  const span = hi - lo;
+  const clampPos = (v) => Math.min(hi, Math.max(lo, Number(v) || 0));
+  const paint = () => knob.style.setProperty('--ang', `${-135 + ((pos - lo) / span) * 270}deg`);
   paint();
   // How something else moves this knob: a drag on the picture the same parameter is drawn in, or
   // the poll that follows a control a modulator owns. The position is kept here, so a later drag
@@ -4808,13 +4813,13 @@ function deviceKnob(widget, { onDrag, onCommit, register }) {
   // while a gesture is running: a control under a hand belongs to that hand until it lets go.
   register?.((position) => {
     if (dragging) return;
-    pos = Math.min(1, Math.max(0, Number(position) || 0));
+    pos = clampPos(position);
     paint();
   });
   if (widget.modulatedBy) return knob; // driven from elsewhere - drawn, not turned
 
   const moveTo = (next) => {
-    pos = Math.min(1, Math.max(0, next));
+    pos = clampPos(next);
     paint();
     onDrag(pos);
   };
@@ -4827,7 +4832,7 @@ function deviceKnob(widget, { onDrag, onCommit, register }) {
     const p0 = pos;
     // The desk's sweep, and the macro bank's fine-drag modifier: a filter cutoff wants both the
     // whole range in one gesture and a way to land on a number.
-    const move = (ev) => moveTo(p0 + (y0 - ev.clientY) / (ev.shiftKey ? 1200 : 150));
+    const move = (ev) => moveTo(p0 + ((y0 - ev.clientY) / (ev.shiftKey ? 1200 : 150)) * span);
     // The gesture ends on ANY of these. A lost capture is the one that was missing: the window
     // rebuilding under the hand, or the pointer taken by something else, ends the capture with
     // no pointerup ever arriving, and a knob that never heard the end stayed lit as dragging and
@@ -4852,7 +4857,7 @@ function deviceKnob(widget, { onDrag, onCommit, register }) {
   });
   knob.addEventListener('wheel', (e) => {
     e.preventDefault();
-    moveTo(pos + (e.deltaY < 0 ? 1 : -1) * (e.shiftKey ? 0.002 : 0.02));
+    moveTo(pos + (e.deltaY < 0 ? 1 : -1) * (e.shiftKey ? 0.002 : 0.02) * span);
     onCommit(pos);
   }, { passive: false });
   return knob;
@@ -5929,7 +5934,10 @@ function fieldGrab(f) {
   const axes = [];
   for (const [axis, paramId] of Object.entries(f.drag ?? {})) {
     if (f.driven?.[paramId]) continue; // something else is moving it
-    axes.push({ axis, paramId, from: figurePosition(f, axis) });
+    // How far the position runs, past 0 or 1 for a control that goes beyond its nominal range:
+    // the whole of the picture is the whole of it.
+    const [lo, hi] = f.reach?.[paramId] ?? [0, 1];
+    axes.push({ axis, paramId, from: figurePosition(f, axis), lo, hi });
   }
   if (!axes.length) return null;
   // A two-axis figure is an x-y control: both parameters follow the hand at once, in one request
@@ -5941,7 +5949,7 @@ function fieldGrab(f) {
     at: (dx, dy) => ({
       params: axes.map((a) => ({
         id: a.paramId,
-        position: Math.min(1, Math.max(0, a.from + (a.axis === 'y' ? -dy : dx))),
+        position: Math.min(a.hi, Math.max(a.lo, a.from + (a.axis === 'y' ? -dy : dx) * (a.hi - a.lo))),
       })),
     }),
   };

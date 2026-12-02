@@ -190,6 +190,23 @@ function defineParam(deviceId, spec, seen) {
   if (!isFiniteNumber(min) || !isFiniteNumber(max)) fail(deviceId, `param "${id}" needs numeric min and max`);
   if (!(max > min)) fail(deviceId, `param "${id}": max must be above min`);
 
+  // Values past the knob's nominal ends: `beyond: { min, max }` (either or both) lets a linear
+  // control go further than `min` and `max` without moving what a position between them means.
+  // A position is still `min` at 0 and `max` at 1, as it always was - so a `.param()` number, a
+  // knob() or slider() in the code, a MIDI mapping and a saved song keep their meaning - and runs
+  // on past them, a position below 0 down to `beyond.min` and one above 1 up to `beyond.max`. The
+  // device window's own knob sweeps the whole of it.
+  let beyond = null;
+  if (spec.beyond !== undefined) {
+    const b = spec.beyond ?? {};
+    const lo = b.min ?? spec.min;
+    const hi = b.max ?? spec.max;
+    if (options || open || curve !== 'lin' || !isFiniteNumber(lo) || !isFiniteNumber(hi) || lo > spec.min || hi < spec.max || (lo === spec.min && hi === spec.max)) {
+      fail(deviceId, `param "${id}": beyond takes a min below the min or a max above the max, on a linear control`);
+    }
+    beyond = Object.freeze({ min: lo, max: hi });
+  }
+
   const def = spec.default;
   if (!isFiniteNumber(def)) fail(deviceId, `param "${id}" needs a numeric default`);
   if (def < min || (!open && def > max)) fail(deviceId, `param "${id}": default ${def} is outside ${min}..${max}`);
@@ -274,6 +291,13 @@ function defineParam(deviceId, spec, seen) {
   if (typeof follow !== 'boolean') fail(deviceId, `param "${id}": follow is true or false`);
   if (follow && takes !== 'shape') fail(deviceId, `param "${id}": only a control that takes a curve can follow the note`);
 
+  // Whether a control in seconds also takes a division of the beat written like the sync options
+  // ("3/16", "1/8T", "1/4."): the scheduler turns it into seconds at the tempo, and follows the
+  // tempo as it moves (pattern-core's units.mjs).
+  const beats = spec.beats ?? false;
+  if (typeof beats !== 'boolean') fail(deviceId, `param "${id}": beats is true or false`);
+  if (beats && (options || !['s', 'ms'].includes(unit))) fail(deviceId, `param "${id}": only a control in seconds takes beats`);
+
   if (seen.has(normalizeKey(id))) fail(deviceId, `duplicate param id "${id}"`);
   if (seen.has(normalizeKey(name))) fail(deviceId, `param name "${name}" collides with another param's id or name`);
   seen.add(normalizeKey(id));
@@ -305,6 +329,8 @@ function defineParam(deviceId, spec, seen) {
     saved,
     latch,
     follow,
+    beats,
+    beyond,
     group: String(spec.group ?? '').trim() || null,
     description: String(spec.description ?? '').trim() || null,
   });
@@ -670,9 +696,23 @@ function clampParam(param, value) {
   let v = Number(value);
   if (!Number.isFinite(v)) return param.default;
   if (param.step) v = Math.round(v / param.step) * param.step;
-  if (v < param.min) return param.min;
-  if (v > param.max && !param.open) return param.max;
+  const lo = param.beyond ? param.beyond.min : param.min;
+  const hi = param.beyond ? param.beyond.max : param.max;
+  if (v < lo) return lo;
+  if (v > hi && !param.open) return hi;
   return v;
+}
+
+/**
+ * How far a control's position runs: 0 to 1, or past either end for a control that goes beyond
+ * its nominal range (`beyond`), or with no top for an open one.
+ */
+function positionBounds(param) {
+  if (param.beyond) {
+    const span = param.max - param.min;
+    return [(param.beyond.min - param.min) / span, (param.beyond.max - param.min) / span];
+  }
+  return [0, param.open ? Infinity : 1];
 }
 
 /**
@@ -686,8 +726,10 @@ function clampParam(param, value) {
  * reads. The knob and the readout go through the same function, so the three can never disagree.
  */
 function denormalize(param, position) {
-  // An open control's position runs past 1 for a value past the knob's reach (see defineParam).
-  const t = Math.min(param.open ? Infinity : 1, Math.max(0, Number(position) || 0));
+  // An open control's position runs past 1 for a value past the knob's reach, and one that goes
+  // beyond its range past either end (see defineParam).
+  const [lo, hi] = positionBounds(param);
+  const t = Math.min(hi, Math.max(lo, Number(position) || 0));
   let v;
   if (param.curve === 'exp') {
     v = param.min * Math.pow(param.max / param.min, t);
@@ -716,7 +758,8 @@ function normalize(param, value) {
   } else {
     t = (v - param.min) / (param.max - param.min);
   }
-  return Math.min(param.open ? Infinity : 1, Math.max(0, t));
+  const [lo, hi] = positionBounds(param);
+  return Math.min(hi, Math.max(lo, t));
 }
 
 /**
@@ -927,8 +970,9 @@ function widestText(param, extras = null) {
     return Math.max(0, ...labels.filter((s) => typeof s === 'string').map((s) => s.length));
   }
   if (param.ui === 'toggle') return 3;
-  const hi = param.open ? param.max * 10 : param.max;
-  let widest = fixed(param.min, hi, decimalsFor(param), param.unit);
+  // A control that goes beyond its range keeps room for the far ends too.
+  const hi = param.open ? param.max * 10 : (param.beyond?.max ?? param.max);
+  let widest = fixed(param.beyond?.min ?? param.min, hi, decimalsFor(param), param.unit);
   const alt = param.alt;
   if (alt) widest = Math.max(widest, fixed(alt.min, alt.max, decimalsFor({ decimals: null, step: null, min: alt.min, max: alt.max }), alt.unit));
   return widest;
@@ -7956,6 +8000,17 @@ const COMB_MAX_SEC = 0.05;
 const ALLPASS_STAGES = 4;
 
 /**
+ * Below zero the resonance is ANTI-resonance: the response at the cutoff dips into a notch,
+ * deeper toward -1. On the classical shapes, the peak and the circuit models the filter runs as
+ * it does at zero and a notch at the cutoff follows it - a bandpass taken back out of the signal,
+ * by as much as the resonance is below zero, of this width (on the core's resonance scale: a Q of
+ * about one). On the comb and the allpass, the copy they sum with the signal turns over instead,
+ * so the cutoff (and each of the comb's teeth) goes from a peak through flat to a notch. The notch
+ * and the formant bank have no anti-resonance: below zero they are as they are at zero.
+ */
+const DIP_RESONANCE = 0.5;
+
+/**
  * Every filter response behind one interface, so a device switching mode does not switch code.
  *
  * The four classical shapes and their slopes come off a state-variable core; the circuit models
@@ -7984,6 +8039,12 @@ class MultiFilter {
     // Three bandpasses for the formant mode, and the mix that picks the vowel.
     this.formant = [new Svf(sampleRate), new Svf(sampleRate), new Svf(sampleRate)];
     this.formantGain = new Float64Array(3);
+    // Anti-resonance (see DIP_RESONANCE): the notch's bandpass and how deep it goes, and the sign
+    // the comb's and the allpass's copies are summed with.
+    this.dip = new Svf(sampleRate);
+    this.dipDepth = 0;
+    this.combMix = 1;
+    this.apMix = 1;
   }
 
   reset() {
@@ -7995,6 +8056,7 @@ class MultiFilter {
     this.combAt = 0;
     for (const a of this.allpass) a.reset();
     for (const f of this.formant) f.reset();
+    this.dip.reset();
   }
 
   set drive(value) { this.analog.setDrive(value); }
@@ -8004,6 +8066,16 @@ class MultiFilter {
 
   /** Tunes whichever structure the mode uses. Cheap for the ones it does not. */
   setCutoff(hz, resonance, mode) {
+    // Below zero, the filter as it is at zero with an anti-resonance (see DIP_RESONANCE).
+    const anti = resonance < 0 ? Math.min(1, -resonance) : 0;
+    if (anti > 0) resonance = 0;
+    const nyquist = this.sampleRate * 0.5;
+    const f = Math.min(nyquist * 0.49, Math.max(MIN_CUTOFF_HZ, hz));
+    const turns = mode === MODE.comb || mode === MODE.allpass;
+    const dips = !turns && mode !== MODE.notch && mode !== MODE.formant;
+    this._setDip(dips ? anti : 0, f);
+    this.combMix = 1 - 2 * (turns ? anti : 0);
+    this.apMix = this.combMix;
     // The circuit models run oversampled, so they take their own ceiling rather than this one.
     const model = ANALOG_OF_MODE[mode] ?? -1;
     if (model >= 0) {
@@ -8012,8 +8084,6 @@ class MultiFilter {
       this.analog.setResonance(resonance);
       return;
     }
-    const nyquist = this.sampleRate * 0.5;
-    const f = Math.min(nyquist * 0.49, Math.max(MIN_CUTOFF_HZ, hz));
     switch (mode) {
       case MODE['lowpass 6']:
       case MODE['highpass 6']:
@@ -8070,8 +8140,22 @@ class MultiFilter {
     }
   }
 
+  /** The anti-resonance's notch: `depth` 0..1 at `hz`. Starts from rest whenever it comes in. */
+  _setDip(depth, hz) {
+    if (depth > 0) {
+      if (this.dipDepth === 0) this.dip.reset();
+      this.dip.setCutoff(hz, DIP_RESONANCE);
+    }
+    this.dipDepth = depth;
+  }
+
   /** Takes another's tuning, for the other channel of a stereo pair. */
   follow(other) {
+    if (other.dipDepth > 0 && this.dipDepth === 0) this.dip.reset();
+    this.dip.follow(other.dip);
+    this.dipDepth = other.dipDepth;
+    this.combMix = other.combMix;
+    this.apMix = other.apMix;
     this.svf[0].follow(other.svf[0]);
     this.svf[1].follow(other.svf[1]);
     this.analog.follow(other.analog);
@@ -8099,6 +8183,13 @@ class MultiFilter {
   }
 
   next(x, mode) {
+    const y = this._next(x, mode);
+    if (this.dipDepth === 0) return y;
+    // The anti-resonance's notch: the normalized band at the cutoff taken back out.
+    return y - this.dip.next(y, 2) * this.dip.k * this.dipDepth;
+  }
+
+  _next(x, mode) {
     if ((ANALOG_OF_MODE[mode] ?? -1) >= 0) return this.analog.process(x);
     switch (mode) {
       case MODE['lowpass 6']:
@@ -8127,14 +8218,14 @@ class MultiFilter {
         this.comb[this.combAt] = Number.isFinite(write) ? write : 0;
         this.combAt = (this.combAt + 1) % this.comb.length;
         // Summed rather than replaced: a comb is the sound of a signal against a copy of itself.
-        return (x + read) * 0.5;
+        return (x + read * this.combMix) * 0.5;
       }
       case MODE.allpass: {
         let y = x + this.apFb * (this.apGain ?? 0);
         for (const stage of this.allpass) y = stage.next(y);
         this.apFb = Number.isFinite(y) ? y : 0;
         // The phase-turned copy against the original, which is where the notches come from.
-        return (x + y) * 0.5;
+        return (x + y * this.apMix) * 0.5;
       }
       case MODE.formant: {
         let y = 0;
@@ -12421,6 +12512,12 @@ const FLOOR = 1e-20;
  */
 const MOD_DEPTH = 48;
 
+/**
+ * How long a freeze takes to close and to open again, in seconds. Held, the network keeps all it
+ * has: no feedback loss, no damping and no new input, the Householder matrix being lossless.
+ */
+const REVERB_FREEZE_SEC = 0.02;
+
 /** A delay line with a movable read point, sized once and never reallocated. */
 class DelayLine {
   constructor(maxSamples) {
@@ -12528,7 +12625,14 @@ class Reverb {
     this.modDepth = 0;
     this.lowCutState = 0;
     this.lowCutCoef = 0;
+    // A freeze: where it is going (0 or 1), how far it is held now, and how far it moves a sample.
+    this.freezeTo = 0;
+    this.hold = 0;
+    this.holdStep = 1 / (REVERB_FREEZE_SEC * sampleRate);
   }
+
+  /** Holds the tail as it is (on), or lets it decay again (off), crossing over in REVERB_FREEZE_SEC. */
+  setFreeze(on) { this.freezeTo = on ? 1 : 0; }
 
   reset() {
     for (const l of this.lines) l.reset();
@@ -12538,6 +12642,7 @@ class Reverb {
     this.damp.fill(0);
     this.preDelay.reset();
     this.lowCutState = 0;
+    this.hold = 0;
   }
 
   /**
@@ -12597,16 +12702,31 @@ class Reverb {
       this.modPhase += modRate;
       if (this.modPhase > Math.PI * 2) this.modPhase -= Math.PI * 2;
 
+      // Held, the loop gain goes to one, the damping opens and the input stops coming in.
+      if (this.hold !== this.freezeTo) {
+        this.hold = this.freezeTo > this.hold ? Math.min(1, this.hold + this.holdStep) : Math.max(0, this.hold - this.holdStep);
+      }
+      const hold = this.hold;
+      const gain = hold === 0 ? g : g + (1 - g) * hold;
+      const dampK = hold === 0 ? dampCoef : dampCoef + (1 - dampCoef) * hold;
+      const inGain = hold === 0 ? INPUT_GAIN : INPUT_GAIN * (1 - hold);
+
       // Read every line, damp it, and sum for the matrix.
       let sum = 0;
       for (let k = 0; k < 8; k++) {
         const wobble = this.modDepth > 0 ? this.modDepth * Math.sin(this.modPhase + k) : 0;
-        const want = lengths[k] * size + wobble;
+        let want = lengths[k] * size + wobble;
+        // Held, each length settles on a whole number of samples, so the lines are copied round
+        // rather than interpolated - which would take a little of the top on every pass.
+        if (hold > 0) {
+          const whole = Math.round(lengths[k] * size);
+          want = whole + (want - whole) * (1 - hold);
+        }
         const delay = Math.min(lines[k].mask - 2, Math.max(2, want));
-        let v = this.modDepth > 0 ? lines[k].readLinear(delay) : lines[k].read(Math.round(delay));
+        let v = this.modDepth > 0 || hold > 0 ? lines[k].readLinear(delay) : lines[k].read(Math.round(delay));
         // A one-pole in each loop: the tail loses its top as it goes round, which is what stops
         // an algorithmic reverb sounding like a metal pipe.
-        damp[k] += dampCoef * (v - damp[k]);
+        damp[k] += dampK * (v - damp[k]);
         v = damp[k];
         fb[k] = v;
         sum += v;
@@ -12614,9 +12734,9 @@ class Reverb {
       const share = (2 / 8) * sum;
 
       for (let k = 0; k < 8; k++) {
-        const routed = (fb[k] - share) * g;
+        const routed = (fb[k] - share) * gain;
         // The input goes in on alternate lines from each side, so the two channels stay apart.
-        lines[k].write(routed + (k % 2 === 0 ? l : r) * INPUT_GAIN + FLOOR);
+        lines[k].write(routed + (k % 2 === 0 ? l : r) * inGain + FLOOR);
       }
 
       // Two different sums for the two outputs, so the result is genuinely stereo.
@@ -12849,7 +12969,23 @@ class ClockedLine {
 
   /** One sample into the line. */
   write(input) {
-    if (this.mode === 0) { this.line.write(input); return; }
+    this.line.write(this.encode(input));
+  }
+
+  /**
+   * One sample into a line being held (a delay's Freeze): `keep` is what the line already holds a
+   * whole loop back, written again untouched, and `hold` (0..1) how far the write has crossed
+   * over to it from `input`. Held all the way, the line is a loop that loses nothing - no filter,
+   * compander or rounding goes round it again - and its clock-side state waits where it was.
+   */
+  writeHeld(input, keep, hold) {
+    if (hold >= 1) { this.line.write(keep); return; }
+    this.line.write(this.encode(input) * (1 - hold) + keep * hold);
+  }
+
+  /** What `input` is stored as: the clean line's sample, a bucket's charge or a chip's word. */
+  encode(input) {
+    if (this.mode === 0) return input;
     const x = this.carried(input);
     if (this.mode === 1) {
       // The compressor listens to its own output, so its detector and the expander's hear the
@@ -12865,14 +13001,12 @@ class ClockedLine {
       // shape of a loud one without draining a quiet one pass after pass. The compressor lifts a
       // quiet signal into the curve, so without it no level would be left alone.
       const e = BBD_DRIVE * this.env;
-      const s = (softClip(c * BBD_DRIVE) / BBD_DRIVE) * (1 + BBD_MAKEUP * e * e);
-      this.line.write(s);
-    } else {
-      const f = this.fixedPre.next(x, 0);
-      this.phase += this.step;
-      if (this.phase >= 1) { this.phase -= 1; this.held = this.word(f); }
-      this.line.write(this.held);
+      return (softClip(c * BBD_DRIVE) / BBD_DRIVE) * (1 + BBD_MAKEUP * e * e);
     }
+    const f = this.fixedPre.next(x, 0);
+    this.phase += this.step;
+    if (this.phase >= 1) { this.phase -= 1; this.held = this.word(f); }
+    return this.held;
   }
 
   /**
@@ -14170,9 +14304,10 @@ function parameterDescriptorsFor(descriptor) {
   const params = descriptor.params.map((p) => ({
     name: p.id,
     defaultValue: positionOfDefault(p),
-    minValue: 0,
-    // An open control's position runs past 1 for a value past the knob's reach (see defineParam).
-    maxValue: p.open ? 3.4e38 : 1,
+    // An open control's position runs past 1 for a value past the knob's reach, and one that goes
+    // beyond its range past either end (see defineParam).
+    minValue: positionBounds(p)[0],
+    maxValue: p.open ? 3.4e38 : positionBounds(p)[1],
     automationRate: p.rate === 'a' ? 'a-rate' : 'k-rate',
   }));
   if (descriptor.kind === 'synth') params.push({ name: TRACK_BEND_PARAM, defaultValue: 0, automationRate: 'a-rate' });

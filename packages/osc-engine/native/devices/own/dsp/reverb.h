@@ -37,6 +37,9 @@ constexpr double kFloor = 1e-20;
 /** How far Modulation 1 moves each delay line, in samples either way (reverb.mjs's MOD_DEPTH). */
 constexpr double kModDepth = 48;
 
+/** How long a freeze takes to close and to open again, in seconds (see the browser's). */
+constexpr double kReverbFreezeSec = 0.02;
+
 /**
  * A delay line with a movable read point, sized once and never reallocated.
  *
@@ -144,6 +147,13 @@ struct Reverb {
   double modDepth = 0;
   double lowCutState = 0;
   double lowCutCoef = 0;
+  // A freeze: where it is going (0 or 1), how far it is held now, and how far it moves a sample.
+  double freezeTo = 0;
+  double hold = 0;
+  double holdStep = 1;
+
+  /** Holds the tail as it is (on), or lets it decay again (off), crossing over in kReverbFreezeSec. */
+  void setFreeze(bool on) { freezeTo = on ? 1.0 : 0.0; }
 
   void init(double sr) {
     sampleRate = sr;
@@ -170,6 +180,9 @@ struct Reverb {
     modDepth = 0;
     lowCutState = 0;
     lowCutCoef = 0;
+    freezeTo = 0;
+    hold = 0;
+    holdStep = 1.0 / (kReverbFreezeSec * sr);
   }
 
   void reset() {
@@ -179,6 +192,7 @@ struct Reverb {
     for (int k = 0; k < 8; ++k) { feedback[k] = 0; damp[k] = 0; }
     preDelay.reset();
     lowCutState = 0;
+    hold = 0;
   }
 
   /** `decay` is the RT60 in seconds: how long the tail takes to fall by sixty decibels. */
@@ -221,17 +235,30 @@ struct Reverb {
       modPhase += modRate;
       if (modPhase > M_PI * 2) modPhase -= M_PI * 2;
 
+      // Held, the loop gain goes to one, the damping opens and the input stops coming in.
+      if (hold != freezeTo) {
+        hold = freezeTo > hold ? std::fmin(1.0, hold + holdStep) : std::fmax(0.0, hold - holdStep);
+      }
+      const double gain = hold == 0 ? decayGain : decayGain + (1 - decayGain) * hold;
+      const double dampK = hold == 0 ? dampCoef : dampCoef + (1 - dampCoef) * hold;
+      const double inGain = hold == 0 ? kInputGain : kInputGain * (1 - hold);
+
       // Read every line, damp it, and sum for the matrix.
       double sum = 0;
       for (int k = 0; k < 8; ++k) {
         const double wobble = modDepth > 0 ? modDepth * std::sin(modPhase + k) : 0;
-        const double want = lineLengths[k] * size + wobble;
+        double want = lineLengths[k] * size + wobble;
+        // Held, each length settles on a whole number of samples, so the lines are copied round.
+        if (hold > 0) {
+          const double whole = jsRound(lineLengths[k] * size);
+          want = whole + (want - whole) * (1 - hold);
+        }
         const double delay = clamp(want, 2.0, static_cast<double>(lines[k].mask - 2));
-        double v = modDepth > 0 ? lines[k].readLinear(delay)
+        double v = modDepth > 0 || hold > 0 ? lines[k].readLinear(delay)
                                 : lines[k].read(static_cast<int>(jsRound(delay)));
         // A one-pole in each loop: the tail loses its top as it goes round, which is what stops
         // an algorithmic reverb sounding like a metal pipe.
-        damp[k] += dampCoef * (v - damp[k]);
+        damp[k] += dampK * (v - damp[k]);
         v = damp[k];
         feedback[k] = v;
         sum += v;
@@ -239,9 +266,9 @@ struct Reverb {
       const double share = (2.0 / 8.0) * sum;
 
       for (int k = 0; k < 8; ++k) {
-        const double routed = (feedback[k] - share) * decayGain;
+        const double routed = (feedback[k] - share) * gain;
         // The input goes in on alternate lines from each side, so the channels stay apart.
-        lines[k].write(routed + (k % 2 == 0 ? l : r) * kInputGain + kFloor);
+        lines[k].write(routed + (k % 2 == 0 ? l : r) * inGain + kFloor);
       }
 
       // Two different sums for the two outputs, so the result is genuinely stereo.

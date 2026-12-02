@@ -188,8 +188,20 @@ struct ClockedLine {
   }
 
   /** One sample into the line. */
-  void write(double input) {
-    if (mode == 0) { line.write(input); return; }
+  void write(double input) { line.write(encode(input)); }
+
+  /**
+   * One sample into a line being held (a delay's Freeze): `keep`, what the line holds a whole
+   * loop back, written again untouched, crossed over to from `input` by `hold` (0..1).
+   */
+  void writeHeld(double input, double keep, double hold) {
+    if (hold >= 1) { line.write(keep); return; }
+    line.write(encode(input) * (1 - hold) + keep * hold);
+  }
+
+  /** What `input` is stored as: the clean line's sample, a bucket's charge or a chip's word. */
+  double encode(double input) {
+    if (mode == 0) return input;
     const double x = carried(input);
     if (mode == 1) {
       // The compressor listens to its own output, so it and the expander track through a decay.
@@ -199,14 +211,12 @@ struct ClockedLine {
       env += (level - env) * (level > env ? attack : release);
       // The saturation, made up so the round trip is unity on average (see the browser's).
       const double e = kBbdDrive * env;
-      const double s = (softClip(c * kBbdDrive) / kBbdDrive) * (1 + kBbdMakeup * e * e);
-      line.write(s);
-    } else {
-      const double f = fixedPre.next(x, 0);
-      phase += step;
-      if (phase >= 1) { phase -= 1; held = word(f); }
-      line.write(held);
+      return (softClip(c * kBbdDrive) / kBbdDrive) * (1 + kBbdMakeup * e * e);
     }
+    const double f = fixedPre.next(x, 0);
+    phase += step;
+    if (phase >= 1) { phase -= 1; held = word(f); }
+    return held;
   }
 
   /**

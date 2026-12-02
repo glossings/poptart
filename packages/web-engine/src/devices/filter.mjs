@@ -5,6 +5,9 @@
 // The cutoff and resonance are read PER SAMPLE when a signal moves them, which is what makes an
 // envelope on the cutoff a sweep rather than a staircase - the one thing a stock biquad node
 // cannot do, since it retunes at the block rate and was the reason to write this.
+//
+// Below zero the resonance is anti-resonance: the response at the cutoff dips into a notch,
+// deeper toward -1 (dsp/filters.mjs's DIP_RESONANCE says how each mode does it).
 
 import { defineDevice } from '../descriptor.mjs';
 import { at, dbToGain, isMoving } from '../dsp/control.mjs';
@@ -21,6 +24,7 @@ export const FILTER_PRESETS = Object.freeze({
   combring: { mode: 11, cutoff: 220, resonance: 0.85, mix: 0.6 },
   vowel: { mode: 13, cutoff: 485, resonance: 0.8 },
   phasey: { mode: 12, cutoff: 800, resonance: 0.6, mix: 0.5 },
+  hollow: { cutoff: 1200, resonance: -0.85 },
 });
 
 export const FILTER = defineDevice({
@@ -35,7 +39,8 @@ export const FILTER = defineDevice({
     { id: 'mode', name: 'Mode', default: FILTER_MODES.indexOf('lowpass'), options: [...FILTER_MODES], rate: 'k',
       description: 'The numbered modes are slopes in decibels per octave. Comb tunes an echo to the cutoff, allpass is a fixed phaser, formant sweeps through five vowels. The rest are analog circuits. Ladder: the transistor four-pole, losing bass as the resonance rises and singing at the top. Diode: the diode four-pole of the classic bass line, rubbery, about 18 dB an octave, its peak moving with the resonance. Sallen: a two-pole whose clipped feedback screams. Statevar: a smooth two-pole that never quite sings, morphing through a notch. Cmos: a gritty, lopsided two-pole. Ota: a creamy four-pole that keeps its bass. Polar: a harsh two-pole whose integrators run out of slew. DiodePair: a two-pole of diode pairs with a squelchy peak.' },
     { id: 'cutoff', name: 'Cutoff', min: 20, max: 20000, default: 2000, unit: 'Hz', curve: 'exp' },
-    { id: 'resonance', name: 'Resonance', min: 0, max: 1, default: 0.2 },
+    { id: 'resonance', name: 'Resonance', min: 0, max: 1, beyond: { min: -1 }, default: 0.2,
+      description: 'How hard the filter rings at the cutoff. Below zero, down to -1, it dips there instead, into a notch at -1; the notch and formant modes go no lower than zero.' },
     { id: 'drive', name: 'Drive', min: 1, max: 8, default: 1, unit: 'x',
       active: { param: 'mode', is: [...DRIVEN_MODES] },
       description: 'Level into the circuit. Higher saturates its stages, and the resonance with them.' },

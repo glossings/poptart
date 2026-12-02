@@ -334,8 +334,10 @@ function paramTable(device) {
   const rows = device.params.map((p) => {
     const curve = CURVES[p.curve] ?? 0;
     return `    { ${cString(p.id)}, ${cString(p.name)}, ${cFloat(p.min)}, ${cFloat(p.max)}, `
-      + `${cFloat(normalize(p, p.default))}, ${cFloat(p.step ?? 0)}, ${cFloat(p.curveExp ?? 1)}, ${curve}, ${p.open ? 1 : 0} },`;
-    // (min, max, the default as a POSITION, the step, the pow exponent, the curve, whether it is open)
+      + `${cFloat(normalize(p, p.default))}, ${cFloat(p.step ?? 0)}, ${cFloat(p.curveExp ?? 1)}, ${curve}, ${p.open ? 1 : 0}`
+      + `${p.beyond ? `, 1, ${cFloat(p.beyond.min)}, ${cFloat(p.beyond.max)}` : ''} },`;
+    // (min, max, the default as a POSITION, the step, the pow exponent, the curve, whether it is
+    // open, and for a control that goes beyond its range: 1 and the lowest and highest values)
   });
   return `static const PdParamSpec k${device.id}Params[] = {\n${rows.join('\n')}\n};`;
 }
@@ -518,6 +520,10 @@ export function catalogJson(devices, internal = INTERNAL_IDS) {
       ...(p.saved === false ? { saved: false } : {}),
       // Read once when a hit starts (descriptor.mjs's latch): stepped to, never glided.
       ...(p.latch ? { latch: true } : {}),
+      // A control in seconds that also takes a division of the beat ("3/16"), at the tempo.
+      ...(p.beats ? { beats: true } : {}),
+      // Values past the knob's nominal ends, which positions below 0 and above 1 reach.
+      ...(p.beyond ? { beyond: { min: p.beyond.min, max: p.beyond.max } } : {}),
     })),
     // The named settings the device ships (descriptor.mjs's presets), filed as library presets.
     ...(Object.keys(d.presets ?? {}).length ? { presets: d.presets } : {}),

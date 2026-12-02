@@ -636,10 +636,11 @@ export class Sig {
    * whose values only exist engine-side, take signal bounds.
    */
   range(min, max) {
-    // A bound with a unit on it ("1x", "800hz") is its number, and the range is in that unit.
+    // A bound with a unit on it ("1x", "800hz") is its number, and the range is in that unit. A
+    // division of the beat ("1/8") is its beats, whichever way it was handed over.
     const unit = unitOfValue(min) ?? unitOfValue(max);
     if (unit) {
-      const plain = (b) => (typeof b === 'string' ? parseUnitValue(b)?.value ?? b : b);
+      const plain = (b) => divisionBeats(b) ?? (typeof b === 'string' ? parseUnitValue(b)?.value ?? b : b);
       const out = this._range(plain(min), plain(max));
       out.unit = unit;
       return out;
@@ -1790,11 +1791,14 @@ export class Sig {
     const text = typeof value === 'string' ? value : value instanceof Sig ? value.miniText : null;
     // The same goes for any option written whole on one of poptart's own controls: "fm osc",
     // "lowpass 24", a scale "D hirajoshi" (see wholeOptionValue).
-    const whole = typeof text === 'string'
-      ? (DIVISION_LABEL.test(text) ? text.trim() : wholeOptionValue(slot === 0 ? this.instrument : this.fxChain[slot - 1], name, text))
-      : null;
-    if (whole != null) {
-      value = new Sig(() => whole, { stepsForCycle: () => [{ start: 0, end: 1, value: whole }] });
+    if (typeof text === 'string' && DIVISION_LABEL.test(text)) {
+      const label = text.trim();
+      // In beats, for a control in seconds that takes them (a Delay's Time); an option's label on
+      // a switch (see units.mjs).
+      value = new Sig(() => label, { stepsForCycle: () => [{ start: 0, end: 1, value: label }], unit: 'beats' });
+    } else if (typeof text === 'string') {
+      const whole = wholeOptionValue(slot === 0 ? this.instrument : this.fxChain[slot - 1], name, text);
+      if (whole != null) value = new Sig(() => whole, { stepsForCycle: () => [{ start: 0, end: 1, value: whole }] });
     }
     // A knob or slider written straight into a list control names an option by its index; it is
     // told the options so it can show the name it is on (see widgets.mjs's rangedWidget).
@@ -7695,8 +7699,19 @@ function miniUnit(text) {
   return found[0] ?? null;
 }
 
+/**
+ * A division of the beat ("1/8", "3/16", "1/4.") as its beats, written as a string or handed over
+ * by the editor as mini("1/8", …) - which as mini notation would be 1 slowed by 8. null otherwise.
+ */
+function divisionBeats(x) {
+  const text = typeof x === 'string' ? x : x instanceof Sig && !x.unit ? x.miniText : null;
+  if (typeof text !== 'string' || !DIVISION_LABEL.test(text)) return null;
+  return parseUnitValue(text)?.value ?? null;
+}
+
 /** The unit `x` carries: a Sig's tag, or the one written on a string. */
 function unitOfValue(x) {
+  if (divisionBeats(x) != null) return 'beats';
   if (x instanceof Sig) return x.unit;
   if (typeof x === 'string') return parseUnitValue(x)?.unit ?? miniUnit(x);
   return null;

@@ -40,6 +40,7 @@ struct Device : pd_own::Device<ids::kCount> {
       for (int k = 0; k < 6; ++k) last[k] = want[k];
       haveLast = true;
     }
+    reverb.setFreeze(p[ids::freeze] >= 0.5);
 
     const float* inl = inL();
     const float* inr = inR();

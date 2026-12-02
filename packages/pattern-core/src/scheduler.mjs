@@ -26,7 +26,7 @@
 //    own note grid (withNoteGate), which is what the engine gates the native one from too.
 
 import { defScopeOf, withDefDeck } from './rolls.mjs';
-import { steadyValue, sampleBound, CHANNEL_DEFAULTS, channelDefault, GRAIN_CHANNELS, DEFAULT_BEND_RANGE, bendRangeWarning, bendIsMidi, LOOP_MODES, loopModeAt, channelAt, soundingEnd, timeShift, grooveVelScale, endEdgeStep, warnPattern, lfoRateHz, lfoPhaseCount, lfoShapes, resolvePreset, paramExpr, lfoRateChanges, envSettingsAt, ENV_SETTING_KEYS, withNoteGate, withEventSpan, noteGateFromGrid, withSampleLength, currentEventSpan, setTrackGate } from './signal.mjs';
+import { Sig, steadyValue, sampleBound, CHANNEL_DEFAULTS, channelDefault, GRAIN_CHANNELS, DEFAULT_BEND_RANGE, bendRangeWarning, bendIsMidi, LOOP_MODES, loopModeAt, channelAt, soundingEnd, timeShift, grooveVelScale, endEdgeStep, warnPattern, lfoRateHz, lfoPhaseCount, lfoShapes, resolvePreset, paramExpr, lfoRateChanges, envSettingsAt, ENV_SETTING_KEYS, withNoteGate, withEventSpan, noteGateFromGrid, withSampleLength, currentEventSpan, setTrackGate } from './signal.mjs';
 import { scalePitchClasses, parseScaleName, degreeToMidi, quantizeToScale, globalScale } from './notes.mjs';
 import { songSteps, stepsUnderShift, withClipShift } from './arrange.mjs';
 import { sliceSetIsEmpty } from './slices.mjs';
@@ -37,7 +37,7 @@ import { playsPads, withPadsNow, padPlayed } from './pads.mjs';
 import { probedRows, withRowProbe, rowStep } from './row-probe.mjs';
 import { stepLocs } from './mini.mjs';
 import { routePlan, routeLatencies, routeControlDefault, routeItems } from './route.mjs';
-import { deviceParamSpec, isCountSpec, unitConversion, unitPosition, unitTree, noteHz, midiHz, midiHzTree, takesHz } from './units.mjs';
+import { deviceParamSpec, isCountSpec, unitConversion, unitPosition, unitTree, noteHz, midiHz, midiHzTree, takesHz, secondsPerBeat, BEATS } from './units.mjs';
 import { plainText } from './eval-errors.mjs';
 import { ENV_DEFAULTS } from './envctl.mjs';
 
@@ -1135,6 +1135,8 @@ export class Scheduler {
       // A note on a control in hertz is that note's frequency.
       return takesHz(spec) ? { spec, divide: 1, notes: true } : null;
     }
+    // A division of the beat on a switch is the option's label, sent as written.
+    if (unit === BEATS && spec.options) return null;
     const conv = unitConversion(spec, unit);
     if (typeof conv === 'object') return conv;
     const key = `${c.slot}:${c.name}:${unit}`;
@@ -1144,6 +1146,12 @@ export class Scheduler {
       warnPattern(`[scheduler] "${c.name}" on ${device} can't take a value in ${unit}: ${conv}. It is left where it was; everything else on ${this.label ?? this.trackId} plays.`);
     }
     return false;
+  }
+
+  /** The seconds one beat lasts at the tempo, as a signal: the input a value in beats is scaled by. */
+  _perBeatSig() {
+    if (!this._perBeat) this._perBeat = new Sig((t, cps) => secondsPerBeat(cps ?? this.transport.cps));
+    return this._perBeat;
   }
 
   _expanded(sig) {
@@ -1171,12 +1179,15 @@ export class Scheduler {
           }) };
         }
       } else if (conv && !conv.count) {
-        c = { ...raw, sig: raw.sig.mapValue((v) => unitPosition(conv, v)) };
+        // Beats are seconds at the tempo of the moment each value is sent (see units.mjs).
+        c = { ...raw, sig: raw.sig.mapValue((v) => unitPosition(conv, v, this.transport.cps)) };
       }
       const converts = conv && (!conv.notes || midi);
       let node = paramExpr(raw.sig);
       if (converts && !node && canEval && engineSide) node = { k: 'leaf', sig: raw.sig };
-      if (converts && node) node = unitTree(conv, midi ? midiHzTree(node) : node);
+      // What the engine runs in beats is multiplied by an input polled like any other, the
+      // seconds a beat lasts, so a tempo that moves moves it too.
+      if (converts && node) node = unitTree(conv, midi ? midiHzTree(node) : node, conv.beats ? { k: 'leaf', sig: this._perBeatSig() } : null);
       if (!node) { entries.push(c); continue; }
       if (!canEval) {
         // Without the engine's help an expression is still its JavaScript - except audio, which

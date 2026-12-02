@@ -210,7 +210,23 @@ export class ClockedLine {
 
   /** One sample into the line. */
   write(input) {
-    if (this.mode === 0) { this.line.write(input); return; }
+    this.line.write(this.encode(input));
+  }
+
+  /**
+   * One sample into a line being held (a delay's Freeze): `keep` is what the line already holds a
+   * whole loop back, written again untouched, and `hold` (0..1) how far the write has crossed
+   * over to it from `input`. Held all the way, the line is a loop that loses nothing - no filter,
+   * compander or rounding goes round it again - and its clock-side state waits where it was.
+   */
+  writeHeld(input, keep, hold) {
+    if (hold >= 1) { this.line.write(keep); return; }
+    this.line.write(this.encode(input) * (1 - hold) + keep * hold);
+  }
+
+  /** What `input` is stored as: the clean line's sample, a bucket's charge or a chip's word. */
+  encode(input) {
+    if (this.mode === 0) return input;
     const x = this.carried(input);
     if (this.mode === 1) {
       // The compressor listens to its own output, so its detector and the expander's hear the
@@ -226,14 +242,12 @@ export class ClockedLine {
       // shape of a loud one without draining a quiet one pass after pass. The compressor lifts a
       // quiet signal into the curve, so without it no level would be left alone.
       const e = BBD_DRIVE * this.env;
-      const s = (softClip(c * BBD_DRIVE) / BBD_DRIVE) * (1 + BBD_MAKEUP * e * e);
-      this.line.write(s);
-    } else {
-      const f = this.fixedPre.next(x, 0);
-      this.phase += this.step;
-      if (this.phase >= 1) { this.phase -= 1; this.held = this.word(f); }
-      this.line.write(this.held);
+      return (softClip(c * BBD_DRIVE) / BBD_DRIVE) * (1 + BBD_MAKEUP * e * e);
     }
+    const f = this.fixedPre.next(x, 0);
+    this.phase += this.step;
+    if (this.phase >= 1) { this.phase -= 1; this.held = this.word(f); }
+    return this.held;
   }
 
   /**

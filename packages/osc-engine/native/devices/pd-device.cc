@@ -12,9 +12,11 @@
 #include <cstring>
 
 float pd_denormalize(const PdParamSpec& spec, float position) {
+    float lo, hi;
+    pd_position_bounds(spec, lo, hi);
     float t = position;
-    if (!(t > 0.f)) t = 0.f;        // also catches NaN, which clamps to the bottom of the range
-    if (t > 1.f && !spec.open) t = 1.f;
+    if (!(t > lo)) t = lo;          // also catches NaN, which clamps to the bottom of the range
+    if (t > hi && !spec.open) t = hi;
     float v;
     switch (spec.curve) {
         case kPdExponential:
@@ -43,8 +45,10 @@ float pd_denormalize(const PdParamSpec& spec, float position) {
     if (!std::isfinite(v)) return spec.min;
     // The step is what makes an enum land on an engine and a semitone knob on a whole step.
     if (spec.step > 0.f) v = std::round(v / spec.step) * spec.step;
-    if (v < spec.min) return spec.min;
-    if (v > spec.max && !spec.open) return spec.max;
+    const float low = spec.beyond ? spec.low : spec.min;
+    const float high = spec.beyond ? spec.high : spec.max;
+    if (v < low) return low;
+    if (v > high && !spec.open) return high;
     return v;
 }
 

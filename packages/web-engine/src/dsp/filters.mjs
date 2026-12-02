@@ -327,6 +327,17 @@ const COMB_MAX_SEC = 0.05;
 const ALLPASS_STAGES = 4;
 
 /**
+ * Below zero the resonance is ANTI-resonance: the response at the cutoff dips into a notch,
+ * deeper toward -1. On the classical shapes, the peak and the circuit models the filter runs as
+ * it does at zero and a notch at the cutoff follows it - a bandpass taken back out of the signal,
+ * by as much as the resonance is below zero, of this width (on the core's resonance scale: a Q of
+ * about one). On the comb and the allpass, the copy they sum with the signal turns over instead,
+ * so the cutoff (and each of the comb's teeth) goes from a peak through flat to a notch. The notch
+ * and the formant bank have no anti-resonance: below zero they are as they are at zero.
+ */
+const DIP_RESONANCE = 0.5;
+
+/**
  * Every filter response behind one interface, so a device switching mode does not switch code.
  *
  * The four classical shapes and their slopes come off a state-variable core; the circuit models
@@ -355,6 +366,12 @@ export class MultiFilter {
     // Three bandpasses for the formant mode, and the mix that picks the vowel.
     this.formant = [new Svf(sampleRate), new Svf(sampleRate), new Svf(sampleRate)];
     this.formantGain = new Float64Array(3);
+    // Anti-resonance (see DIP_RESONANCE): the notch's bandpass and how deep it goes, and the sign
+    // the comb's and the allpass's copies are summed with.
+    this.dip = new Svf(sampleRate);
+    this.dipDepth = 0;
+    this.combMix = 1;
+    this.apMix = 1;
   }
 
   reset() {
@@ -366,6 +383,7 @@ export class MultiFilter {
     this.combAt = 0;
     for (const a of this.allpass) a.reset();
     for (const f of this.formant) f.reset();
+    this.dip.reset();
   }
 
   set drive(value) { this.analog.setDrive(value); }
@@ -375,6 +393,16 @@ export class MultiFilter {
 
   /** Tunes whichever structure the mode uses. Cheap for the ones it does not. */
   setCutoff(hz, resonance, mode) {
+    // Below zero, the filter as it is at zero with an anti-resonance (see DIP_RESONANCE).
+    const anti = resonance < 0 ? Math.min(1, -resonance) : 0;
+    if (anti > 0) resonance = 0;
+    const nyquist = this.sampleRate * 0.5;
+    const f = Math.min(nyquist * 0.49, Math.max(MIN_CUTOFF_HZ, hz));
+    const turns = mode === MODE.comb || mode === MODE.allpass;
+    const dips = !turns && mode !== MODE.notch && mode !== MODE.formant;
+    this._setDip(dips ? anti : 0, f);
+    this.combMix = 1 - 2 * (turns ? anti : 0);
+    this.apMix = this.combMix;
     // The circuit models run oversampled, so they take their own ceiling rather than this one.
     const model = ANALOG_OF_MODE[mode] ?? -1;
     if (model >= 0) {
@@ -383,8 +411,6 @@ export class MultiFilter {
       this.analog.setResonance(resonance);
       return;
     }
-    const nyquist = this.sampleRate * 0.5;
-    const f = Math.min(nyquist * 0.49, Math.max(MIN_CUTOFF_HZ, hz));
     switch (mode) {
       case MODE['lowpass 6']:
       case MODE['highpass 6']:
@@ -441,8 +467,22 @@ export class MultiFilter {
     }
   }
 
+  /** The anti-resonance's notch: `depth` 0..1 at `hz`. Starts from rest whenever it comes in. */
+  _setDip(depth, hz) {
+    if (depth > 0) {
+      if (this.dipDepth === 0) this.dip.reset();
+      this.dip.setCutoff(hz, DIP_RESONANCE);
+    }
+    this.dipDepth = depth;
+  }
+
   /** Takes another's tuning, for the other channel of a stereo pair. */
   follow(other) {
+    if (other.dipDepth > 0 && this.dipDepth === 0) this.dip.reset();
+    this.dip.follow(other.dip);
+    this.dipDepth = other.dipDepth;
+    this.combMix = other.combMix;
+    this.apMix = other.apMix;
     this.svf[0].follow(other.svf[0]);
     this.svf[1].follow(other.svf[1]);
     this.analog.follow(other.analog);
@@ -470,6 +510,13 @@ export class MultiFilter {
   }
 
   next(x, mode) {
+    const y = this._next(x, mode);
+    if (this.dipDepth === 0) return y;
+    // The anti-resonance's notch: the normalized band at the cutoff taken back out.
+    return y - this.dip.next(y, 2) * this.dip.k * this.dipDepth;
+  }
+
+  _next(x, mode) {
     if ((ANALOG_OF_MODE[mode] ?? -1) >= 0) return this.analog.process(x);
     switch (mode) {
       case MODE['lowpass 6']:
@@ -498,14 +545,14 @@ export class MultiFilter {
         this.comb[this.combAt] = Number.isFinite(write) ? write : 0;
         this.combAt = (this.combAt + 1) % this.comb.length;
         // Summed rather than replaced: a comb is the sound of a signal against a copy of itself.
-        return (x + read) * 0.5;
+        return (x + read * this.combMix) * 0.5;
       }
       case MODE.allpass: {
         let y = x + this.apFb * (this.apGain ?? 0);
         for (const stage of this.allpass) y = stage.next(y);
         this.apFb = Number.isFinite(y) ? y : 0;
         // The phase-turned copy against the original, which is where the notches come from.
-        return (x + y) * 0.5;
+        return (x + y * this.apMix) * 0.5;
       }
       case MODE.formant: {
         let y = 0;

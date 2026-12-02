@@ -186,6 +186,23 @@ function defineParam(deviceId, spec, seen) {
   if (!isFiniteNumber(min) || !isFiniteNumber(max)) fail(deviceId, `param "${id}" needs numeric min and max`);
   if (!(max > min)) fail(deviceId, `param "${id}": max must be above min`);
 
+  // Values past the knob's nominal ends: `beyond: { min, max }` (either or both) lets a linear
+  // control go further than `min` and `max` without moving what a position between them means.
+  // A position is still `min` at 0 and `max` at 1, as it always was - so a `.param()` number, a
+  // knob() or slider() in the code, a MIDI mapping and a saved song keep their meaning - and runs
+  // on past them, a position below 0 down to `beyond.min` and one above 1 up to `beyond.max`. The
+  // device window's own knob sweeps the whole of it.
+  let beyond = null;
+  if (spec.beyond !== undefined) {
+    const b = spec.beyond ?? {};
+    const lo = b.min ?? spec.min;
+    const hi = b.max ?? spec.max;
+    if (options || open || curve !== 'lin' || !isFiniteNumber(lo) || !isFiniteNumber(hi) || lo > spec.min || hi < spec.max || (lo === spec.min && hi === spec.max)) {
+      fail(deviceId, `param "${id}": beyond takes a min below the min or a max above the max, on a linear control`);
+    }
+    beyond = Object.freeze({ min: lo, max: hi });
+  }
+
   const def = spec.default;
   if (!isFiniteNumber(def)) fail(deviceId, `param "${id}" needs a numeric default`);
   if (def < min || (!open && def > max)) fail(deviceId, `param "${id}": default ${def} is outside ${min}..${max}`);
@@ -270,6 +287,13 @@ function defineParam(deviceId, spec, seen) {
   if (typeof follow !== 'boolean') fail(deviceId, `param "${id}": follow is true or false`);
   if (follow && takes !== 'shape') fail(deviceId, `param "${id}": only a control that takes a curve can follow the note`);
 
+  // Whether a control in seconds also takes a division of the beat written like the sync options
+  // ("3/16", "1/8T", "1/4."): the scheduler turns it into seconds at the tempo, and follows the
+  // tempo as it moves (pattern-core's units.mjs).
+  const beats = spec.beats ?? false;
+  if (typeof beats !== 'boolean') fail(deviceId, `param "${id}": beats is true or false`);
+  if (beats && (options || !['s', 'ms'].includes(unit))) fail(deviceId, `param "${id}": only a control in seconds takes beats`);
+
   if (seen.has(normalizeKey(id))) fail(deviceId, `duplicate param id "${id}"`);
   if (seen.has(normalizeKey(name))) fail(deviceId, `param name "${name}" collides with another param's id or name`);
   seen.add(normalizeKey(id));
@@ -301,6 +325,8 @@ function defineParam(deviceId, spec, seen) {
     saved,
     latch,
     follow,
+    beats,
+    beyond,
     group: String(spec.group ?? '').trim() || null,
     description: String(spec.description ?? '').trim() || null,
   });
@@ -666,9 +692,23 @@ export function clampParam(param, value) {
   let v = Number(value);
   if (!Number.isFinite(v)) return param.default;
   if (param.step) v = Math.round(v / param.step) * param.step;
-  if (v < param.min) return param.min;
-  if (v > param.max && !param.open) return param.max;
+  const lo = param.beyond ? param.beyond.min : param.min;
+  const hi = param.beyond ? param.beyond.max : param.max;
+  if (v < lo) return lo;
+  if (v > hi && !param.open) return hi;
   return v;
+}
+
+/**
+ * How far a control's position runs: 0 to 1, or past either end for a control that goes beyond
+ * its nominal range (`beyond`), or with no top for an open one.
+ */
+export function positionBounds(param) {
+  if (param.beyond) {
+    const span = param.max - param.min;
+    return [(param.beyond.min - param.min) / span, (param.beyond.max - param.min) / span];
+  }
+  return [0, param.open ? Infinity : 1];
 }
 
 /**
@@ -682,8 +722,10 @@ export function clampParam(param, value) {
  * reads. The knob and the readout go through the same function, so the three can never disagree.
  */
 export function denormalize(param, position) {
-  // An open control's position runs past 1 for a value past the knob's reach (see defineParam).
-  const t = Math.min(param.open ? Infinity : 1, Math.max(0, Number(position) || 0));
+  // An open control's position runs past 1 for a value past the knob's reach, and one that goes
+  // beyond its range past either end (see defineParam).
+  const [lo, hi] = positionBounds(param);
+  const t = Math.min(hi, Math.max(lo, Number(position) || 0));
   let v;
   if (param.curve === 'exp') {
     v = param.min * Math.pow(param.max / param.min, t);
@@ -712,7 +754,8 @@ export function normalize(param, value) {
   } else {
     t = (v - param.min) / (param.max - param.min);
   }
-  return Math.min(param.open ? Infinity : 1, Math.max(0, t));
+  const [lo, hi] = positionBounds(param);
+  return Math.min(hi, Math.max(lo, t));
 }
 
 /**
@@ -923,8 +966,9 @@ export function widestText(param, extras = null) {
     return Math.max(0, ...labels.filter((s) => typeof s === 'string').map((s) => s.length));
   }
   if (param.ui === 'toggle') return 3;
-  const hi = param.open ? param.max * 10 : param.max;
-  let widest = fixed(param.min, hi, decimalsFor(param), param.unit);
+  // A control that goes beyond its range keeps room for the far ends too.
+  const hi = param.open ? param.max * 10 : (param.beyond?.max ?? param.max);
+  let widest = fixed(param.beyond?.min ?? param.min, hi, decimalsFor(param), param.unit);
   const alt = param.alt;
   if (alt) widest = Math.max(widest, fixed(alt.min, alt.max, decimalsFor({ decimals: null, step: null, min: alt.min, max: alt.max }), alt.unit));
   return widest;

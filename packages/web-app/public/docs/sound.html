@@ -61,9 +61,9 @@
           <tr><td><code>Filterbank</code> · <code>Resonator</code></td><td>filter banks whose band levels <code>Shape</code> moves, scrolled across the bands, rippling across them or on random lines of their own, and <code>Levels</code> steps, a cycle of a pattern at a time · narrow ringing bands on every note of the track's scale, or on the notes another track holds, with <code>.midi()</code></td></tr>
           <tr><td><code>Distort</code> · <code>Overdrive</code> · <code>Crush</code> · <code>Grit</code></td><td>waveshaping, with curves you draw as named shapes · band-limited drive · bits and rate · noise that follows the signal, then drive, crush and compression</td></tr>
           <tr><td><code>Compressor</code> · <code>Multiband</code> · <code>Limiter</code> · <code>Ducker</code></td><td>dynamics; the compressor and ducker take a sidechain</td></tr>
-          <tr><td><code>Delay</code> · <code>GrainEcho</code> · <code>Stutter</code></td><td>stereo delay, its line clean, a bucket-brigade (<code>bbd</code>) or a lo-fi chip (<code>lofi</code>), its <code>Time</code> following a patched signal every sample · grain delay · synced repeats</td></tr>
+          <tr><td><code>Delay</code> · <code>GrainEcho</code> · <code>Stutter</code></td><td>stereo delay, its line clean, a bucket-brigade (<code>bbd</code>) or a lo-fi chip (<code>lofi</code>), its <code>Time</code> in seconds or a division of the beat and following a patched signal every sample, <code>Feedback</code> past one, a <code>Low Cut</code> in the loop and <code>Freeze</code> · grain delay, whose <code>Freeze</code> stops its buffer so the grains keep reading what it caught · synced repeats</td></tr>
           <tr><td><code>Chorus</code> · <code>Flanger</code> · <code>Phaser</code></td><td>modulation</td></tr>
-          <tr><td><code>Reverb</code> · <code>Spring</code> · <code>Convolver</code> · <code>CloudSeed</code> · <code>Galactic</code></td><td>algorithmic · a two-spring tank whose echoes arrive as rising or falling chirps, with a saturating driver, feedback past unity and <code>Shake</code> to knock it; notes routed in with <code>.midi()</code> tune it and ping it · impulse responses · two very large spaces</td></tr>
+          <tr><td><code>Reverb</code> · <code>Spring</code> · <code>Convolver</code> · <code>CloudSeed</code> · <code>Galactic</code></td><td>algorithmic, with <code>Freeze</code> to hold the tail · a two-spring tank whose echoes arrive as rising or falling chirps, with a saturating driver, feedback past unity and <code>Shake</code> to knock it; notes routed in with <code>.midi()</code> tune it and ping it · impulse responses · two very large spaces</td></tr>
           <tr><td><code>Clouds</code> · <code>FreqShift</code></td><td>granular processing · frequency shifting</td></tr>
           <tr><td><code>Shift</code> · <code>VocalShift</code></td><td>pitch and formant shifting: chords and whole mixes · one voice or line, with less delay</td></tr>
           <tr><td><code>Looper</code></td><td>a press of <code>Record</code> records the next pass of <code>Length</code> bars, starting and ending on that grid; the first pass sets the loop and the rest overdub onto it, the input always recorded at full and the loop kept at full; <code>Mix</code> is what is heard, the input against the loop; <code>Undo</code> takes the last overdub back out; <code>Play</code> stops the loop and keeps it, and starts it from its top on the next bar; <code>Slot</code> picks one of eight loops, the change landing on the next bar; tape-style speed and reverse, and <code>Clear</code> to start again. Loops last through re-evaluations</td></tr>
@@ -86,11 +86,32 @@ pulse: note("e1*8").synth("Braids").param("Shape", "'Saw Sub'")
           its bass. The two-poles take <code>Morph</code>, lowpass to bandpass to highpass:
           <code>sallen</code> screams as its clipped feedback bites, <code>statevar</code> is smooth and runs
           through a notch instead of a band, <code>cmos</code> grinds, <code>polar</code> is hard and harsh, and
-          <code>diodepair</code> has a squelchy peak.
+          <code>diodepair</code> has a squelchy peak. Below 0, down to -1, the <code>Resonance</code> notches
+          instead of ringing: <code>.param("Resonance", -0.6)</code> dips the response at the cutoff, all
+          the way at -1. On <code>comb</code> and
+          <code>allpass</code> the peaks turn into notches; <code>notch</code> and <code>formant</code> stay as
+          they are at 0.
         </p>
         <pre data-run><code>acid: note("c2 c2 c3 &lt;eb2 g2&gt; c2 bb1 c3 f2").synth("Wavetable")
   .fx("Filter").param("Mode", "diode").param("Resonance", 0.85).param("Drive", 3)
   .param("Cutoff", saw(2).range(0.25, 0.6)).postgain(0.5)</code></pre>
+
+        <p>
+          <code>Delay</code>'s <code>Time</code> takes a division of the beat written like the
+          <code>Sync</code> options (<code>"3/16"</code>, <code>"1/8T"</code>, <code>"1/4."</code>), which
+          follows the tempo and can still be swept, so leave <code>Sync</code> on free and move it like any
+          other value. <code>Feedback</code> takes numbers past 1, up to 1.5
+          (<code>.param("Feedback", 1.2)</code>), and the window's knob turns that far: past 1 the repeats
+          grow on their own until the loop's saturation holds them. <code>Tone</code> and <code>Low Cut</code> narrow the loop from
+          either side, so each repeat is darker and thinner than the last. <code>Freeze</code> holds what is
+          in the loop, round and round with nothing lost and nothing new let in, until it is let go.
+          <code>Reverb</code>'s <code>Freeze</code> holds its tail the same way, and <code>GrainEcho</code>'s
+          stops writing into its buffer, so the grains keep reading what it caught.
+        </p>
+        <pre data-run><code>dub: s("~ sd").fx("Delay")
+  .param("Time", sine(0.1).range("3/16", "1/4"))
+  .param("Feedback", 0.8).param("Tone", 0.4).param("Low Cut", "300hz")
+  .param("Freeze", "&lt;0 0 0 1&gt;").postgain(0.6)</code></pre>
 
         <p>
           <code>Filterbank</code> and <code>Resonator</code> move their bands' levels with <code>Shape</code>. In

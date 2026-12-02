@@ -228,6 +228,12 @@ constexpr int kCombMax = static_cast<int>(kCombMaxSec * 192000.0) + 8;
  * A few hundred bytes of state per channel that is mostly asleep, against one filter that can be
  * any of these without the device knowing which.
  */
+/**
+ * Below zero the resonance is anti-resonance: a notch at the cutoff, deeper toward -1 (see the
+ * browser's filters.mjs). The notch's bandpass is tuned at this resonance, a Q of about one.
+ */
+constexpr double kDipResonance = 0.5;
+
 struct MultiFilter {
   double sampleRate = 48000.0;
   Svf svf[2];
@@ -244,9 +250,19 @@ struct MultiFilter {
   double apGain = 0;
   Svf formant[3];
   double formantGain[3] = { 0, 0, 0 };
+  // Anti-resonance: the notch's bandpass and its depth, and the sign the comb's and the
+  // allpass's copies are summed with.
+  Svf dip;
+  double dipDepth = 0;
+  double combMix = 1;
+  double apMix = 1;
 
   void init(double sr) {
     sampleRate = sr;
+    dip.init(sr);
+    dipDepth = 0;
+    combMix = 1;
+    apMix = 1;
     for (auto& f : svf) f.init(sr);
     analog.init(sr);
     for (auto& f : formant) f.init(sr);
@@ -264,13 +280,33 @@ struct MultiFilter {
     combAt = 0;
     for (auto& a : allpass) a.reset();
     for (auto& f : formant) f.reset();
+    dip.reset();
   }
 
   void setDrive(double value) { analog.setDrive(value); }
   void setMorph(double value) { analog.setMorph(value); }
 
   /** Tunes whichever structure the mode uses. Cheap for the ones it does not. */
+  /** The anti-resonance's notch: `depth` 0..1 at `hz`. Starts from rest whenever it comes in. */
+  void setDip(double depth, double hz) {
+    if (depth > 0) {
+      if (dipDepth == 0) dip.reset();
+      dip.setCutoff(hz, kDipResonance);
+    }
+    dipDepth = depth;
+  }
+
   void setCutoff(double hz, double resonance, int mode) {
+    // Below zero, the filter as it is at zero with an anti-resonance.
+    const double anti = resonance < 0 ? std::fmin(1.0, -resonance) : 0.0;
+    if (anti > 0) resonance = 0;
+    const double nyquist = sampleRate * 0.5;
+    const double f = std::fmin(nyquist * 0.49, std::fmax(kMinCutoffHz, hz));
+    const bool turns = mode == kComb || mode == kAllpassMode;
+    const bool dips = !turns && mode != kModeNotch && mode != kFormant;
+    setDip(dips ? anti : 0.0, f);
+    combMix = 1 - 2 * (turns ? anti : 0.0);
+    apMix = combMix;
     // The circuit models run oversampled, so they take their own ceiling rather than this one.
     const int model = analogOfMode(mode);
     if (model >= 0) {
@@ -279,8 +315,6 @@ struct MultiFilter {
       analog.setResonance(resonance);
       return;
     }
-    const double nyquist = sampleRate * 0.5;
-    const double f = std::fmin(nyquist * 0.49, std::fmax(kMinCutoffHz, hz));
     switch (mode) {
       case kLowpass6:
       case kHighpass6:
@@ -331,6 +365,11 @@ struct MultiFilter {
   }
 
   void follow(const MultiFilter& o) {
+    if (o.dipDepth > 0 && dipDepth == 0) dip.reset();
+    dip.follow(o.dip);
+    dipDepth = o.dipDepth;
+    combMix = o.combMix;
+    apMix = o.apMix;
     svf[0].follow(o.svf[0]);
     svf[1].follow(o.svf[1]);
     analog.follow(o.analog);
@@ -355,6 +394,13 @@ struct MultiFilter {
   }
 
   double next(double x, int mode) {
+    const double y = nextRaw(x, mode);
+    if (dipDepth == 0) return y;
+    // The anti-resonance's notch: the normalized band at the cutoff taken back out.
+    return y - dip.next(y, 2) * dip.k * dipDepth;
+  }
+
+  double nextRaw(double x, int mode) {
     if (analogOfMode(mode) >= 0) return analog.process(x);
     switch (mode) {
       case kLowpass6:
@@ -382,13 +428,13 @@ struct MultiFilter {
         comb[combAt] = isPlayable(write) ? static_cast<float>(write) : 0.f;
         combAt = (combAt + 1) % combSize;
         // Summed rather than replaced: a comb is a signal against a copy of itself.
-        return (x + read) * 0.5;
+        return (x + read * combMix) * 0.5;
       }
       case kAllpassMode: {
         double y = x + apFb * apGain;
         for (auto& stage : allpass) y = stage.next(y);
         apFb = isPlayable(y) ? y : 0;
-        return (x + y) * 0.5;
+        return (x + y * apMix) * 0.5;
       }
       case kFormant: {
         double y = 0;

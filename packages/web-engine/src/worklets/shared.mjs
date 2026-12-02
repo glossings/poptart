@@ -12,7 +12,7 @@
 // curve, per sample where a signal is moving the control and once where nothing is. That
 // conversion is here, once, so a synth and an effect and a ported module all do it the same way.
 
-import { TRACK_BEND_PARAM, denormalize } from '../descriptor.mjs';
+import { TRACK_BEND_PARAM, denormalize, positionBounds } from '../descriptor.mjs';
 
 /**
  * The processor's parameter descriptors, straight from the device's own.
@@ -29,9 +29,10 @@ export function parameterDescriptorsFor(descriptor) {
   const params = descriptor.params.map((p) => ({
     name: p.id,
     defaultValue: positionOfDefault(p),
-    minValue: 0,
-    // An open control's position runs past 1 for a value past the knob's reach (see defineParam).
-    maxValue: p.open ? 3.4e38 : 1,
+    // An open control's position runs past 1 for a value past the knob's reach, and one that goes
+    // beyond its range past either end (see defineParam).
+    minValue: positionBounds(p)[0],
+    maxValue: p.open ? 3.4e38 : positionBounds(p)[1],
     automationRate: p.rate === 'a' ? 'a-rate' : 'k-rate',
   }));
   if (descriptor.kind === 'synth') params.push({ name: TRACK_BEND_PARAM, defaultValue: 0, automationRate: 'a-rate' });

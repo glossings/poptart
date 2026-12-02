@@ -18,7 +18,7 @@
 // a picture that goes quietly stale the first time somebody tunes the original, and a wrong
 // picture is worse than a knob - the knob at least does not lie about what you are hearing.
 
-import { normalize } from './descriptor.mjs';
+import { normalize, positionBounds } from './descriptor.mjs';
 import { curveShape } from './dsp/adsr.mjs';
 import { gainComputer } from './devices/compressor.mjs';
 import { drawnWindow, grainWindow } from './devices/granular.mjs';
@@ -169,6 +169,13 @@ function figureData(descriptor, figure, values, opts) {
       ? Object.fromEntries(Object.values(figure.drag).map((role) => {
         const param = descriptor.params.find((p) => p.id === figure.params[role]);
         return [figure.params[role], param ? normalize(param, read(role) ?? param.default) : 0];
+      }))
+      : null,    // How far each dragged parameter's position runs: 0 to 1, or past either end for one that goes
+    // beyond its nominal range, so a drag across the whole picture covers the whole of it.
+    reach: figure.drag
+      ? Object.fromEntries(Object.values(figure.drag).map((role) => {
+        const param = descriptor.params.find((p) => p.id === figure.params[role]);
+        return [figure.params[role], param ? positionBounds(param) : [0, 1]];
       }))
       : null,
   };
@@ -357,7 +364,8 @@ function responseFigure(read, sampleRate, descriptor) {
   // The Analog's filter types are the Filter device's circuit modes of the same names.
   const mode = descriptor?.id === ANALOG.id ? analogResponse(read('mode') ?? 0) : Math.round(read('mode') ?? 0);
   const cutoff = read('cutoff') ?? 1000;
-  const resonance = Math.min(1, Math.max(0, read('resonance') ?? 0));
+  // Below zero on the Filter, anti-resonance; the Analog's filter goes no lower than zero.
+  const resonance = Math.min(1, Math.max(descriptor?.id === ANALOG.id ? 0 : -1, read('resonance') ?? 0));
   const modeName = FILTER_MODES[mode] ?? FILTER_MODES[0];
   const morph = read('morph') ?? 0;
 
@@ -430,6 +438,15 @@ const zPow = (omega, n) => ({ re: Math.cos(omega * n), im: -Math.sin(omega * n) 
  * pretending about, and its teeth land on the sample rate.
  */
 function transfer(filter, modeName, hz, sampleRate) {
+  const h = transferRaw(filter, modeName, hz, sampleRate);
+  if (!(filter.dipDepth > 0)) return h;
+  // Anti-resonance: the normalized band at the cutoff taken back out, as the filter does it.
+  const t = Math.tan((Math.PI * hz) / sampleRate);
+  const band = cScale(svfResponse(t / filter.dip.g, filter.dip.k, 'bandpass'), filter.dip.k * filter.dipDepth);
+  return cMul(h, cAdd(ONE, cScale(band, -1)));
+}
+
+function transferRaw(filter, modeName, hz, sampleRate) {
   // The circuit models answer for themselves, from the equations they run.
   if (DRIVEN_MODES.includes(modeName)) return filter.analog.transfer(hz);
   const omega = (2 * Math.PI * hz) / sampleRate;
@@ -474,7 +491,7 @@ function transfer(filter, modeName, hz, sampleRate) {
       // w[n] = x[n] + fb·w[n-L] and the output is (x + w[n-L])/2.
       const zL = zPow(omega, filter.combLen);
       const den = cAdd(ONE, cScale(zL, -filter.combFb));
-      return cScale(cAdd(ONE, cDiv(zL, den)), 0.5);
+      return cScale(cAdd(ONE, cScale(cDiv(zL, den), filter.combMix)), 0.5);
     }
     case 'allpass': {
       // Four first-order sections, then the chain against the original. The feedback round the
@@ -484,7 +501,7 @@ function transfer(filter, modeName, hz, sampleRate) {
       const one = cDiv(cAdd({ re: a, im: 0 }, z1), cAdd(ONE, cScale(z1, a)));
       const chain = cMul(cMul(one, one), cMul(one, one));
       const loop = cAdd(ONE, cScale(cMul(z1, chain), -filter.apGain));
-      return cScale(cAdd(ONE, cDiv(chain, loop)), 0.5);
+      return cScale(cAdd(ONE, cScale(cDiv(chain, loop), filter.apMix)), 0.5);
     }
     case 'formant': {
       let sum = { re: 0, im: 0 };

@@ -4,7 +4,8 @@
 // time, windowed, transposed and panned, with what comes out fed back into the buffer - so the
 // repeats smear and scatter instead of arriving whole. The grains are divided by how many
 // overlap and DC-blocked before they are heard or fed back, and what is heard is lifted by as
-// much as the grains canceled.
+// much as the grains canceled. Freeze stops the writing and stands the write head still, so the
+// grains go on reading what the buffer caught.
 
 #include "own/pd-own.h"
 #include "own/dsp/sync.h"
@@ -23,6 +24,8 @@ constexpr double kDcHz = 20.0;
 constexpr double kMatchSec = 0.03;
 /** The most the level match lifts the grains: 30 dB. */
 constexpr double kMatchMax = 32.0;
+/** How long Freeze takes to stop the writing, and to start it again. */
+constexpr double kFreezeSec = 0.01;
 /** Four seconds at 96 kHz. Above that rate the buffer stops growing and the delay is shorter. */
 constexpr int kCapacity = 384000;
 
@@ -50,6 +53,8 @@ struct Device : pd_own::Device<ids::kCount> {
   double dcInL = 0, dcInR = 0, dcOutL = 0, dcOutR = 0;
   double matchK = 0;
   double heard = 0, whole = 0;
+  double hold = 0;       // how far the writing is stopped (Freeze), 0..1
+  double holdStep = 1;
 
   void pd_init(double sr) {
     sampleRate = sr;
@@ -65,6 +70,8 @@ struct Device : pd_own::Device<ids::kCount> {
     dcInL = 0; dcInR = 0; dcOutL = 0; dcOutR = 0;
     matchK = std::exp(-1 / (kMatchSec * sr));
     heard = 0; whole = 0;
+    hold = 0;
+    holdStep = 1.0 / (kFreezeSec * sr);
   }
 
   void pd_transport(double tempo, double seconds) { (void)seconds; bpm = tempo; }
@@ -86,9 +93,13 @@ struct Device : pd_own::Device<ids::kCount> {
     float* outl = outL();
     float* outr = outR();
 
+    const double holdTo = p[ids::freeze] >= 0.5 ? 1.0 : 0.0;
     for (int i = 0; i < frames; ++i) {
       const double l = inl[i];
       const double r = inr[i];
+      if (hold != holdTo) hold = holdTo > hold ? std::fmin(1.0, hold + holdStep) : std::fmax(0.0, hold - holdStep);
+      // Held all the way, the write head stands still, and a grain gains on it by its whole rate.
+      const bool still = hold == 1;
       // Start a grain when one is due.
       if (--until <= 0) {
         // Guarded on the way into an int, which the browser's number does not have to be: a
@@ -110,10 +121,11 @@ struct Device : pd_own::Device<ids::kCount> {
           // A grain read faster than time passes gains on the write head by (rate - 1) samples a
           // sample, and one read slower falls behind. It has to stay inside the recorded audio
           // for its whole life; one too long to fit either way is shortened.
-          if (rate > 1 && (rate - 1) * len > size - 8) {
-            len = std::fmax(32.0, std::floor((size - 8) / (rate - 1)));
+          const double ahead = still ? rate : rate - 1;
+          if (ahead > 0 && ahead * len > size - 8) {
+            len = std::fmax(32.0, std::floor((size - 8) / ahead));
           }
-          const double gains = rate > 1 ? (rate - 1) * len : 0;
+          const double gains = ahead > 0 ? ahead * len : 0;
           const double loses = rate < 1 ? (1 - rate) * len : 0;
           const double start = std::fmin(size - 2 - loses, std::fmax(2 + gains, back + len * 0.5));
           g->len = len;
@@ -174,9 +186,18 @@ struct Device : pd_own::Device<ids::kCount> {
       // feedback for as long as the device lives.
       const double keepL = l + std::tanh(wetL * fb);
       const double keepR = r + std::tanh(wetR * fb);
-      bufL[write] = isPlayable(keepL) ? static_cast<float>(keepL) : 0.f;
-      bufR[write] = isPlayable(keepR) ? static_cast<float>(keepR) : 0.f;
-      write = (write + 1) % size;
+      // Freezing, what is written crosses over to what the buffer already holds; frozen, nothing is.
+      if (!still) {
+        double wl = isPlayable(keepL) ? keepL : 0.0;
+        double wr = isPlayable(keepR) ? keepR : 0.0;
+        if (hold > 0) {
+          wl = wl * (1 - hold) + bufL[write] * hold;
+          wr = wr * (1 - hold) + bufR[write] * hold;
+        }
+        bufL[write] = static_cast<float>(wl);
+        bufR[write] = static_cast<float>(wr);
+        write = (write + 1) % size;
+      }
       const double mix = ctl(ids::mix, i);
       outl[i] = static_cast<float>(l + (wetL * lift - l) * mix);
       outr[i] = static_cast<float>(r + (wetR * lift - r) * mix);

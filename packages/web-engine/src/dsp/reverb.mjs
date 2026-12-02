@@ -52,6 +52,12 @@ const FLOOR = 1e-20;
  */
 const MOD_DEPTH = 48;
 
+/**
+ * How long a freeze takes to close and to open again, in seconds. Held, the network keeps all it
+ * has: no feedback loss, no damping and no new input, the Householder matrix being lossless.
+ */
+const REVERB_FREEZE_SEC = 0.02;
+
 /** A delay line with a movable read point, sized once and never reallocated. */
 export class DelayLine {
   constructor(maxSamples) {
@@ -159,7 +165,14 @@ export class Reverb {
     this.modDepth = 0;
     this.lowCutState = 0;
     this.lowCutCoef = 0;
+    // A freeze: where it is going (0 or 1), how far it is held now, and how far it moves a sample.
+    this.freezeTo = 0;
+    this.hold = 0;
+    this.holdStep = 1 / (REVERB_FREEZE_SEC * sampleRate);
   }
+
+  /** Holds the tail as it is (on), or lets it decay again (off), crossing over in REVERB_FREEZE_SEC. */
+  setFreeze(on) { this.freezeTo = on ? 1 : 0; }
 
   reset() {
     for (const l of this.lines) l.reset();
@@ -169,6 +182,7 @@ export class Reverb {
     this.damp.fill(0);
     this.preDelay.reset();
     this.lowCutState = 0;
+    this.hold = 0;
   }
 
   /**
@@ -228,16 +242,31 @@ export class Reverb {
       this.modPhase += modRate;
       if (this.modPhase > Math.PI * 2) this.modPhase -= Math.PI * 2;
 
+      // Held, the loop gain goes to one, the damping opens and the input stops coming in.
+      if (this.hold !== this.freezeTo) {
+        this.hold = this.freezeTo > this.hold ? Math.min(1, this.hold + this.holdStep) : Math.max(0, this.hold - this.holdStep);
+      }
+      const hold = this.hold;
+      const gain = hold === 0 ? g : g + (1 - g) * hold;
+      const dampK = hold === 0 ? dampCoef : dampCoef + (1 - dampCoef) * hold;
+      const inGain = hold === 0 ? INPUT_GAIN : INPUT_GAIN * (1 - hold);
+
       // Read every line, damp it, and sum for the matrix.
       let sum = 0;
       for (let k = 0; k < 8; k++) {
         const wobble = this.modDepth > 0 ? this.modDepth * Math.sin(this.modPhase + k) : 0;
-        const want = lengths[k] * size + wobble;
+        let want = lengths[k] * size + wobble;
+        // Held, each length settles on a whole number of samples, so the lines are copied round
+        // rather than interpolated - which would take a little of the top on every pass.
+        if (hold > 0) {
+          const whole = Math.round(lengths[k] * size);
+          want = whole + (want - whole) * (1 - hold);
+        }
         const delay = Math.min(lines[k].mask - 2, Math.max(2, want));
-        let v = this.modDepth > 0 ? lines[k].readLinear(delay) : lines[k].read(Math.round(delay));
+        let v = this.modDepth > 0 || hold > 0 ? lines[k].readLinear(delay) : lines[k].read(Math.round(delay));
         // A one-pole in each loop: the tail loses its top as it goes round, which is what stops
         // an algorithmic reverb sounding like a metal pipe.
-        damp[k] += dampCoef * (v - damp[k]);
+        damp[k] += dampK * (v - damp[k]);
         v = damp[k];
         fb[k] = v;
         sum += v;
@@ -245,9 +274,9 @@ export class Reverb {
       const share = (2 / 8) * sum;
 
       for (let k = 0; k < 8; k++) {
-        const routed = (fb[k] - share) * g;
+        const routed = (fb[k] - share) * gain;
         // The input goes in on alternate lines from each side, so the two channels stay apart.
-        lines[k].write(routed + (k % 2 === 0 ? l : r) * INPUT_GAIN + FLOOR);
+        lines[k].write(routed + (k % 2 === 0 ? l : r) * inGain + FLOOR);
       }
 
       // Two different sums for the two outputs, so the result is genuinely stereo.

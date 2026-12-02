@@ -53,7 +53,26 @@ struct PdParamSpec {
    * value past it, and plays.
    */
   int open;
+  /**
+   * 1 = the control goes beyond its nominal range (descriptor.mjs's `beyond`): a linear control
+   * whose position still puts `min` at 0 and `max` at 1, and runs on below 0 down to `low` and
+   * above 1 up to `high`. 0 (any table that leaves these out) = min to max.
+   */
+  int beyond = 0;
+  float low = 0.f;
+  float high = 0.f;
 };
+
+/** How far a control's position runs: 0 to 1, or past either end for one that goes beyond it. */
+inline void pd_position_bounds(const PdParamSpec& spec, float& lo, float& hi) {
+  if (spec.beyond && spec.max != spec.min) {
+    lo = (spec.low - spec.min) / (spec.max - spec.min);
+    hi = (spec.high - spec.min) / (spec.max - spec.min);
+  } else {
+    lo = 0.f;
+    hi = 1.f;
+  }
+}
 
 /** Curve ids, matching the descriptor's own names. */
 enum PdCurve { kPdLinear = 0, kPdExponential = 1, kPdPower = 2, kPdSymmetric = 3 };

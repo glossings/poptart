@@ -638,9 +638,12 @@ private:
     /** A patched control's position at a sample of this block. */
     float audioPositionOf(int index, int offset) const {
         const float v = mAudioGain[index] * audioSample(mAudioBus[index], offset) + mAudioOffset[index];
-        if (!(v > 0.f)) return 0.f;   // and a NaN, which compares false either way
+        // A control that goes beyond its range runs past 0 or 1 (pd_position_bounds).
+        float lo = 0.f, hi = 1.f;
+        if (mInfo) pd_position_bounds(mInfo->params[index], lo, hi);
+        if (!(v > lo)) return lo;   // and a NaN, which compares false either way
         // An open control has no top: a position past 1 is a value past the knob's reach.
-        return v < 1.f || (mInfo && mInfo->params[index].open) ? v : 1.f;
+        return v < hi || (mInfo && mInfo->params[index].open) ? v : hi;
     }
 
     void next(int inNumSamples) {

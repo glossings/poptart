@@ -11,7 +11,7 @@ import { Scheduler } from './src/scheduler.mjs';
 import { parseUnitValue, registerDeviceParams, unitConversion, unitPosition, unitTree, deviceParamSpec } from './src/units.mjs';
 import { compileExpr } from '../web-engine/src/dsp/expr.mjs';
 
-registerDeviceParams([
+const CATALOG = [
   {
     id: 'FM',
     name: 'FM',
@@ -32,7 +32,17 @@ registerDeviceParams([
       { id: 'gain', name: 'Gain', min: -24, max: 24, curve: 'lin', unit: 'dB' },
     ],
   },
-]);
+  {
+    id: 'Delay',
+    name: 'Delay',
+    params: [
+      { id: 'sync', name: 'Sync', min: 0, max: 3, curve: 'lin', unit: '', options: ['free', '1/8', '1/8.', '1 bar'] },
+      { id: 'time', name: 'Time', min: 0.001, max: 4, curve: 'exp', unit: 's', beats: true },
+      { id: 'mix', name: 'Mix', min: 0, max: 1, curve: 'lin', unit: '' },
+    ],
+  },
+];
+registerDeviceParams(CATALOG);
 
 const near = (a, b, eps = 1e-6) => Math.abs(a - b) < eps;
 
@@ -223,4 +233,66 @@ test('an option name with a space, written bare, is that option', () => {
     assert.deepEqual(sends(synth('X').fx('Filter').param('Mode', mini("'lowpass 24'", 9)), 'Mode').values.at(-1), 'lowpass 24');
   });
   assert.deepEqual(lines, []);
+});
+
+// ---- divisions of the beat on a control in seconds ----------------------------------------------
+
+// The test above registers a catalog of its own.
+test('the catalog back as it was', () => registerDeviceParams(CATALOG));
+
+/** The position of `sec` on the Delay's Time (0.001..4 s, exp). */
+const timePos = (sec) => Math.log(sec / 0.001) / Math.log(4000);
+
+test('a division of the beat is its beats, spelled as the sync options are', () => {
+  assert.deepEqual(parseUnitValue('1/4'), { value: 1, unit: 'beats' });
+  assert.deepEqual(parseUnitValue('3/16'), { value: 0.75, unit: 'beats' });
+  assert.deepEqual(parseUnitValue('1/4.'), { value: 1.5, unit: 'beats' });
+  assert.ok(near(parseUnitValue('1/8T').value, 1 / 3));
+  assert.ok(near(parseUnitValue('1/8t').value, 1 / 3));
+  assert.deepEqual(parseUnitValue('2 bars'), { value: 8, unit: 'beats' });
+});
+
+test('a division on a Time that takes beats is seconds at the tempo, and follows the tempo', () => {
+  const { engine, callsTo } = mockEngine();
+  const sched = new Scheduler(engine, { trackId: 't' });
+  sched.setPattern(synth('X').fx('Delay').param('Time', '3/16'));
+  const last = () => callsTo('setParam').filter((c) => c.args[2] === 'Time').at(-1).args[3];
+  sched._pollGenericParams(0);
+  assert.ok(near(last(), timePos(0.375)), '3/16 at 120 bpm is 0.375 s');
+  sched.transport.setBpm(90);
+  sched._pollGenericParams(0);
+  assert.ok(near(last(), timePos(0.5)), '3/16 at 90 bpm is 0.5 s');
+});
+
+test('a division is still the option\'s label on a sync switch', () => {
+  const lines = warnings(() => {
+    assert.equal(sends(synth('X').fx('Delay').param('Sync', '1/8.'), 'Sync').values.at(-1), '1/8.');
+  });
+  assert.deepEqual(lines, []);
+});
+
+test('a range between divisions, as written or handed over by the editor, is in beats', () => {
+  for (const [lo, hi] of [['1/8', '1/4'], [mini('1/8', 3), mini('1/4', 12)]]) {
+    const { values } = sends(synth('X').fx('Delay').param('Time', mini('0.5', 0).range(lo, hi)), 'Time');
+    // Half way between half a beat and a beat: 0.75 beats, 0.375 s at 120 bpm.
+    assert.ok(near(values.at(-1), timePos(0.375)), String(lo));
+  }
+});
+
+test('a modulator between divisions runs natively, scaled by the seconds a beat lasts', () => {
+  const { engine, callsTo } = mockEngine();
+  const sched = new Scheduler(engine, { trackId: 't' });
+  sched.setPattern(synth('X').fx('Delay').param('Time', sine(1).range('3/16', '3/16').add(0.25)));
+  sched._pollGenericParams(0);
+  const tree = callsTo('setParamExpr').at(-1).args[3];
+  const perBeat = callsTo('setParam').filter((c) => String(c.args[2]).endsWith('~Time')).map((c) => c.args[3]);
+  assert.ok(perBeat.includes(0.5), 'the seconds a beat lasts at 120 bpm is polled');
+  // Its two inputs: the native modulator (in beats) and the seconds a beat lasts.
+  assert.ok(near(evalTree(tree, 1, 0.5), timePos(0.5)), 'a beat at 120 bpm');
+  assert.ok(near(evalTree(tree, 1, 2 / 3), timePos(2 / 3)), 'a beat at 90 bpm');
+});
+
+test('a division on a control that does not take beats is said', () => {
+  const lines = warnings(() => sends(synth('FM').param('Attack', '1/8'), 'Attack'));
+  assert.match(lines.join('\n'), /"Attack" on FM can't take a value in beats: it is in s/);
 });

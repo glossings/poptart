@@ -4,6 +4,10 @@
 // a 0..1 "amount". It is the one control people already have a feel for, it survives the size
 // control changing the network's delay lengths underneath it, and it is a physical unit like
 // every other time in poptart.
+//
+// Freeze holds the tail where it is: the network's loop gain goes to one, its damping opens and
+// the input stops coming in, so what is ringing rings on unchanged until it is let go, and then
+// decays as it would have. Both ways it crosses over in a few tens of milliseconds.
 
 import { defineDevice } from '../descriptor.mjs';
 import { at, dbToGain } from '../dsp/control.mjs';
@@ -38,6 +42,8 @@ export const REVERB = defineDevice({
     { id: 'predelay', name: 'Predelay', min: 0, max: 0.25, default: 0.01, unit: 's', group: 'Room' },
     { id: 'modulation', name: 'Modulation', min: 0, max: 1, default: 0.2, group: 'Room',
       description: 'Moves the delay lengths slowly, which breaks up the ringing a still network develops. Turned up, the tail takes on a slow chorus.' },
+    { id: 'freeze', name: 'Freeze', min: 0, max: 1, default: 0, ui: 'toggle', rate: 'k', group: 'Room',
+      description: 'Holds the tail as it is, for as long as it is on, and lets nothing new in. Let go, it decays.' },
     { id: 'damping', name: 'Damping', min: 200, max: 20000, default: 6000, unit: 'Hz', curve: 'exp', group: 'Tone',
       description: 'Where the tail starts losing its top as it decays. Lower is a softer room.' },
     { id: 'lowcut', name: 'Low Cut', min: 10, max: 2000, default: 120, unit: 'Hz', curve: 'exp', group: 'Tone' },
@@ -99,6 +105,7 @@ export class ReverbProcessor {
       this.reverb.set(want);
       this.last = want;
     }
+    this.reverb.setFreeze(at(params.freeze, 0) >= 0.5);
 
     const inL = inputs[0] ?? this.silence;
     const inR = inputs[1] ?? inL;
