@@ -9,7 +9,7 @@
 
 import { probeSafe } from './row-probe.mjs';
 import { warningWhere } from './eval-errors.mjs';
-import { parseMini, getStepsForCycle, warpSteps, stepLocs, joinLocs, withLocs, DIVISION_LABEL } from './mini.mjs';
+import { parseMini, getStepsForCycle, warpSteps, stepLocs, joinLocs, withLocs, DIVISION_LABEL, euclidHits, miniStepCount } from './mini.mjs';
 import {
   parseNoteValue, noteToMidi, degreeToMidi, midiToDegree, parseScaleName, quantizeToScale,
   globalScale, scaleAtOctave, scaleParts, DEFAULT_SCALE, DEFAULT_SCALE_OCTAVE, ARP_ORDERS,
@@ -352,6 +352,12 @@ export class Sig {
     // in the order they were written. A group has no events of its own, so they are kept here and
     // replayed on every member pattern (see group() and groups.mjs's applyGroupTransforms).
     this.groupOps = opts.groupOps ?? null;
+    // How many steps a cycle of this pattern has, as a stepwise function counts them (see
+    // Sig#pace): a number, a signal of one when it can change as the pattern plays (a row whose
+    // cells are edited, a euclid whose step count is a knob), or null when nothing has said.
+    // Metadata like the rest, so it rides through the controls and arithmetic after it; the
+    // transforms that change it (ply, struct, seg, the euclids) set their own.
+    this.stepCount = opts.stepCount ?? null;
   }
 
   _clone(overrides) {
@@ -401,6 +407,7 @@ export class Sig {
       hitRow: this.hitRow,
       pending: this.pending,
       groupOps: this.groupOps,
+      stepCount: this.stepCount,
     };
   }
 
@@ -665,12 +672,34 @@ export class Sig {
    * `x.smooth(0.1)` - this signal lagged: it moves toward each new value exponentially instead of
    * jumping, reaching within 60 dB of it after `time` seconds (a pattern or signal like any other
    * argument). Works on anything a control takes - a stepped pattern, an LFO, a knob, audio, an
-   * envelope follower, arithmetic - and runs on the engine every sample. Read in JavaScript (an
-   * engine that cannot run expressions, a value sampled for display) it is the signal unsmoothed.
+   * envelope follower, arithmetic - and runs on the engine every sample.
+   *
+   * `x.smooth(rise, fall)` lags it by `rise` seconds while it goes up and `fall` while it comes
+   * down - `button().smooth(2, 4)` swells in over two seconds as it is held and fades over four
+   * when let go.
+   *
+   * Read in JavaScript (a control the scheduler polls, such as a bus send's amount, or an engine
+   * that cannot run expressions) it is lagged the same way, read by read as time moves on. With
+   * audio in it there is nothing to read there, and it rests.
    */
-  smooth(time = 0.1) {
-    const node = { k: 'fn', op: 'smooth', a: [exprOf(this), exprTime(time)] };
-    const out = exprHasSource(node) ? new Sig(() => null, {}) : new Sig((t, cps, pos) => this.sample(t, cps, pos));
+  smooth(time = 0.1, fall) {
+    const node = fall === undefined
+      ? { k: 'fn', op: 'smooth', a: [exprOf(this), exprTime(time)] }
+      : { k: 'fn', op: 'smooth', a: [exprOf(this), exprTime(time), exprTime(fall)] };
+    if (exprHasSource(node)) {
+      const out = new Sig(() => null, {});
+      out.expr = node;
+      return out;
+    }
+    const riseSig = toSignal(time);
+    const fallSig = fall === undefined ? riseSig : toSignal(fall);
+    const lag = jsLag();
+    const out = new Sig((t, cps, pos) => {
+      const raw = this.sample(t, cps, pos);
+      const v = Number(raw);
+      if (raw == null || !Number.isFinite(v)) return raw;
+      return lag(v, t, Number(riseSig.sample(t, cps, pos)), Number(fallSig.sample(t, cps, pos)));
+    });
     out.expr = node;
     return out;
   }
@@ -773,6 +802,56 @@ export class Sig {
       throw new Error('[signal] .slow() takes a nonzero factor, e.g. .slow(2) - negative plays in reverse');
     }
     return this.fast(1 / f);
+  }
+
+  /**
+   * Plays the pattern at `n` steps a cycle, whatever its own count of steps: `steps()` with twelve
+   * cells `.pace(16)` plays a cell every sixteenth and comes round every three quarters of a bar,
+   * drifting against it. It is `.fast(n / count)`, with the count the pattern's own - the cells of
+   * a row, the top-level steps of a mini string ("a b c" is 3, "a@3 b" is 4), a euclid's steps, a
+   * ply's or a seg's multiple of them - and the result counts `n` steps from then on. `n` takes a
+   * pattern or a signal like any rate: `.pace("<12 16>")`, `.pace(knob(16, 1, 32, 1))`.
+   */
+  pace(n) {
+    const count = this.stepCount;
+    if (count == null) {
+      return warnAndKeep(this, '[signal] .pace() needs a pattern with a count of steps - a row of cells, a mini string, a euclid - so this one plays as it is');
+    }
+    const target = n instanceof Sig ? n : toSignal(n);
+    const fixedTarget = typeof target.constVal === 'number' ? target.constVal : null;
+    if (fixedTarget !== null && !(fixedTarget > 0)) {
+      throw new Error(`[signal] .pace() takes a number of steps per cycle above 0, e.g. .pace(16) - got ${fixedTarget}`);
+    }
+    if (typeof count === 'number' && !(count > 0)) return warnAndKeep(this, '[signal] .pace() on a pattern of no steps plays nothing faster - it plays as it is');
+    let out;
+    if (fixedTarget !== null && typeof count === 'number') {
+      if (fixedTarget === count) return this;
+      out = this.fast(fixedTarget / count);
+    } else {
+      // The rate is the target over the count, each read where it is: a target pattern keeps its
+      // own grid (mini "<12 16>"), and a count that can change (a row edited as it plays) is read
+      // with it. A rate with no grid is read once a cycle, as .fast() reads any signal.
+      const countAt = (t, cps, pos) => (typeof count === 'number' ? count : Number(count.sample(t, cps, pos)));
+      const rate = (v, t, cps, pos) => {
+        const c = countAt(t, cps, pos);
+        const r = Number(v) / c;
+        return Number.isFinite(r) && r > 0 ? r : null;
+      };
+      const base = target.stepsForCycle;
+      const factor = new Sig((t, cps, pos) => rate(target.sample(t, cps, pos), t, cps, pos), {
+        stepsForCycle: base
+          ? (cycle) => base(cycle).map((st) => {
+            if (st.value == null) return st;
+            const at = cycle + st.start;
+            return { ...st, value: rate(st.value, at, 1, at) };
+          })
+          : null,
+      });
+      out = this.fast(factor);
+    }
+    if (out === this) out = this._clone({});
+    out.stepCount = fixedTarget ?? target;
+    return out;
   }
 
   // Patterned .fast() (see fast()): warps the step grid by a rate that varies across the cycle.
@@ -2688,7 +2767,71 @@ export class Sig {
    * even grid is `.hold()`, which this is the evenly-spaced shorthand for.
    */
   seg(n) {
-    return this.hold(segTrigger(n));
+    const out = isLiveSource(this) ? this._segLive(n) : this.hold(segTrigger(n));
+    const nSig = n instanceof Sig ? n : typeof n === 'number' ? null : toSignal(n);
+    out.stepCount = nSig ? (typeof nSig.constVal === 'number' ? nSig.constVal : nSig) : n;
+    return out;
+  }
+
+  // .seg() of a LIVE source - a button, a knob, pads, a midicc(), a macro, or arithmetic on one -
+  // whose value changes in real time, after the scheduler may already have sent the steps ahead of
+  // it. A change lands on the first step of the grid not yet sent (the rule a live button's press
+  // follows as a rhythm, see triggers.mjs): each step keeps the value it was sent with, and a read
+  // of a step already sent answers what was sent. Steps are "sent" by the reads that send: every
+  // sample() (the polled controls - a .bus() amount, a .gain()) and a scheduler's read of its
+  // window. `n` is read once a cycle, at its start.
+  _segLive(n) {
+    const nSig = toSignal(n);
+    const gridAt = (pos) => {
+      const c = Math.floor(pos);
+      const g = Math.round(Number(nSig.sample(c, 1, c)));
+      return g >= 1 ? g : null;
+    };
+    let changes = []; // { at, v }: the value from position `at` on, in landing order
+    let sent = -Infinity; // the start of the last step a sending read asked for
+    let sentGrid = 16;
+    const same = (a, b) => a === b || (Number.isNaN(a) && Number.isNaN(b));
+    const look = (pos, t, cps, sending) => {
+      const g = gridAt(pos);
+      if (!g) return null;
+      const at = Math.floor(pos * g + 1e-9) / g;
+      // The transport went back (a seek, a restart): nothing ahead of it has been sent.
+      if (sending && at < sent - 1) {
+        changes = [];
+        sent = -Infinity;
+      }
+      const v = this.sample(t, cps, pos);
+      const last = changes[changes.length - 1];
+      if (!last) changes.push({ at: -Infinity, v });
+      else if (!same(v, last.v)) {
+        const next = sent === -Infinity ? -Infinity : sent + 1 / sentGrid;
+        changes.push({ at: sending ? Math.max(at, next) : next, v });
+        if (changes.length > 64) changes.shift();
+      }
+      if (sending && at > sent) {
+        sent = at;
+        sentGrid = g;
+      }
+      let found = changes[0];
+      for (const ch of changes) if (ch.at <= at + 1e-9) found = ch;
+      return found.v;
+    };
+    const sample = (t, cps, pos) => look(pos ?? t * cps, t, cps, true);
+    const stepsForCycle = (cycle) => {
+      const g = gridAt(cycle);
+      if (!g) return [];
+      const win = schedulingWindow();
+      const from = win ? win.posAt(win.from) : null;
+      const to = win ? win.posAt(win.to) : null;
+      const out = [];
+      for (let i = 0; i < g; i++) {
+        const pos = cycle + i / g;
+        const sending = win !== null && pos >= from - 1e-9 && pos < to;
+        out.push({ start: i / g, end: (i + 1) / g, value: look(pos, pos, 1, sending) });
+      }
+      return out;
+    };
+    return new Sig(sample, { stepsForCycle, ...this._meta() });
   }
 
   /** The long spelling of `.seg()`. */
@@ -2735,6 +2878,16 @@ export class Sig {
       return registerWords(on, width).map((word, i) => withLocs({ start: i / count, end: (i + 1) / count, value: word / top }, ...from[i]));
     };
     return new Sig((t, cps, pos) => sampleViaSteps(stepsForCycle, t, cps, pos), { stepsForCycle, ...this._meta() });
+  }
+
+  /**
+   * Binary digit `k` of each value from 0 to 1, as 0 or 1 - `k` 1 the most significant. A
+   * shiftreg()'s value is its register as a binary fraction, so `.bit(1)` is the step it is on and
+   * `.bit(2)` the step before: gates pulled off one register. `k` may be patterned.
+   */
+  bit(k) {
+    if (typeof k === 'number' && !(Number.isInteger(k) && k >= 1)) warnUser(`[signal] .bit(k) reads digit k from 1 (the most significant) - got ${k}`);
+    return this._binop('bit', k, bitOf, false);
   }
 
   /**
@@ -2973,7 +3126,8 @@ export class Sig {
    * unless given), lasting that step. `note("c3").struct(button())` plays c3 on each press.
    */
   struct(bool, grid) {
-    const triggers = triggerSource(bool, grid);
+    const boolSig = toSignal(bool);
+    const triggers = triggerSource(boolSig, grid);
     const base = this.stepsForCycle;
     const pickAt = this.pickAt;
     const stepsForCycle = (cycle) => {
@@ -2992,31 +3146,71 @@ export class Sig {
         return out;
       }
       const srcSteps = base ? base(cycle) : null;
+      return triggers.steps(cycle).flatMap((t) => struckAt(this, srcSteps, cycle, t));
+    };
+    // Its count of steps is the rhythm's: a row's cells, a mini string's steps, a signal's grid.
+    const stepCount = boolSig.stepsForCycle ? boolSig.stepCount : triggerGrid(grid);
+    return new Sig((t, cps, pos) => sampleViaSteps(stepsForCycle, t, cps, pos), { stepsForCycle, ...this._meta(), stepCount });
+  }
+
+  /**
+   * A euclidean rhythm, as mini's "x.e(pulses,steps,rotation)" plays one: `pulses` hits spread as
+   * evenly as they go over `steps` steps a cycle, turned `rotation` steps later, each held until
+   * the next hit (the last to the end of the cycle) - `s("bd").euclid(3, 8)` is three hits, a dotted
+   * eighth, a dotted eighth and an eighth long. The rhythm is the euclid's and the values are this
+   * pattern's: every overlap of a hit with one of its events is an event, so a pattern that changes
+   * inside a hit changes there too. Every argument is a pattern or a signal (`.euclid(knob(3, 0, 16,
+   * 1), 16)`, `.euclid("<3 5>", 8, "<0 2>")`), read where the hits are laid - the cycle is cut
+   * wherever one changes; a rest in one is a cycle with no hits. Negative pulses play the steps the
+   * hits leave out. It counts `steps` steps (see .pace()).
+   */
+  euclid(pulses, steps, rotation = 0) {
+    const args = [toSignal(pulses), toSignal(steps), toSignal(rotation)];
+    const base = this.stepsForCycle;
+    const hitsFor = (cycle) => {
+      const argSteps = args.flatMap((a) => mixableSteps(a, cycle) ?? []);
+      const edges = mixEdges({ start: 0, end: 1 }, argSteps);
       const out = [];
-      for (const t of triggers.steps(cycle)) {
-        // The source event SOUNDING at the trigger, taken WHOLE: its value plus every channel
-        // already merged onto it (vel/clip/nudge, and the sampler's step.cfg), so the bundle a roll
-        // or an .as() spec drew rides through onto the new rhythm rather than being re-sampled
-        // field by field. The last covering step wins, together with every layer that starts with
-        // it - a chord or a `,`-stack is struck whole, an older note still ringing under it is not.
-        // A structureless source (rand(), an LFO) has no steps to take, so it is read as one event
-        // at the onset.
-        const cover = srcSteps ? coveringSteps(srcSteps, t.start) : [];
-        const top = cover.at(-1);
-        const srcs = top ? cover.filter((s) => Math.abs(s.start - top.start) < MIX_EPS) : [null];
-        for (const src of srcs) {
-          const ev = src ? { value: src.value, locs: stepLocs(src) } : readEvent(this, cycle + t.start);
-          if (ev.value == null) continue;
-          // A fresh attack every time, never a tie: the trigger is what says "strike now".
-          const step = { ...(src ?? {}), start: t.start, end: t.end, value: ev.value, cont: undefined };
-          const locs = joinLocs(ev, t);
-          if (locs.length) step.locs = locs;
-          out.push(step);
+      for (let e = 0; e + 1 < edges.length; e++) {
+        const from = edges[e];
+        const to = edges[e + 1];
+        const at = cycle + (from + to) / 2;
+        const [p, n, r] = args.map((a) => readEvent(a, at));
+        if (p.value == null || n.value == null || r.value == null) continue;
+        const locs = joinLocs(p, n, r);
+        for (const slot of euclidSlots(Number(p.value), Number(n.value), Number(r.value))) {
+          if (slot.start < from - MIX_EPS || slot.start >= to - MIX_EPS) continue; // laid by another piece
+          out.push({ ...slot, locs });
         }
       }
       return out;
     };
-    return new Sig((t, cps, pos) => sampleViaSteps(stepsForCycle, t, cps, pos), { stepsForCycle, ...this._meta() });
+    const stepsForCycle = (cycle) => {
+      const srcSteps = base ? base(cycle) : null;
+      const out = [];
+      for (const hit of hitsFor(cycle)) {
+        if (!srcSteps) {
+          // A source with no steps (rand(), an LFO) is read once, at the hit.
+          const ev = readEvent(this, cycle + hit.start);
+          if (ev.value != null) out.push(withLocs({ start: hit.start, end: hit.end, value: ev.value, locs: ev.locs }, hit.locs));
+          continue;
+        }
+        // Mini's rule: each overlap of the hit with a sounding step is one event, a fresh attack.
+        for (const st of srcSteps) {
+          if (st.value == null) continue;
+          const start = Math.max(st.start, hit.start);
+          const end = Math.min(st.end, hit.end);
+          if (end - start <= MIX_EPS) continue;
+          out.push(withLocs({ ...st, start, end, cont: false }, hit.locs));
+        }
+      }
+      return out;
+    };
+    const stepSig = args[1];
+    const stepCount = typeof stepSig.constVal === 'number'
+      ? Math.round(stepSig.constVal)
+      : new Sig((t, cps, pos) => Math.round(Number(stepSig.sample(t, cps, pos))));
+    return new Sig((t, cps, pos) => sampleViaSteps(stepsForCycle, t, cps, pos), { stepsForCycle, ...this._meta(), stepCount });
   }
 
   /**
@@ -3199,11 +3393,33 @@ export class Sig {
    * the whole event, so only the retriggers landing in that piece sound. `n("0").ply("4 3")` plays
    * the first two of four quarter-notes, then switches to the triplet grid and picks up its last
    * note at 2/3 - the reading mini's patterned `"*[1 2]"` rate already has.
+   *
+   * The second argument may instead be options, `{ accel, ramp }`, each -1..1 and patternable, for
+   * a ratchet: `accel` spaces the repeats unevenly inside the event - positive makes each gap
+   * longer than the last, negative each shorter (an accelerating roll), 0 even - and `ramp` sets
+   * their velocity, positive rising to full over the repeats, negative falling toward silence.
+   * `s("sd").ply(4, { accel: -0.6, ramp: 0.8 })`.
    */
   ply(reps, fn) {
     if (!this.stepsForCycle) {
       throw new Error('[signal] .ply() needs a step pattern, e.g. n("0 2").ply(3)');
     }
+    // `.ply(reps, { accel, ramp })`: the repeats spaced unevenly and swelling or fading (see below).
+    let opts = null;
+    if (fn && typeof fn === 'object' && !(fn instanceof Sig)) {
+      opts = fn;
+      fn = undefined;
+      for (const k of Object.keys(opts)) {
+        if (!PLY_OPTIONS.includes(k)) warnUser(`[signal] .ply() has no option ${JSON.stringify(k)} (it has ${PLY_OPTIONS.join(', ')})`);
+      }
+    }
+    const accelSig = opts?.accel != null ? toSignal(opts.accel) : null;
+    const rampSig = opts?.ramp != null ? toSignal(opts.ramp) : null;
+    const plyOpt = (sig, at) => {
+      if (!sig) return 0;
+      const v = Number(readEvent(sig, at).value);
+      return Number.isFinite(v) ? Math.max(-1, Math.min(1, v)) : 0;
+    };
     // `reps` is a control like any other, so it may be patterned: it's read at each source event's
     // ONSET, which makes `.ply("<2 4>")` alternate bar by bar and `.ply("2 4")` ply the two halves
     // differently. A resting or non-numeric count means "don't subdivide" (1) rather than dropping
@@ -3234,18 +3450,28 @@ export class Sig {
           const rounded = Math.round(Number(ev.value));
           const count = Number.isFinite(rounded) ? Math.max(1, rounded) : 1;
           const w = (s.end - s.start) / count;
+          const accel = plyOpt(accelSig, at);
+          const ramp = plyOpt(rampSig, at);
+          // Where repeat i starts, as a share of the event: even, or with each gap a constant ratio
+          // longer (accel > 0) or shorter (accel < 0) than the one before it, the last gap 8^|accel|
+          // times the first.
+          const edgesAt = accel === 0 ? null : plyEdges(count, accel);
+          const baseVel = ramp === 0 ? null : (typeof s.vel === 'number' ? s.vel : channelAt('vel', s, this.noteChannels, cycle + s.start, 1, cycle + s.start) ?? 1);
           // The count's own atom lights with the notes it multiplied (the live pick of a "<2 4>").
           for (let i = 0; i < count; i++) {
-            const start = s.start + i * w;
+            const start = edgesAt ? s.start + edgesAt[i] * (s.end - s.start) : s.start + i * w;
+            const end = edgesAt ? s.start + edgesAt[i + 1] * (s.end - s.start) : start + w;
             if (start < from - MIX_EPS || start >= to - MIX_EPS) continue; // its onset is in another piece
             const v = variantAt(i).sample(at, 1);
-            out.push(withLocs({ ...s, start, end: start + w, value: v == null ? null : v }, ev));
+            const step = { ...s, start, end, value: v == null ? null : v };
+            if (baseVel !== null) step.vel = baseVel * plyRampAt(i, count, ramp);
+            out.push(withLocs(step, ev));
           }
         }
       }
       return out;
     };
-    return new Sig((t, cps, pos) => sampleViaSteps(stepsForCycle, t, cps, pos), { stepsForCycle, ...this._meta() });
+    return new Sig((t, cps, pos) => sampleViaSteps(stepsForCycle, t, cps, pos), { stepsForCycle, ...this._meta(), stepCount: stepCountTimes(this.stepCount, repsSig) });
   }
 
   /**
@@ -5249,6 +5475,124 @@ function elongateSteps(base, lens) {
 // mini.mjs's sampleStepAt.
 function coveringSteps(steps, phase) {
   return steps.filter((s) => s.value != null && phase >= s.start && phase < s.end);
+}
+
+// What `sig` strikes on trigger `t` (a step of cycle `cycle`) - the steps .struct() plays.
+// The source event SOUNDING at the trigger, taken WHOLE: its value plus every
+// channel already merged onto it (vel/clip/nudge, and the sampler's step.cfg), so the bundle a roll
+// or an .as() spec drew rides through onto the new rhythm rather than being re-sampled field by
+// field. The last covering step wins, together with every layer that starts with it - a chord or
+// a `,`-stack is struck whole, an older note still ringing under it is not. A structureless source
+// (rand(), an LFO) has no steps to take, so it is read as one event at the onset. `srcSteps` is
+// the source's steps for the cycle, null for a source with none.
+function struckAt(sig, srcSteps, cycle, t) {
+  const out = [];
+  const cover = srcSteps ? coveringSteps(srcSteps, t.start) : [];
+  const top = cover.at(-1);
+  const srcs = top ? cover.filter((s) => Math.abs(s.start - top.start) < MIX_EPS) : [null];
+  for (const src of srcs) {
+    const ev = src ? { value: src.value, locs: stepLocs(src) } : readEvent(sig, cycle + t.start);
+    if (ev.value == null) continue;
+    // A fresh attack every time, never a tie: the trigger is what says "strike now".
+    const step = { ...(src ?? {}), start: t.start, end: t.end, value: ev.value, cont: undefined };
+    const locs = joinLocs(ev, t);
+    if (locs.length) step.locs = locs;
+    out.push(step);
+  }
+  return out;
+}
+
+// The hits of one euclid over a cycle, `[{ start, end }]`: `pulses` of `steps`, turned `rotation`
+// steps later (see mini's euclidHits), each held to the next hit and the last to the end of the
+// cycle, as "x.e(p,s,r)" holds them. Arguments that are not numbers lay nothing.
+function euclidSlots(pulses, steps, rotation) {
+  const n = Math.round(steps);
+  const p = Math.round(pulses);
+  const r = Number.isFinite(rotation) ? Math.round(rotation) : 0;
+  if (!Number.isFinite(n) || !Number.isFinite(p) || n < 1) return [];
+  const hits = euclidHits(p, n, r);
+  const onsets = [];
+  for (let i = 0; i < n; i++) if (hits[i]) onsets.push(i);
+  return onsets.map((i, k) => ({ start: i / n, end: (onsets[k + 1] ?? n) / n }));
+}
+
+// The options .ply() takes as its second argument.
+const PLY_OPTIONS = ['accel', 'ramp'];
+
+// Where each of `count` repeats starts inside an event, as shares of it from 0 to 1 (count + 1
+// edges, the last 1): each gap `ratio` times the one before, the last 8^|accel| times the first.
+function plyEdges(count, accel) {
+  const ratio = count > 1 ? 8 ** (accel / (count - 1)) : 1;
+  const gaps = Array.from({ length: count }, (_, i) => ratio ** i);
+  const total = gaps.reduce((a, b) => a + b, 0);
+  const edges = [0];
+  for (const g of gaps) edges.push(edges[edges.length - 1] + g / total);
+  edges[count] = 1;
+  return edges;
+}
+
+// The velocity of repeat `i` of `count` under a ramp, as a share of the event's: rising to full
+// (ramp > 0, the first at 1 - ramp) or falling from it (ramp < 0, the last at 1 + ramp).
+function plyRampAt(i, count, ramp) {
+  if (count < 2) return 1;
+  const x = i / (count - 1);
+  return ramp > 0 ? 1 - ramp * (1 - x) : 1 + ramp * x;
+}
+
+// A count of steps (see Sig#stepCount) times `by` (a signal): a number when both hold still, a
+// signal of the product when either moves, null when there is no count.
+function stepCountTimes(count, by) {
+  if (count == null) return null;
+  const k = typeof by.constVal === 'number' ? by.constVal : null;
+  if (typeof count === 'number' && k !== null) return count * Math.max(1, Math.round(k));
+  const read = (x, t, cps, pos) => (typeof x === 'number' ? x : Number(x.sample(t, cps, pos)));
+  return new Sig((t, cps, pos) => read(count, t, cps, pos) * Math.max(1, Math.round(read(k ?? by, t, cps, pos)) || 1));
+}
+
+// Whether a signal follows a hand in real time (see Sig#_segLive): an inline control, a midicc(),
+// or anything that reads one - found by reading it once and seeing whether a live control was read.
+function isLiveSource(sig) {
+  if (sig.stepsForCycle || sig.lfoIR || sig.envIR) return false;
+  if (sig.widgetLive || sig.ccIR) return true;
+  const reads = liveReads;
+  try {
+    sig.sample(0, 1, 0);
+  } catch {
+    return false;
+  }
+  return liveReads !== reads;
+}
+
+// smooth() as JavaScript reads it, one time or two: a one-pole lag that gets within 60 dB of a new value
+// in `rise` seconds going up and `fall` going down - the engines' formula, stepped by the time
+// between reads (in seconds, `t`). A read earlier than the last one answers where it had got to.
+function jsLag() {
+  let y = null;
+  let at = null;
+  return (x, t, rise, fall) => {
+    if (y === null || !Number.isFinite(t)) {
+      y = x;
+      at = t;
+      return y;
+    }
+    if (t > at) {
+      const time = x > y ? rise : fall;
+      const dt = t - at;
+      y = time > 0 ? x + (y - x) * 0.001 ** (dt / time) : x;
+      at = t;
+    }
+    return y;
+  };
+}
+
+// Binary digit `k` (1 the most significant) of a value from 0 to 1 (see Sig#bit). The value is a
+// binary fraction, with 1 itself all ones - as a register's top word, all its bits set, is.
+function bitOf(v, k) {
+  const d = Math.round(Number(k));
+  if (!Number.isFinite(v) || !(d >= 1)) return 0;
+  if (v >= 1) return 1;
+  if (v <= 0) return 0;
+  return Math.floor(v * 2 ** d) % 2;
 }
 
 // Reads a signal as one event at an exact cycle position: `{ value, locs }`, the value together
@@ -7283,7 +7627,7 @@ export function mini(str, offset = 0, mode) {
   if (str instanceof Sig) return str;
   if (mode === 'speech') {
     const ast = parseMini(String(str), offset, { speech: true });
-    return new Sig(miniStepSampler(ast), { stepsForCycle: miniStepsForCycle(ast) });
+    return new Sig(miniStepSampler(ast), { stepsForCycle: miniStepsForCycle(ast), stepCount: miniStepCount(ast) });
   }
   const ast = parseMini(String(str), offset, { divisions: mode === 'divisions' });
   const plainValue = (v) => (Number.isNaN(Number(v)) ? v : Number(v));
@@ -7291,7 +7635,7 @@ export function mini(str, offset = 0, mode) {
   // signal says which unit (see units.mjs).
   const unit = mode === 'divisions' ? null : miniUnit(String(str));
   const valueFn = unit ? (v) => parseUnitValue(v)?.value ?? plainValue(v) : plainValue;
-  const sig = new Sig(miniStepSampler(ast, valueFn), { stepsForCycle: miniStepsForCycle(ast, valueFn), unit });
+  const sig = new Sig(miniStepSampler(ast, valueFn), { stepsForCycle: miniStepsForCycle(ast, valueFn), unit, stepCount: miniStepCount(ast) });
   // The text it was written as, for the one reader that needs the literal back: a modulator's
   // rate, where the editor's location transpile hands `sine("0.5hz")` over as mini("0.5hz", …).
   sig.miniText = String(str);
@@ -7378,7 +7722,7 @@ export function n(value) {
   if (typeof value === 'number') return new Sig(() => value, { stepsForCycle: () => [{ start: 0, end: 1, value }], pitchKind: 'degree' });
   const ast = parseMini(String(value));
   const valueFn = (v) => Number(v);
-  return new Sig(miniStepSampler(ast, valueFn), { stepsForCycle: miniStepsForCycle(ast, valueFn), pitchKind: 'degree' });
+  return new Sig(miniStepSampler(ast, valueFn), { stepsForCycle: miniStepsForCycle(ast, valueFn), pitchKind: 'degree', stepCount: miniStepCount(ast) });
 }
 
 /**
@@ -7609,6 +7953,7 @@ function samplerPattern(builder, value, kind) {
     stepsForCycle: miniStepsForCycle(ast),
     sampler: {},
     samplerKind: kind,
+    stepCount: miniStepCount(ast),
   });
   out.samplerSrc = out;
   return out;
@@ -7644,6 +7989,9 @@ export const seg = headForm('seg');
 export const segment = headForm('segment');
 /** A chord built on the default note, once a cycle: `chord("m7").synth("Serum 2")`. */
 export const chord = headForm('chord');
+
+/** A euclidean rhythm on the default note, at the head of a chain: `euclid(3, 8, 2).s("bd")`. */
+export const euclid = headForm('euclid');
 
 // Every sampler channel, by the name of the method that sets it: which key it lives under in
 // Sig#sampler, and what it's worth when nobody has set it - the value a combinator has to combine
@@ -8253,7 +8601,7 @@ export function note(value) {
   if (typeof value === 'number') return new Sig(() => value, { stepsForCycle: () => [{ start: 0, end: 1, value }], pitchKind: 'note' });
   const ast = parseMini(String(value));
   const valueFn = (v) => parseNoteValue(v);
-  return new Sig(miniStepSampler(ast, valueFn), { stepsForCycle: miniStepsForCycle(ast, valueFn), pitchKind: 'note' });
+  return new Sig(miniStepSampler(ast, valueFn), { stepsForCycle: miniStepsForCycle(ast, valueFn), pitchKind: 'note', stepCount: miniStepCount(ast) });
 }
 
 /**
@@ -10089,6 +10437,7 @@ export function env(opts = {}, followOpts) {
 function withCcIR(ir) {
   return new Sig(
     (t, cps, pos) => {
+      noteLiveRead(); // a hand on a knob: never a constant, and live to .seg() (see _segLive)
       const v = ir.osc ? latestOsc(ir.osc, ir.index) : latestCC(ir.device, ir.cc, ir.channel);
       if (v == null) return null; // nothing received yet - rest, so the param holds its value
       const lo = sampleBound(ir.min, t, cps, pos) ?? 0;

@@ -1734,7 +1734,8 @@ exprSynthDef = { |defName, tree, outKind, rates|
                     if (["env", "smooth"].includesEqual(node["op"].asString)) {
                         // The envelope follower: the rectified level, clipped at full scale,
                         // rising over the attack time and falling over the release (LagUD).
-                        // smooth(): the input lagged by one time both ways (Lag). Each time is how
+                        // smooth(): the input lagged by one time both ways (Lag), or by a rise time
+                        // going up and a fall time going down (LagUD). Each time is how
                         // long it takes to get within 60 dB of a new value, read once per block.
                         // A follower takes its input's linked peak, max(|L|, |R|): the input is
                         // walked once per side, every audio input in it reading that side alone,
@@ -1759,7 +1760,13 @@ exprSynthDef = { |defName, tree, outKind, rates|
                             if (x.rate != \audio) { x = K2A.ar(x) };
                         };
                         if (node["op"].asString == "smooth") {
-                            Lag.ar(x, perBlock.(walk.(node["a"][1])).max(0));
+                            if (node["a"].size < 3) {
+                                Lag.ar(x, perBlock.(walk.(node["a"][1])).max(0));
+                            } {
+                                atk = perBlock.(walk.(node["a"][1]));
+                                rel = perBlock.(walk.(node["a"][2]));
+                                LagUD.ar(x, atk.max(0), rel.max(0));
+                            };
                         } {
                             atk = perBlock.(walk.(node["a"][1]));
                             rel = perBlock.(walk.(node["a"][2]));

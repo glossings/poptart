@@ -17,7 +17,8 @@
 //   "a@3"          weight: one onset, 3x the width of a normal slice
 //   "a _ _"        elongate: "_" extends the previous step (one onset over 3 slices - a tie,
 //                  not a retrigger). Inside "<...>" it holds the previous item across cycles.
-//   "1.e(3,8)"     euclidean rhythm: 3 pulses over 8 steps (optionally "1.e(3,8,2)" with rotation).
+//   "1.e(3,8)"     euclidean rhythm: 3 pulses over 8 steps, laid out by the Bjorklund algorithm
+//                  (see euclidHits), optionally "1.e(3,8,2)": turned 2 steps later round the cycle.
 //                  Written as a "value.method(...)" postfix (euclid on sample "bd" is "bd.e(3,8)"),
 //                  which keeps plain "name(...)" free for function calls and leaves room for more
 //                  methods later. LEGATO: each hit sustains until the next onset (so "1.e(3,8)" is
@@ -197,6 +198,35 @@ export function withLocs(step, ...sources) {
  */
 export function getStepsForCycle(ast, cycleNumber) {
   return astToSteps(ast, cycleNumber);
+}
+
+/**
+ * How many steps a cycle of mini-notation has, the way a stepwise function (Sig#pace) counts them:
+ * a sequence is the sum of its steps' weights ("a b c" is 3, "a@3 b" and "a!3 b" are 4), a stack
+ * the least common multiple of its layers ("a b, c d e" is 6), and anything else at the top -
+ * one value, a "<...>" alternation, a "[...]" group - one step. A random choice between sequences
+ * ("a | b c") has no one count, and is null.
+ */
+export function miniStepCount(node) {
+  if (!node) return null;
+  if (node.type === 'seq') {
+    const total = node.items.reduce((sum, it) => sum + (it.weight ?? 1), 0);
+    return total > 0 ? total : null;
+  }
+  if (node.type === 'stack') {
+    const counts = node.items.map((it) => miniStepCount(it.node));
+    if (counts.some((c) => c == null)) return null;
+    return counts.reduce((a, b) => lcmOf(a, b));
+  }
+  if (node.type === 'choice') return null;
+  return 1;
+}
+
+// The least common multiple of two step counts; for a count that isn't whole, the larger of the two.
+function lcmOf(a, b) {
+  if (!Number.isInteger(a) || !Number.isInteger(b)) return Math.max(a, b);
+  const gcd = (x, y) => (y ? gcd(y, x % y) : x);
+  return (a / gcd(a, b)) * b;
 }
 
 // Time-warps a step grid by factor `f` (the result at cycle-position P reads the source at P*f) -
@@ -1211,7 +1241,7 @@ function astToSteps(node, cycle, salt = 0) {
       // Whichever arguments were patterns light up with every hit they place, alongside the value
       // being placed - a rhythm argument is a value derived from a pattern like any other.
       const argLocs = joinLocs(pulses.locs, steps.locs, rotation.locs);
-      const hits = rotateArray(bjorklund(pulses.n, steps.n), rotation.n);
+      const hits = euclidHits(pulses.n, steps.n, rotation.n);
       const len = hits.length;
       const onsets = [];
       for (let i = 0; i < len; i++) if (hits[i]) onsets.push(i);
@@ -1379,26 +1409,45 @@ function clipAndRescale(steps, a, b) {
   return out;
 }
 
-/**
- * Equally-spaced Euclidean rhythm via the floor-division method (matches the canonical
- * Bjorklund result for common cases like (3,8)/(5,8)/(4,9), but is a simpler approximation
- * that may place hits at a different rotation than the exact recursive algorithm for some
- * less common pulse/step combinations - flagged here rather than glossed over).
- */
-function bjorklund(pulses, steps) {
-  const hits = [];
-  for (let i = 0; i < steps; i++) {
-    const cur = Math.floor((i * pulses) / steps);
-    const prev = Math.floor(((i - 1) * pulses) / steps);
-    hits.push(cur !== prev);
+// The Bjorklund algorithm, as the usual livecoding implementation has it: `ons` hits and the
+// rests grouped and regrouped until the remainder is one or none, then read off in order - so
+// (3,8) is x . . x . . x . and (5,8) is x . x x . x x . (see euclidHits).
+function bjorklundGroups(n, x) {
+  const [ons, offs] = n;
+  if (Math.min(ons, offs) <= 1) return [n, x];
+  const [xs, ys] = x;
+  if (ons > offs) {
+    const head = xs.slice(0, offs);
+    return bjorklundGroups([offs, ons - offs], [head.map((a, i) => a.concat(ys[i])), xs.slice(offs)]);
   }
-  return hits;
+  const head = ys.slice(0, ons);
+  return bjorklundGroups([ons, offs - ons], [xs.map((a, i) => a.concat(head[i])), ys.slice(ons)]);
 }
 
-function rotateArray(arr, n) {
-  const len = arr.length;
-  const r = ((n % len) + len) % len;
-  return arr.slice(r).concat(arr.slice(0, r));
+/**
+ * A euclidean rhythm as `steps` booleans: `pulses` hits spread as evenly as they go, by the
+ * Bjorklund algorithm, the layout the usual livecoding implementation plays; negative pulses are
+ * the steps those hits leave out. Pulses past the steps are all of them.
+ */
+export function bjorklund(pulses, steps) {
+  const n = Math.max(0, Math.floor(steps));
+  const ons = Math.min(n, Math.abs(Math.round(pulses)));
+  const [, [a, b]] = bjorklundGroups([ons, n - ons], [Array.from({ length: ons }, () => [true]), Array.from({ length: n - ons }, () => [false])]);
+  const hits = [...a.flat(), ...b.flat()];
+  return pulses < 0 ? hits.map((h) => !h) : hits;
+}
+
+/**
+ * The hits of a euclid - "x.e(pulses,steps,rotation)", and Sig#euclid and its kin - as `steps`
+ * booleans: bjorklund's, turned `rotation` steps LATER round the cycle (step i plays what step
+ * i - rotation would have).
+ */
+export function euclidHits(pulses, steps, rotation = 0) {
+  const base = bjorklund(pulses, steps);
+  const n = base.length;
+  if (!n) return base;
+  const r = Number.isFinite(rotation) ? Math.round(rotation) : 0;
+  return base.map((_, i) => base[(((i - r) % n) + n) % n]);
 }
 
 // Deterministic 0..1 hash of two numbers, driving the `?` (degrade) and `|` (choice) operators.

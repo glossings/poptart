@@ -404,9 +404,10 @@ const API_DOCS = {
   },
 
   // ----------------------------------------------------------------- shaping
-  smooth: { kind: 'method', sig: 'smooth(time)', desc: 'Glides to each new value instead of jumping, over time seconds.', eg: 'param("Cutoff", "<0.2 0.8>".smooth(0.2))' },
+  smooth: { kind: 'method', sig: 'smooth(time) | smooth(rise, fall)', desc: 'Glides to each new value over time seconds, or rise going up and fall going down.', eg: 'button().smooth(2, 4)' },
   range: { kind: 'method', sig: 'range(min, max)', desc: 'Rescales a signal to run from min to max.', eg: '.range(200, 5000)' },
   fast: { kind: 'method', sig: 'fast(factor)', desc: 'Speeds the pattern up by factor.', eg: '.fast("<1 2>")' },
+  pace: { kind: 'method', sig: 'pace(n)', desc: 'Plays the pattern at n steps a cycle, whatever its own count of steps.', eg: 'steps("x . . x . . x . . . x .").pace(16)' },
   slow: { kind: 'method', sig: 'slow(factor)', desc: 'Slows the pattern down, stretching it over factor cycles.', eg: '.slow(4)' },
   rate: { kind: 'method', sig: 'rate(rate)', desc: 'Sets a modulator\'s rate: passes per cycle, or "0.5hz" for a fixed speed.', eg: 'sine().rate(0.25)' },
   phase: { kind: 'method', sig: 'phase(offset)', desc: 'Shifts where a modulator starts, as a fraction of one pass.', eg: 'sine(0.5).phase(0.25)' },
@@ -428,6 +429,12 @@ const API_DOCS = {
     sig: 'bits(n = 8)',
     desc: 'The last n steps as a binary number from 0 to 1, a step with a note as 1.',
     eg: 'steps("x . x x . . x .").bits().range(0, 7)',
+  },
+  bit: {
+    kind: 'method',
+    sig: 'bit(k)',
+    desc: 'Binary digit k of a 0..1 value as 0 or 1, 1 the most significant.',
+    eg: 's("hh").struct(shiftreg(16).bit(2))',
   },
   segment: { kind: 'both', sig: 'segment(n)', desc: 'Samples the signal n times per cycle, holding each value for its step.', eg: 'rand().segment(8)' },
   rib: {
@@ -467,6 +474,12 @@ const API_DOCS = {
     desc: 'Takes its rhythm from a boolean pattern and its values from this one.',
     eg: 'note("c3 g3").struct("1 ~ 1 1")',
   },
+  euclid: {
+    kind: 'both',
+    sig: 'euclid(pulses, steps, rotation?)',
+    desc: 'A euclidean rhythm: pulses hits over steps, each held to the next, turned rotation later.',
+    eg: 's("bd").euclid(3, 8, 2)',
+  },
   advance: {
     kind: 'method',
     sig: 'advance(trigger, grid)',
@@ -479,7 +492,7 @@ const API_DOCS = {
     desc: 'Holds each step for the given number of steps, delaying the steps after it.',
     eg: 'n("0 2 4 7").elongate("1 4 1 2")',
   },
-  ply: { kind: 'method', sig: 'ply(reps, fn)', desc: 'Repeats each event reps times within its step; fn changes the nth repeat.', eg: '.ply(3, (x, n) => x.add(n * 12))' },
+  ply: { kind: 'method', sig: 'ply(reps, fn | { accel, ramp })', desc: 'Repeats each event reps times in its step; fn changes the nth, or space and swell them.', eg: '.ply(4, { accel: -0.5, ramp: 0.8 })' },
   echo: { kind: 'method', sig: 'echo(reps, time, fn)', desc: 'Repeats each event reps times, time cycles apart; fn changes the nth repeat.', eg: '.echo(4, 1/8, (x, n) => x.gain(0.6 ** n))' },
   arp: { kind: 'method', sig: 'arp(order)', desc: 'Plays each chord one note at a time, by indices ("0 2 1") or an order ("up", "climb").', eg: 'note("c3,e3,g3").arp("updown")' },
   chord: {
@@ -849,6 +862,10 @@ const OPTION_DOCS = {
   knob: { size: 'The knob\'s diameter, in pixels.', ...CURVE_OPTIONS, ...MIDI_OF.knob },
   toggle: { ...BOX_SIZE, size: 'The switch\'s width, in pixels.', ...MIDI_OF.switch },
   button: { ...BOX_SIZE, size: 'The button\'s width, in pixels.', ...MIDI_OF.switch },
+  ply: {
+    accel: 'Spacing, -1 to 1: positive gaps grow, negative shrink, 0 even.',
+    ramp: 'Velocity, -1 to 1: positive rises to full, negative falls to silence.',
+  },
   pads: {
     size: 'One pad\'s side, in pixels.',
     grid: 'Steps a cycle: a hit plays on the next one instead of at once.',

@@ -10904,6 +10904,8 @@ function finiteBlock(input, output) {
 //                                           the level of x: |x| clipped at 1, rising over `attack`
 //                                           seconds and falling over `release` (see exprLag)
 //   { k: 'fn', op: 'smooth', a: [x, time] } x lagged by `time` seconds both ways (see exprLag)
+//   { k: 'fn', op: 'smooth', a: [x, rise, fall] }
+//                                           x lagged by `rise` seconds going up, `fall` going down
 
 const exprFinite = (v) => (Number.isFinite(v) ? v : 0);
 
@@ -11070,13 +11072,16 @@ function compileExpr(tree, consts = exprConsts(tree), { sampleRate = 48000, safe
           };
         }
         if (node.op === 'smooth') {
-          // smooth(): its input lagged by one time both ways.
+          // smooth(): its input lagged by one time both ways, or by a rise time going up and a fall
+          // time going down.
           const a = build(node.a?.[0], side);
           const t = build(node.a?.[1], side);
+          const fall = node.a?.length > 2 ? build(node.a[2], side) : null;
           const lag = exprLag(sampleRate);
           return (x) => {
             const tt = t(x);
-            return lag(a(x), tt > 0 ? tt : 0, tt > 0 ? tt : 0);
+            const td = fall ? fall(x) : tt;
+            return lag(a(x), tt > 0 ? tt : 0, td > 0 ? td : 0);
           };
         }
         const f = EXPR_UNARY[node.op];

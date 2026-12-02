@@ -107,6 +107,30 @@ _roll("lead", "48,0,8 52,8,4 55,12,4", { grid: 16, len: 16 })</code></pre>
   .synth("Wavetable").postgain(0.45)
 hats: s("hh*8").swing(1/3).degrade(0.2).postgain(0.45)</code></pre>
 
+        <h2 id="rhythms">Euclids, pace and ratchets</h2>
+        <table>
+          <tr><th>Write</th><th>Does</th></tr>
+          <tr><td><code>.euclid(3, 8)</code> · <code>.euclid(3, 8, 2)</code></td><td>three hits spread over eight steps, each held to the next, as <code>a.e(3,8)</code> plays · turned two steps later</td></tr>
+          <tr><td><code>euclid(3, 8).s("bd")</code></td><td>at the head of a chain, on the default note</td></tr>
+          <tr><td><code>.pace(16)</code></td><td>play at 16 steps a cycle, whatever the pattern's own count of steps</td></tr>
+          <tr><td><code>.ply(4, { accel, ramp })</code></td><td>a ratchet: <code>accel</code> −1..1 spaces the repeats (positive gaps grow, negative shrink), <code>ramp</code> −1..1 swells or fades them</td></tr>
+        </table>
+        <p>
+          A pattern's count of steps is a row's cells, a mini string's top-level steps (<code>"a b c"</code>
+          is 3), a euclid's steps. <code>.pace()</code> speeds it to the count you ask for, so a row of
+          twelve cells at <code>.pace(16)</code> comes round every three quarters of a bar and drifts
+          against it.
+        </p>
+        <figure class="timeline">
+          <div class="row">note("c3").euclid(3, 8)</div>
+          <div class="row">note("c3").euclid(3, 8, 2)</div>
+          <div class="row">note("c3 e3 g3").pace(4)</div>
+        </figure>
+        <pre data-run><code>kick: s("bd").euclid(knob(4, 1, 8, 1), 16).postgain(0.5)
+rim: s("rim").euclid("&lt;3 5&gt;", 8, 2).postgain(0.3)
+hats: s("hh").struct(steps("x . x x . x . x x . x .")).pace(16).postgain(0.3)
+snare: s("sd ~ ~ sd").ply("&lt;1 4&gt;", { accel: -0.6, ramp: 0.8 }).postgain(0.4)</code></pre>
+
         <h2 id="chance">Conditions and chance</h2>
         <table>
           <tr><th>Write</th><th>Does</th></tr>

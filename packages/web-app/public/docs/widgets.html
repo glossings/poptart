@@ -51,6 +51,16 @@ keys: n("0 2 4 &lt;7 9&gt;").scale("C minor").synth("Wavetable")
   .fx("Filter").param("Cutoff", slider(0.6, 0.2, 0.9))
   .gain(toggle(1)).postgain(0.4)
 kick: s("bd*4").postgain(button().range(0.4, 0))</code></pre>
+        <p>
+          <code>button().smooth(2, 4)</code> swells in over two seconds while it is held and fades over
+          four once let go. <code>button().seg(16)</code> lands each press and release on the next
+          sixteenth, so a throw is on the beat: a change is heard from the first step the scheduler has
+          not sent yet. Both work on any control, and on one moved by MIDI.
+        </p>
+        <pre data-run><code>setbpm(124)
+chords: note("&lt;[c3,eb3,g3] [ab2,c3,eb3]&gt;").synth("Wavetable").postgain(0.3)
+  .bus("dub", button().seg(16))
+pad: note("[c2,g2]").synth("Wavetable").postgain(button().smooth(2, 4).mul(0.4))</code></pre>
         <pre data-run><code>const pad = xy(0.3, 0.6)
 chords: note("&lt;[c3,eb3,g3] [ab2,c3,eb3]&gt;").synth("Wavetable")
   .param("Osc 1 Position", pad.x)
@@ -272,13 +282,28 @@ lead: n(sliders("0 4 7 4 2 9 7 4", 0, 12, { mutate: 0.1, deviation: 1 }).floor()
           value from 0 to 1: that step and the seven before it, round the row, read as a binary number
           with the step itself as the top bit. Each value is the one before it halved, with the new step on
           top, so a run of rests falls away step by step and a hit leaps up. Its second argument is the
-          chance a cell switches each cycle, as <code>mutate</code>. Written as a count,
+          chance a cell switches each cycle, as <code>mutate</code>, and a switched cell enters the
+          register when the register reaches it: the change comes in at the top bit on that cell's step
+          and shifts down one step at a time, as a click on a cell does. Written as a count,
           <code>shiftreg(16, 0.05)</code> throws a row of that many cells, half of them hits, and writes it
           into the call when it is evaluated.
         </p>
         <pre data-run><code>setbpm(120)
 bass: n(shiftreg("x . x x . . x . x x . . . x . x", 0.05).range(0, 7).floor())
   .scale("A1:minor").synth("Wavetable").postgain(0.3)</code></pre>
+        <p>
+          <code>.bit(k)</code> reads one binary digit of the value as 0 or 1, <code>k</code> 1 the top: on a
+          shift register <code>.bit(1)</code> is the step it is on and <code>.bit(2)</code> the step before,
+          gates pulled off one register.
+        </p>
+        <pre data-run><code>const tm = shiftreg("x . x x . . x . x x . . . x . x", 0.05)
+hats: s("hh").struct(tm.bit(1)).postgain(0.3)
+rim: s("rim").struct(tm.bit(3)).postgain(0.3)</code></pre>
+        <p>
+          A row plays its cells over one cycle; <code>.pace(n)</code> plays any row at <code>n</code>
+          steps a cycle instead, so <code>steps()</code> with twelve cells at <code>.pace(16)</code>
+          drifts against the bar (see <a href="transforms.html#rhythms">Transforms</a>).
+        </p>
         <p>
           <code>.bits(n)</code> reads any pattern with steps the same way, <code>n</code> steps wide (8 when it
           is left out): a step is a 1 when an event starts in it that is not a rest, 0 or false.

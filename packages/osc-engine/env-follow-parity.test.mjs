@@ -1,4 +1,5 @@
-// The two lags in param expressions - the envelope follower env("x") and .smooth(t) - on both
+// The two lags in param expressions - the envelope follower env("x") and .smooth(t) or
+// .smooth(rise, fall) - on both
 // engines over the same audio.
 //
 // The desktop runs them inside a param expression's SynthDef (synthdef/expr.js, and the same def
@@ -116,6 +117,22 @@ test('the desktop and the browser follow and smooth the same audio to the same v
     } else {
       for (let i = 0; i < 2000; i++) assert.equal(r.at(ch, i), r.at(1, i), 'smooth(0) passes the input through');
     }
+  });
+});
+
+test('smooth(rise, fall) glides up and down by its own times the same on both, sample for sample', (t) => {
+  const smoothUD = (x, up, down) => ({ k: 'fn', op: 'smooth', a: [x, up, down] });
+  const times = [[0.2, 0.05], [0.01, 0.4], [0, 0.1]];
+  const def = synthdef.exprDef(smoothUD(source, c(0), c(0)), { outKind: 'device' });
+  const r = renderNRT([
+    [0, ['/d_recv', src]],
+    [0, ['/d_recv', def.def]],
+    [0, ['/s_new', 't_lag_src', 1000, 1, 0]],
+    ...times.map(([up, down], k) => [0, ['/s_new', def.name, 2000 + k, 1, 0, 'out', 2 + 2 * k, 'a0', 22, 'k0', -1, 'c0', f(up), 'c1', f(down)]]),
+  ], { duration: 2, sampleRate: SR, outChannels: 2 + 2 * times.length });
+  if (!r.data) { t.skip(r.why); return; }
+  times.forEach(([up, down], k) => {
+    compare(r, 1, 2 + 2 * k, smoothUD({ k: 'in', i: 0, rate: 'ar' }, c(up), c(down)), `smooth ${up}/${down}`);
   });
 });
 

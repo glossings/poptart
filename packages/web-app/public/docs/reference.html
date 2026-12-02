@@ -88,9 +88,11 @@
         <h2 id="transforms">Transforms</h2>
         <table>
           <tr><td><code>.add .sub .mul .div .mod .set</code> + <code>.in .out .squeeze</code></td><td>arithmetic, and whose events it plays on</td></tr>
-          <tr><td><code>.fast .slow .rib .hold .seg</code></td><td>time</td></tr>
+          <tr><td><code>.fast .slow .pace .rib .hold .seg</code></td><td>time</td></tr>
           <tr><td><code>.struct .mask .ply .echo .arp .bite .degrade</code></td><td>structure</td></tr>
-          <tr><td><code>.bits(n)</code></td><td>steps read as a shift register, 0..1 on every step</td></tr>
+          <tr><td><code>.euclid(3, 8, 2)</code></td><td>a euclidean rhythm, as <code>a.e(3,8,2)</code> plays one (also at the head of a chain)</td></tr>
+          <tr><td><code>.ply(n, { accel, ramp })</code></td><td>ratchets that speed up or slow down, swell or fade</td></tr>
+          <tr><td><code>.bits(n)</code> · <code>.bit(k)</code></td><td>steps read as a shift register, 0..1 on every step · one binary digit of a value</td></tr>
           <tr><td><code>.when .sometimes</code> · <code>choose irand cat seq</code></td><td>conditions · chance and sequence</td></tr>
           <tr><td><code>.fmap(fn)</code> · <code>.events(fn)</code></td><td>edit values · edit whole events</td></tr>
         </table>

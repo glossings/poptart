@@ -4895,7 +4895,7 @@ const BUILDER_NAMES = ['Signal', 'n', 'note', 'mini', 's', 'se', 'sr', 'sp', 'sa
   // pins one voice and transposes the other.
   'add', 'sub', 'mul', 'div', 'mod', 'set',
   // Structure-giving transforms at the head of a chain, on the default note: struct("1 ~ 1 1").s("bd").
-  'struct', 'hold', 'seg', 'segment', 'chord',
+  'struct', 'hold', 'seg', 'segment', 'chord', 'euclid',
   // The editor's inline widgets: controls drawn in the code, and the displays of the master output
   // (a display ON a pattern is a method). See pattern-core's widgets.mjs.
   'slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'sliders', 'matrix', 'shiftreg', 'acid', 'scope', 'spectrum', 'waveform', 'imager', 'meter', 'punchcard', 'chroma',

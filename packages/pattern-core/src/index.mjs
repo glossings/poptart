@@ -6,7 +6,7 @@ export { normalizeSlicePositions, parseSlicePositions, serializeSlicePositions, 
 export { i, begin, end, loop, loopwrap, loopdir, speed, flip, stretch, stretchmode, fit, fitmode, slice, splice, splicemode, attack, decay, sustain, release, att, dec, sus, rel, envscale, grain, vel, clip, slide, octave, nudge, swing, swinggrid, swingvel, SAMPLER_CONTROL_NAMES } from './signal.mjs';
 // The binops as top-level builders - a layer piece's own verb: .set(note(30), add(note(12))).
 export { add, sub, mul, div, mod, set } from './signal.mjs';
-export { struct, hold, seg, segment, chord } from './signal.mjs';
+export { struct, hold, seg, segment, chord, euclid } from './signal.mjs';
 export { channelAt, soundingEnd, timeShift, grooveAt, grooveVelScale, endEdgeStep, withSoundingSpan, MAX_FX_SLOTS, monitorSig, channelDefault } from './signal.mjs';
 export { steadyValue } from './signal.mjs';
 export { setPatternWarn, lfoShapes, lfoPoints, withNoteGate, withEventSpan, noteGateFromGrid, sampleEnvIR, NOTE_GATE_LOOKBACK_CYCLES } from './signal.mjs';

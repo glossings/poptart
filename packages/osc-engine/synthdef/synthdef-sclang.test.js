@@ -66,6 +66,8 @@ const EXPRS = [
   // smooth(): of a control input, of audio with a polled time, and of a follower.
   { tree: { k: 'fn', op: 'smooth', a: [IN(0), C(0.2)] }, outKind: 'plugin' },
   { tree: { k: 'fn', op: 'smooth', a: [IN(0, 'ar'), IN(1)] }, outKind: 'device' },
+  { tree: { k: 'fn', op: 'smooth', a: [IN(0), C(0.2), C(1)] }, outKind: 'plugin' },
+  { tree: { k: 'fn', op: 'smooth', a: [IN(0, 'ar'), IN(1), C(0.5)] }, outKind: 'device' },
   { tree: { k: 'fn', op: 'smooth', a: [{ k: 'fn', op: 'env', a: [IN(0, 'ar'), C(0.01), C(0.25)] }, IN(1, 'ar')] }, outKind: 'channel' },
 ];
 const MIX = Array.from({ length: 96 }, (_, i) => Math.round(30 * (17000 / 30) ** (i / 95)));

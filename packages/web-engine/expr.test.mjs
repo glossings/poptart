@@ -289,6 +289,17 @@ test('smooth glides both ways by one time, starts at its input, and 0 passes thr
   assert.deepEqual([passed([0.2]), passed([-0.7])], [Math.fround(0.2), Math.fround(-0.7)]);
 });
 
+test('smooth(rise, fall) rises over one time and falls over the other, unclipped', () => {
+  const sr = 1000;
+  const run = compileExpr({ k: 'fn', op: 'smooth', a: [leaf(0), c(0.1), c(0.5)] }, undefined, { sampleRate: sr });
+  assert.equal(run([0]), 0, 'no glide in from 0');
+  let y;
+  for (let n = 0; n < 100; n++) y = run([2]);
+  assert.ok(Math.abs(y - (2 - 2 * 0.001)) < 1e-4, `up: within 60 dB after the rise time (${y})`);
+  for (let n = 0; n < 250; n++) y = run([0]);
+  assert.ok(Math.abs(y - 2 * Math.sqrt(0.001)) < 1e-3, `down: 30 dB after half the fall time (${y})`);
+});
+
 test('an env follower of a source wires the source onto its input, and new times reach the running node', () => {
   const { engine, rec } = patchRig();
   const tree = op('add', op('mul', envFollow(src(0, 'a'), c(0.01), c(0.25)), c(0.6)), c(0.2));

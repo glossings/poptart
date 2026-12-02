@@ -20,7 +20,7 @@
 import { Sig, GROUP_OWN_METHODS, mini, channelAt, soundingEnd, timeShift, warnPattern, noteLiveRead, clipsOwnerNow, withTrackGate } from './signal.mjs';
 import { CURVES } from './curves.mjs';
 import { songSteps } from './arrange.mjs';
-import { notePress, forgetPresses } from './triggers.mjs';
+import { notePress, forgetPresses, pressPosition, schedulingWindow } from './triggers.mjs';
 import { HARDWARE_OPTIONS, OLD_BINDING_KEYS, MIDI_OPTION, hardwareBinding, bindingOptions } from './widget-hardware.mjs';
 import { setWidgetBindings } from './widget-midi.mjs';
 import { setFocusable, FOCUS_KINDS } from './grid-focus.mjs';
@@ -46,6 +46,9 @@ const acidKeys = new Set(); // the keys acid() lines have had
 const optionSigs = new Map();
 // The keys that are button()s: a change of their value is a press or a release (see triggers.mjs).
 const buttonKeys = new Set();
+// `${deck}:${at}` -> a shiftreg()'s register: the texts its row has had, each with where it took
+// over (see shiftregWidget).
+const registers = new Map();
 
 let currentDeck = 'a';
 let registry = null; // { inputs, views } for the evaluation in progress, else null
@@ -96,6 +99,7 @@ export function takeWidgets() {
   for (const k of [...lits.keys()]) if (k.startsWith(`${currentDeck}:`) && !live.has(k)) lits.delete(k);
   for (const k of [...optionSigs.keys()]) if (k.startsWith(`${currentDeck}:`) && !live.has(k)) optionSigs.delete(k);
   for (const k of [...buttonKeys]) if (k.startsWith(`${currentDeck}:`) && !live.has(k)) buttonKeys.delete(k);
+  for (const k of [...registers.keys()]) if (k.startsWith(`${currentDeck}:`) && !live.has(k)) registers.delete(k);
   forgetPresses(currentDeck, live);
   forgetPads(currentDeck, live);
   r.inputs.sort((a, b) => a.at - b.at);
@@ -158,6 +162,7 @@ export function setWidgetValue(deck, at, value, lit = undefined, agoSec = 0) {
   if (typeof was === 'string') {
     if (typeof value !== 'string') return false;
     values.set(key, value);
+    if (registers.has(key)) noteRegisterText(registers.get(key), value);
     return true;
   }
   const v = Number(value);
@@ -756,7 +761,19 @@ function cellPattern(readText, litAt, valueOf = tokenValue, { rests = false, pro
     const hit = current().find((s) => s.value != null && phase >= s.start && phase < s.end);
     return hit ? hit.value : null;
   };
-  const sig = new Sig(sample, { stepsForCycle });
+  // Its count of steps is its cells, rests and all, read as it stands - a row edited as it plays
+  // changes it (see Sig#pace).
+  let countText = null;
+  let countCells = 0;
+  const stepCount = new Sig(() => {
+    const text = readText() ?? '';
+    if (text !== countText) {
+      countText = text;
+      countCells = parseCells(text).length;
+    }
+    return countCells;
+  });
+  const sig = new Sig(sample, { stepsForCycle, stepCount });
   // How many cells the row has, rests and all: its step grid (see Sig#bits).
   sig.gridSize = () => {
     current();
@@ -770,6 +787,7 @@ function stepsWidget(where, [cells]) {
   const text = rowOf('steps', cells, restRow, 'steps("x . x . x . . x") or steps(8)');
   if (!where) {
     const sig = cellPattern(() => text, () => -1);
+    sig.stepCount = parseCells(text).length;
     sig.hitRow = true;
     sig.rowText = () => text;
     return sig;
@@ -798,7 +816,11 @@ function slidersWidget(where, [cells, min, max]) {
     const n = Number(token);
     return Number.isNaN(n) ? null : n;
   };
-  if (!where) return cellPattern(() => text, () => -1, valueOf);
+  if (!where) {
+    const sig = cellPattern(() => text, () => -1, valueOf);
+    sig.stepCount = parseCells(text).length;
+    return sig;
+  }
   const key = seed(where.at, text, where.lit);
   register({ input: true, kind: 'sliders', at: where.at, value: text, min: lo, max: hi, opts: where.opts ?? {} });
   const sig = cellPattern(() => values.get(key) ?? text, () => litOf(key), valueOf);
@@ -883,9 +905,102 @@ function shiftregWidget(where, [cells, mutate]) {
   }
   const key = seed(where.at, text, where.lit);
   register({ input: true, kind: 'shiftreg', at: where.at, value: text, opts });
-  const sig = cellPattern(() => values.get(key) ?? text, () => litOf(key), tokenValue, { rests: true }).bits(SHIFTREG_BITS);
+  // One register per call, kept across evaluations so a pattern still playing hears the rows
+  // the editor sends; an evaluation starts it over from what the code says.
+  let reg = registers.get(key);
+  if (!reg) registers.set(key, (reg = { deck: currentDeck, versions: [] }));
+  reg.versions = [{ text, bits: rowBits(text), from: -Infinity }];
+  const sig = registerPattern(reg, () => values.get(key) ?? text, () => litOf(key));
   sig.widgetLive = true;
   return sig;
+}
+
+// A row's cells as the register's bits: 1 for a hit, 0 for a rest.
+function rowBits(text) {
+  return parseCells(text ?? '').map((c) => (c.on && tokenValue(c.token) !== 0 ? 1 : 0));
+}
+
+// How many rows a register keeps: enough for any lookahead and any edit made in the meantime.
+const KEEP_ROWS = 32;
+
+// The row of a register has changed (a click, a pass of mutation, a take written in): kept as the
+// next text, to take over where the first scheduler read after it puts it (see registerPattern).
+// While its deck is stopped there is nowhere to put it, and it takes over at once.
+function noteRegisterText(reg, text) {
+  const newest = reg.versions[reg.versions.length - 1];
+  if (newest && newest.text === text) return;
+  const on = pressPosition(reg.deck);
+  if (on === null) {
+    reg.versions = [{ text, bits: rowBits(text), from: -Infinity }];
+    return;
+  }
+  reg.versions.push({ text, bits: rowBits(text), from: null, on });
+  while (reg.versions.length > KEEP_ROWS) {
+    reg.versions.shift();
+    reg.versions[0].from = -Infinity;
+  }
+}
+
+// A shiftreg()'s pattern: a value every cell, from 0 to 1 - the cell it is on and the
+// SHIFTREG_BITS - 1 cells before it read as a binary number, as Sig#bits reads a row - except that
+// a changed row does not land all at once. Each cell takes its new bit when the register reaches
+// it: the first scheduler read after the change places it at the first position that read has
+// not sent (as a live button's press is placed), and from there each cell is its new self from
+// its own step on, so a change enters at the top of the register and shifts down one step at a
+// time. Reads before any scheduler has placed a change hear the row as it was.
+function registerPattern(reg, readText, litAt) {
+  const placed = () => {
+    const win = schedulingWindow();
+    if (!win || win.deck !== reg.deck) return;
+    for (const v of reg.versions) {
+      if (v.from === null) v.from = win.posAt(Math.max(v.on, win.from));
+    }
+  };
+  const versionAt = (pos) => {
+    let found = reg.versions[0];
+    for (const v of reg.versions) if (v.from !== null && v.from <= pos + 1e-9) found = v;
+    return found;
+  };
+  // The bit cell `i` holds in pass `pass` of the loop, and how many cells that pass has.
+  const cellsIn = (pass) => versionAt(pass).bits.length;
+  const bitAt = (pass, i) => {
+    const n = cellsIn(pass);
+    if (!n) return 0;
+    return versionAt(pass + i / n).bits[i] ?? 0;
+  };
+  const top = 2 ** SHIFTREG_BITS - 1;
+  const stepsForCycle = (cycle) => {
+    placed();
+    const n = cellsIn(cycle);
+    if (!n) return [];
+    const text = readText() ?? '';
+    const cells = parseCells(text);
+    const lit = litAt();
+    const out = [];
+    for (let j = 0; j < n; j++) {
+      let word = 0;
+      for (let k = 0; k < SHIFTREG_BITS; k++) {
+        const idx = j - k;
+        const pass = cycle + Math.floor(idx / n);
+        const i = ((idx % n) + n) % n;
+        const pn = cellsIn(pass);
+        word = word * 2 + (pn ? bitAt(pass, i % pn) : 0);
+      }
+      const step = { start: j / n, end: (j + 1) / n, value: word / top };
+      if (lit >= 0 && cells[j]) step.locs = [[lit + cells[j].from, lit + cells[j].to]];
+      out.push(step);
+    }
+    return out;
+  };
+  const sample = (t, cps, pos) => {
+    const p = pos ?? t * cps;
+    const cycle = Math.floor(p);
+    const phase = p - cycle;
+    const hit = stepsForCycle(cycle).find((s) => phase >= s.start && phase < s.end);
+    return hit ? hit.value : null;
+  };
+  const stepCount = new Sig(() => parseCells(readText() ?? '').length);
+  return new Sig(sample, { stepsForCycle, stepCount });
 }
 
 /** `shiftreg("x . x x . . x .", mutate)` or `shiftreg(16, mutate)` - a row of cells drawn in the code, read as a looping shift register: a value from 0 to 1 every step. */
@@ -944,7 +1059,13 @@ function acidWidget(where, [cells]) {
     const hit = current().find((st) => phase >= st.start && phase < st.end);
     return hit ? hit.value : null;
   };
-  const sig = new Sig(sample, { stepsForCycle });
+  // Its count of steps is the steps between its loop marks (see Sig#pace).
+  const loopLength = () => {
+    const { from, to } = acidLoop(read());
+    return to - from || 1;
+  };
+  const stepCount = where ? new Sig(loopLength) : loopLength();
+  const sig = new Sig(sample, { stepsForCycle, stepCount });
   sig.sameEveryCycle = true;
   if (where) sig.widgetLive = true;
   return sig;

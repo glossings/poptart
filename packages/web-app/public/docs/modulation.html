@@ -187,6 +187,8 @@ pad: note("&lt;c3 eb3&gt;").synth("Wavetable").adsr(0.3, 0, 1, 1).postgain(0.3)
         <p>
           <code>.smooth(t)</code> glides any signal toward each new value instead of jumping, arriving
           after about <code>t</code> seconds: a stepped pattern, an LFO, a knob, audio or a level.
+          <code>.smooth(rise, fall)</code> takes one time going up and another coming down:
+          <code>button().smooth(2, 4)</code> swells over two seconds and fades over four.
         </p>
         <pre data-run><code>bass: note("c2*8").synth("Wavetable")
   .fx("Filter").param("Cutoff", "&lt;0.2 0.7 0.4 0.9&gt;*2".smooth(0.15)).postgain(0.45)</code></pre>

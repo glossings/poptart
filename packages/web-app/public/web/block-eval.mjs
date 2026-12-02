@@ -26,7 +26,7 @@ export const BUILDER_NAMES = Object.freeze(['Signal', 'n', 'note', 'mini', 's', 
   'i', 'begin', 'end', 'loop', 'loopwrap', 'loopdir', 'speed', 'flip', 'stretch', 'stretchmode', 'fit', 'fitmode', 'slice', 'splice', 'splicemode', 'attack', 'decay', 'sustain', 'release', 'att', 'dec', 'sus', 'rel', 'envscale', 'grain', 'vel', 'clip', 'slide', 'octave', 'nudge', 'swing', 'swinggrid', 'swingvel',
   'add', 'sub', 'mul', 'div', 'mod', 'set',
   // Structure-giving transforms at the head of a chain, on the default note: struct("1 ~ 1 1").s("bd").
-  'struct', 'hold', 'seg', 'segment', 'chord',
+  'struct', 'hold', 'seg', 'segment', 'chord', 'euclid',
   'slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'sliders', 'matrix', 'shiftreg', 'acid', 'scope', 'spectrum', 'waveform', 'imager', 'meter', 'punchcard', 'chroma',
   'noteToMidi', 'degreeToMidi', 'parseScaleName']);
 

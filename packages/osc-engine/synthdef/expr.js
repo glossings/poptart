@@ -159,7 +159,13 @@ function buildExprSynthDef(defName, tree, outKind, rates, warn = () => {}) {
               if (G.rateOf(x) !== 'audio') x = K2A.ar(x);
             }
             const perBlock = (y) => (G.rateOf(y) === 'audio' ? A2K.kr(y) : y);
-            if (String(node.op) === 'smooth') return Lag.ar(x, max(perBlock(walk(node.a[1])), 0));
+            if (String(node.op) === 'smooth') {
+              if (node.a.length < 3) return Lag.ar(x, max(perBlock(walk(node.a[1])), 0));
+              // smooth(rise, fall): up over one time, down over the other.
+              const rise = perBlock(walk(node.a[1]));
+              const fall = perBlock(walk(node.a[2]));
+              return LagUD.ar(x, max(rise, 0), max(fall, 0));
+            }
             const atk = perBlock(walk(node.a[1]));
             const rel = perBlock(walk(node.a[2]));
             return LagUD.ar(min(x, 1), max(atk, 0), max(rel, 0));
