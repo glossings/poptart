@@ -33286,6 +33286,12 @@ function wireStates(ed) {
   st.badge = document.createElement('div');
   st.badge.className = 'states-badge';
   wrap.append(st.edge, st.badge);
+  // Clicking "2/5" keeps that state, once asked; the press is the badge's, not the code's caret.
+  st.badge.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+  });
+  st.badge.addEventListener('click', () => keepThisState(ed, true));
   statesMod.installCycles(ed, cyclesSettings, cyclesDefer);
   // A buffer replaced whole (a file, a session, a song onto the deck) is another piece of work:
   // its row is its own, and Temp's snapshot was of something that is not here any more.
@@ -33410,7 +33416,29 @@ function stepState(dir, ed = activeCM()) {
   evalEditor(ed);
 }
 
+// Keep this state: the row down to the state being edited, the "2/5" gone with it. Asked first from
+// a click on the badge. Undo right after brings the row back (see keepState).
+async function keepThisState(ed = activeCM(), ask = false) {
+  if (!statesMod) return;
+  const st = statesOf(ed);
+  if (!st.row || st.row.states.length < 2) return;
+  if (ask) {
+    const others = st.row.states.length - 1;
+    const yes = await askDialog(`Keep state ${st.row.at + 1} and drop the other ${others}?`, [
+      { label: 'cancel', value: false },
+      { label: 'keep this state', value: true, primary: true },
+    ]);
+    if (yes !== true) return;
+  }
+  statesMod.keepState(ed, () => st.row, (row) => {
+    st.row = row;
+    paintStates(ed);
+    persistRow(ed);
+  });
+}
+
 addBuiltinHotkey('fork', () => forkState());
+addBuiltinHotkey('keepState', () => keepThisState());
 addBuiltinHotkey('statePrev', () => stepState(-1));
 addBuiltinHotkey('stateNext', () => stepState(1));
 
@@ -33542,7 +33570,7 @@ function statesCMKeys() {
   const none = () => {};
   // Spelled out rather than read off CYCLES_KEYS: the main editor asks for these while it is being
   // built, long before this part of the file has run.
-  const ids = ['temp', 'fork', 'statePrev', 'stateNext', 'cycles', 'variationPrev', 'variationNext', 'variationsFewer', 'variationsMore'];
+  const ids = ['temp', 'fork', 'keepState', 'statePrev', 'stateNext', 'cycles', 'variationPrev', 'variationNext', 'variationsFewer', 'variationsMore'];
   return hotkeyCMKeys(Object.fromEntries(ids.map((id) => [id, none])));
 }
 

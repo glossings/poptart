@@ -306,6 +306,7 @@ function pushArg(src, args, from, to) {
   while (a < b && /\s/.test(src[a])) a++;
   while (b > a && /\s/.test(src[b - 1])) b--;
   if (a === b && args.length === 0 && /^\s*$/.test(src.slice(from, to))) return; // f() has no arguments
+  if (a === b && args.length > 0 && src[to] === ')') return; // f(a, b,) - a trailing comma is not an argument
   args.push({ from: a, to: b, text: src.slice(a, b) });
 }
 

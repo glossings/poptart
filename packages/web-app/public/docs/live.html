@@ -83,7 +83,8 @@ riff: n("&lt;0 1 2&gt;").sc(3).pianoroll()       // draw a counter-line under a 
           along the row, playing each state as you get there; the corner of the editor says which state
           you are on, of how many. A fork from an earlier state goes in right after it. In temp,
           {#fork} keeps the temp edits as a new state. The row is kept with the session, so it comes back
-          when you reopen it.
+          when you reopen it. <strong>{#keepState}</strong>, or a click on the corner, keeps only the
+          state you are on and drops the rest; undo right after brings them back.
         </p>
         <p>
           <strong>{#cycles}</strong> turns on variations: the phrase circles in the header become

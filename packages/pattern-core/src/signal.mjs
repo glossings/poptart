@@ -8319,7 +8319,7 @@ function operatorBuilder(op) {
  * own, so a layer never picks up another's .i() or .note(). Anything chained after applies to all.
  */
 function joinLayers(values) {
-  const layers = values.map(toSignal);
+  const layers = joinParts(values.map(toSignal));
   if (layers.some((l) => !l.stepsForCycle)) {
     throw new Error('[signal] set(a, b): every layer needs events of its own, e.g. set(s("808c").note("F3"), s("bd"))');
   }
@@ -8330,11 +8330,11 @@ function joinLayers(values) {
   const baked = layers.map((l) => l.set(l));
   const stepsForCycle = (cycle) => baked.flatMap((l) => l.stepsForCycle(cycle));
   const first = layers[0];
-  const meta = { ...first._meta(), stepsForCycle, noteChannels: {} };
+  // The pitch kind, a row of hits and the count of steps only when every layer agrees (see
+  // carryJoinMeta) - not the first layer's, which would read the others its way.
+  const meta = { ...first._meta(), stepsForCycle, noteChannels: {}, pitchKind: null, hitRow: false, stepCount: null };
   if (first.sampler) meta.sampler = {};
-  const kindsOfPitch = new Set(layers.map((l) => l.pitchKind));
-  meta.pitchKind = kindsOfPitch.size === 1 ? first.pitchKind : null;
-  return new Sig((t, cps, pos) => sampleViaSteps(stepsForCycle, t, cps, pos), meta);
+  return carryJoinMeta(new Sig((t, cps, pos) => sampleViaSteps(stepsForCycle, t, cps, pos), meta), layers);
 }
 
 /** A layer piece that adds its values to what the event has - `add(note(12))`, `add(vel(-0.3))`. */
@@ -8394,10 +8394,9 @@ export function resetRandomSeeds() {
  */
 export function choose(...options) {
   if (options.length === 0) throw new Error('[signal] choose() needs at least one option');
-  const entries = options.map((o) => {
-    const [val, weight] = Array.isArray(o) ? [o[0], Number(o[1] ?? 1)] : [o, 1];
-    return { sig: toSignal(val), weight: weight > 0 ? weight : 0 };
-  });
+  const weighed = options.map((o) => (Array.isArray(o) ? [o[0], Number(o[1] ?? 1)] : [o, 1]));
+  const sigs = joinParts(weighed.map(([val]) => toSignal(val)));
+  const entries = weighed.map(([, weight], i) => ({ sig: sigs[i], weight: weight > 0 ? weight : 0, i }));
   const total = entries.reduce((sum, e) => sum + e.weight, 0);
   if (!(total > 0)) throw new Error('[signal] choose() needs at least one positive weight');
   const seed = nextAutoSeed();
@@ -8425,7 +8424,10 @@ export function choose(...options) {
   // lets `.speed(choose("1", "-1"))` light the option each hit actually plays. Reading through
   // readEvent means a chosen option that is itself a mini pattern reports the atom sounding
   // there, and a nested choose() resolves the same way.
-  return new Sig(sample, { stepsForCycle, eventAt: (cyclePos) => readEvent(pick(cyclePos).sig, cyclePos) });
+  const chosen = new Sig(sample, { stepsForCycle, eventAt: (cyclePos) => readEvent(pick(cyclePos).sig, cyclePos) });
+  // As a pattern it plays one option a cycle, so what the options share - their pitch kind, being
+  // rows of hits, their count of steps - is the choice's too (see carryJoinMeta).
+  return carryJoinMeta(chosen, sigs, (pos) => pick(Math.floor(pos)).i);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -8522,17 +8524,49 @@ function selectorJoin(slotsForCycle, resolve) {
   return new Sig(sample, { stepsForCycle });
 }
 
-// Shared tail of cat()/seq(): validate, coerce, and carry across the metadata a join can honestly
-// keep. Kept in one place because the two builders differ only in how the cycle is divided up.
-function buildJoin(builder, options, slotsForCycle) {
-  if (options.length === 0) throw new Error(`[signal] ${builder}() needs at least one pattern`);
-  const sigs = options.map(toSignal);
-  const joined = selectorJoin(slotsForCycle(sigs.length), (i) => sigs[i]);
-  // A unanimous pitch kind survives the join, so cat(note(...), note(...)).scale(...) still knows
-  // it is holding notes. A mixed set doesn't: there is no one answer, and picking one would
-  // silently requantize half the options.
+// The parts of a join (cat/seq/choose) as it plays them. Rows of hits (steps()) whose x is a hit
+// worth 1, not a pitch: when every part is one the join is one too (see carryJoinMeta), and when
+// only some are, those play their default note already, so a later .s() or .synth() - which reads
+// the whole join one way - doesn't turn the hits into MIDI note 1 or another part's note 1 into
+// the default note.
+function joinParts(sigs) {
+  if (!sigs.some((sg) => sg.hitRow) || sigs.every((sg) => sg.hitRow)) return sigs;
+  return sigs.map((sg) => (sg.hitRow ? sg._hitsAsNotes() : sg));
+}
+
+// What a join can honestly keep of its parts' metadata: what they all share.
+//   - pitch kind: a unanimous one survives, so cat(note(...), note(...)).scale(...) still knows it
+//     is holding notes. A mixed set doesn't: there is no one answer, and picking one would
+//     silently requantize half the options.
+//   - a row of hits: when every part is one (see joinParts).
+//   - the count of steps (see Sig#pace): one number when every part has the same, and when they
+//     differ and `partAt(pos)` names the part playing at a cycle position (cat, choose: a part a
+//     cycle), a signal of that part's count. None when any part has none, or when parts share a
+//     cycle (seq) and their counts differ.
+function carryJoinMeta(joined, sigs, partAt = null) {
   const kinds = new Set(sigs.map((sg) => sg.pitchKind));
   if (kinds.size === 1) joined.pitchKind = [...kinds][0];
+  if (sigs.every((sg) => sg.hitRow)) joined.hitRow = true;
+  const counts = sigs.map((sg) => sg.stepCount);
+  if (counts.some((c) => c == null)) return joined;
+  if (counts.every((c) => typeof c === 'number' && c === counts[0])) joined.stepCount = counts[0];
+  else if (partAt) {
+    joined.stepCount = new Sig((t, cps, pos) => {
+      const at = pos ?? t * cps;
+      const c = counts[partAt(at)];
+      return typeof c === 'number' ? c : Number(c.sample(t, cps, at));
+    });
+  }
+  return joined;
+}
+
+// Shared tail of cat()/seq(): validate, coerce, and carry across the metadata a join can honestly
+// keep. Kept in one place because the two builders differ only in how the cycle is divided up.
+function buildJoin(builder, options, slotsForCycle, partAt = null) {
+  if (options.length === 0) throw new Error(`[signal] ${builder}() needs at least one pattern`);
+  const sigs = joinParts(options.map(toSignal));
+  const joined = selectorJoin(slotsForCycle(sigs.length), (i) => sigs[i]);
+  carryJoinMeta(joined, sigs, partAt);
   // Per-option instruments are the patterned-plugin feature - one loaded instance per option -
   // which isn't built yet. Warn and keep the first chain seen so the track still sounds, rather
   // than going silent on a metadata detail nothing in the code looks wrong about.
@@ -8564,9 +8598,8 @@ function buildJoin(builder, options, slotsForCycle) {
  * instead of a rotation, see choose(); to hear them all at once, stack them with `,`.
  */
 export function cat(...options) {
-  return buildJoin('cat', options, () => (cycle) => [
-    { start: 0, end: 1, value: ((cycle % options.length) + options.length) % options.length },
-  ]);
+  const turn = (cycle) => ((cycle % options.length) + options.length) % options.length;
+  return buildJoin('cat', options, () => (cycle) => [{ start: 0, end: 1, value: turn(cycle) }], (pos) => turn(Math.floor(pos)));
 }
 
 /**

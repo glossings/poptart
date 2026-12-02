@@ -180,6 +180,8 @@ const HOTKEY_ACTIONS = [
     tip: 'held: every edit is heard, and the code snaps back when you let go. Tapped: stays on until the next tap' },
   { id: 'fork', section: 'states', label: 'fork', combos: ['app+n'],
     tip: 'keeps the code as a state and goes on in a copy of it. In temp, keeps the temp edits as the new state' },
+  { id: 'keepState', section: 'states', label: 'keep this state', combos: ['app+shift+n'],
+    tip: 'drops every other state in the row and keeps this one. Undo right after brings them back' },
   { id: 'statePrev', section: 'states', label: 'previous state', combos: ['app+['],
     tip: 'swaps the code for the state before this one and plays it' },
   { id: 'stateNext', section: 'states', label: 'next state', combos: ['app+]'],

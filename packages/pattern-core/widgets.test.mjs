@@ -429,6 +429,13 @@ test('setting one option rewrites only that option, keeping the rest of the call
   assert.deepEqual(core.positionalArgs('knob', args).map((a) => a.text), ['0.8', '2']);
 });
 
+test('a trailing comma ends the arguments: it is not an empty one after them', () => {
+  const code = 'cat(\n  steps("x . x ."),\n  steps("x x x ."),\n)';
+  assert.deepEqual(callArgs(code, 3).args.map((a) => a.text), ['steps("x . x .")', 'steps("x x x .")']);
+  assert.equal(callArgs(code, 3).close, code.length - 1);
+  assert.deepEqual(callArgs('f(a, , b)', 1).args.map((a) => a.text), ['a', '', 'b'], 'a hole in the middle is still one');
+});
+
 test('a widget is drawn at its kind\'s size unless the call asks for one inside its range', () => {
   assert.equal(core.widgetSize('knob', null), core.INPUT_SIZES.knob.size);
   assert.equal(core.widgetSize('knob', 48), 48);

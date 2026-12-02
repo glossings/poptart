@@ -10,7 +10,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import {
-  newRow, forkRow, stepRow, rowLabel, adoptRow, minimalEdit,
+  newRow, forkRow, stepRow, rowLabel, adoptRow, minimalEdit, keepState,
   miniItems, alternationSlots, alternate, setSlot, cyclesRewrite, catGesture, installCycles,
 } from './public/editor-states.mjs';
 
@@ -96,6 +96,56 @@ test('a snapshot goes back as one edit of only what changed, and undo brings the
 // ---------------------------------------------------------------------------------------------
 // Mini alternations
 // ---------------------------------------------------------------------------------------------
+
+// Keep this state on a real document: `persisted` is what client.js's persistRow would write
+// (wip/<session>.states.json: a row of two or more, or null, which takes the file away).
+function kept(text, row) {
+  const doc = new CodeMirror.Doc(text);
+  const st = { row };
+  const persisted = [];
+  const keep = () => keepState(doc, () => st.row, (r) => {
+    st.row = r;
+    persisted.push(r && r.states.length > 1 ? { at: r.at, states: r.states.slice() } : null);
+  });
+  return { doc, st, persisted, keep };
+}
+
+test('keep this state drops the others; the badge goes and the stored row with it', () => {
+  const { st, persisted, keep } = kept('b', { states: ['a', 'b', 'c', 'd', 'e'], at: 1 });
+  assert.equal(rowLabel(st.row), '2/5');
+  assert.equal(keep(), true);
+  assert.equal(st.row, null);
+  assert.equal(rowLabel(st.row), '', 'one state: no counter');
+  assert.deepEqual(persisted, [null]);
+  assert.equal(keep(), false, 'one state: nothing to drop');
+});
+
+test('an undo right after keep brings the row back, the buffer as the state being edited', () => {
+  const { doc, st, persisted, keep } = kept('b', { states: ['a', 'b', 'c'], at: 1 });
+  doc.replaceRange('2', { line: 0, ch: 1 }); // typed before the keep: 'b2'
+  keep();
+  doc.undo();
+  assert.deepEqual(st.row, { states: ['a', 'b2', 'c'], at: 1 });
+  assert.equal(doc.getValue(), 'b2', 'no text was undone');
+  assert.deepEqual(persisted.at(-1), { at: 1, states: ['a', 'b2', 'c'] });
+  doc.undo();
+  assert.equal(doc.getValue(), 'b', 'the next undo is an ordinary one');
+  assert.deepEqual(st.row, { states: ['a', 'b2', 'c'], at: 1 });
+});
+
+test('after typing, or a fork, an undo is the ordinary one: the dropped states stay dropped', () => {
+  const typed = kept('b', { states: ['a', 'b'], at: 1 });
+  typed.keep();
+  typed.doc.replaceRange('!', { line: 0, ch: 1 });
+  typed.doc.undo();
+  assert.equal(typed.doc.getValue(), 'b');
+  assert.equal(typed.st.row, null);
+  const forked = kept('b', { states: ['a', 'b'], at: 1 });
+  forked.keep();
+  forked.st.row = forkRow(newRow('b'), 'b');
+  forked.doc.undo();
+  assert.deepEqual(forked.st.row, { states: ['b', 'b'], at: 1 }, 'the fork made since is not replaced');
+});
 
 test('items, slots and the alternation written', () => {
   assert.deepEqual(miniItems('bd [sd sd] <a b>, hh').map((i) => i.text), ['bd', '[sd sd]', '<a b>', ',', 'hh']);
@@ -243,6 +293,67 @@ test('a widget dragged is rewritten when the hand lets go, not under it', () => 
   inCat.doc.replaceRange('0.9', at(inCat.doc, '0.8'), at(inCat.doc, '0.8', 3), '+widget');
   assert.equal(inCat.doc.getValue(), 'a: s("bd").gain(cat(knob(0.5), knob(0.9)))\n');
   assert.equal(inCat.deferred.length, 0);
+});
+
+test('a long cat() goes one slot per line, trailing commas, one level in from its line', () => {
+  const row = 'steps("x . . . x . . x x . x . x . x .")';
+  const { doc, deferred } = editor(`kick: ${row}.s("mbd")\n`, 2, 4);
+  doc.replaceRange('x x x .', at(doc, '"x . . . x', 1), at(doc, '"x . . . x', 8), '+widget');
+  const d = deferred[0];
+  const out = catGesture(doc.getValue(), d.start, d.end, d.oldCall, 2, 4);
+  doc.replaceRange(out.text, doc.posFromIndex(out.from), doc.posFromIndex(out.to), 'cycles');
+  assert.equal(doc.getValue(), [
+    'kick: cat(',
+    '  steps("x . . . x . . x x . x . x . x ."),',
+    '  steps("x x x . x . . x x . x . x . x ."),',
+    '  steps("x . . . x . . x x . x . x . x ."),',
+    '  steps("x . . . x . . x x . x . x . x ."),',
+    ').s("mbd")',
+    '',
+  ].join('\n'));
+  // the line's own indent is the base: a call inside an indented line goes one level past it
+  const deep = '  .struct(steps("x . . . x . . x x . x . x . x ."))';
+  const s = deep.indexOf('steps');
+  const call = 'steps("x . . . x . . x x . x . x . x .")';
+  const res = catGesture(`a: s("hh")\n${deep}\n`.replace(call, call.replace('x .', 'x x')), 11 + s, 11 + s + call.length, call, 1, 2);
+  assert.equal(res.text, `cat(\n    ${call.replace('x .', 'x x')},\n    ${call},\n  )`);
+});
+
+test('a cat() that fits stays inline; one that would push its line past 80 columns does not', () => {
+  assert.equal(catGesture('a: s("bd").gain(knob(0.6))', 16, 25, 'knob(0.5)', 2, 4).text, 'cat(knob(0.5), knob(0.6), knob(0.5), knob(0.5))');
+  const pad = 'x'.repeat(40);
+  const doc = `${pad}: s("bd").gain(knob(0.6))`;
+  const at0 = doc.indexOf('knob');
+  assert.equal(catGesture(doc, at0, at0 + 9, 'knob(0.5)', 2, 4).text, 'cat(\n  knob(0.5),\n  knob(0.6),\n  knob(0.5),\n  knob(0.5),\n)');
+});
+
+test('typing a value in a long row writes the multi-line cat() and goes on typing in slot N', async () => {
+  const { doc } = editor('kick: steps("x . . . x . . x x . x . x . x .").s("mbd")\n', 3, 4);
+  const row = '"x . . . x';
+  doc.setSelection(at(doc, row, 3), at(doc, row, 4));
+  doc.replaceSelection('x', 'end', '+input');
+  const slot3 = 'steps("x x . . x . . x x . x . x . x .")';
+  assert.ok(doc.getValue().includes(`,\n  ${slot3},\n  steps(`), doc.getValue());
+  await type(doc, ' x');
+  assert.ok(doc.getValue().includes('steps("x x x . . x . . x x . x . x . x .")'), 'the caret went on in slot 3');
+  assert.equal(doc.getValue().split('\n').length, 7);
+});
+
+test('a slot of a multi-line cat() is edited in place, keeping the layout, typed or dragged', () => {
+  const text = [
+    'kick: cat(',
+    '  steps("x . . . x . . x x . x . x . x ."),',
+    '  steps("x x x . x . . . x . x . x . . ."),',
+    ').s("mbd")',
+    '',
+  ].join('\n');
+  const typed = editor(text, 2, 2);
+  typed.doc.replaceRange('x', at(typed.doc, 'x x x . x . . .', 10), at(typed.doc, 'x x x . x . . .', 11), '+input');
+  assert.equal(typed.doc.getValue(), text.replace('x x x . x . . .', 'x x x . x x . .'));
+  const dragged = editor(text, 1, 2);
+  dragged.doc.replaceRange('x', at(dragged.doc, '. . . x . . x x'), at(dragged.doc, '. . . x . . x x', 1), '+widget');
+  assert.equal(dragged.doc.getValue(), text.replace('x . . . x . . x', 'x x . . x . . x'));
+  assert.equal(dragged.deferred.length, 0, 'already a slot: nothing to rewrite');
 });
 
 test('what is not a value is left alone: sums, names, comments, mutation, undo, the mode off', () => {

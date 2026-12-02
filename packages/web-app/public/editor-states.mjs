@@ -3,6 +3,7 @@
 //   the ROW      every editor holds a row of buffers. fork keeps the buffer as a state of its own and
 //                goes on in a copy of it, inserted just after; stepping swaps the buffer for the
 //                state before or after (client.js re-evaluates it, as a pattern change would).
+//                keep drops every state but the one being edited; an undo right after brings them back.
 //   TEMP         a snapshot of the buffer taken when Temp starts. Edits go on as usual and are heard;
 //                leaving Temp writes the snapshot back. fork from Temp keeps the edits instead.
 //   CYCLES       "editing variation N of M": an edit to a literal value - a number, a mini string, a
@@ -46,6 +47,39 @@ export function stepRow(row, current, dir) {
   states[row.at] = String(current);
   return { states, at };
 }
+
+/**
+ * Keep this state: the row down to the one state being edited, which is the row there always is -
+ * `setRow(null)`. The buffer stays as it is, so there is no edit for undo to take back; instead the
+ * editor's next undo, while nothing has been typed and the row has not been forked since, puts the
+ * dropped states back (`setRow` with the row as it was, the buffer as the state being edited) and
+ * undoes no text. `getRow()` reads the editor's row as it is now. False when there was only one state.
+ */
+export function keepState(ed, getRow, setRow) {
+  const row = getRow();
+  if (!row || row.states.length < 2) return false;
+  const kept = { states: row.states.slice(), at: row.at, gen: ed.changeGeneration(true), getRow, setRow };
+  setRow(null);
+  if (!keptRows.has(ed)) {
+    const undo = ed.undo;
+    ed.undo = function poptartUndo(...args) {
+      const k = keptRows.get(ed);
+      keptRows.set(ed, null);
+      if (k && ed.isClean(k.gen) && k.getRow() == null) {
+        const states = k.states.slice();
+        states[k.at] = ed.getValue();
+        k.setRow({ states, at: k.at });
+        return undefined;
+      }
+      return undo.apply(this, args);
+    };
+  }
+  keptRows.set(ed, kept);
+  return true;
+}
+
+// The row each editor's last keep dropped, for its next undo (null once that undo has run).
+const keptRows = new WeakMap();
 
 /** What the indicator says: "2/5", or '' while the row is the one state there always is. */
 export function rowLabel(row) {
@@ -340,7 +374,7 @@ export function cyclesRewrite(doc, change, { n, m, deps, gesture = false }) {
     if (gesture) return { defer: { start, end } };
     const oldCall = src.slice(start, end);
     const newCall = after.slice(start, end + delta);
-    return catOf(start, end, oldCall, newCall, n, m, caretAfter - start);
+    return catOf(src, start, end, oldCall, newCall, n, m, caretAfter - start);
   }
 
   // Anywhere else, only a literal the language reads as a pattern: the place the evaluation's
@@ -408,7 +442,7 @@ export function cyclesRewrite(doc, change, { n, m, deps, gesture = false }) {
   }
   // The whole string alternates - as mini slots when that means the same thing, else as cat().
   if (TIME_DEPENDENT.test(C) || TIME_DEPENDENT.test(C2)) {
-    return catOf(lit.start, lit.end, oldLit, `${quote}${C2}${quote}`, n, m, rel(lit.start));
+    return catOf(src, lit.start, lit.end, oldLit, `${quote}${C2}${quote}`, n, m, rel(lit.start));
   }
   const alt = alternate(C, C2, n, m);
   const lead = C2.length - C2.trimStart().length;
@@ -416,18 +450,33 @@ export function cyclesRewrite(doc, change, { n, m, deps, gesture = false }) {
   return { from: lit.start, to: lit.end, text: `${quote}${alt.text}${quote}`, caret: lit.start + 1 + alt.at + caretIn };
 }
 
-// `cat(old, old, new, old)` in place of [start, end), the caret at `caretIn` into the new copy.
-function catOf(start, end, oldText, newText, n, m, caretIn) {
-  const parts = [];
-  let at = 0;
-  let pos = 4;
-  for (let k = 1; k <= m; k++) {
-    const t = k === n ? newText : oldText;
-    if (k === n) at = pos;
-    parts.push(t);
-    pos += t.length + 2;
-  }
-  return { from: start, to: end, text: `cat(${parts.join(', ')})`, caret: start + at + Math.max(0, Math.min(newText.length, caretIn)) };
+// A cat() is written one slot per line once any slot is longer than this...
+const CAT_SLOT_WIDTH = 30;
+// ...or once written inline it would take its line past this many columns.
+const CAT_LINE_WIDTH = 80;
+
+// `cat(old, old, new, old)` in place of [start, end) of `src`, the caret at `caretIn` into the new
+// copy. Long, it goes one slot per line with trailing commas, indented one level from its line:
+//
+//   kick: cat(
+//     steps("x . . . x . . x"),
+//     steps("x x x . x . . ."),
+//   ).s("mbd")
+function catOf(src, start, end, oldText, newText, n, m, caretIn) {
+  const texts = Array.from({ length: m }, (_, i) => (i + 1 === n ? newText : oldText));
+  const lineStart = src.lastIndexOf('\n', start - 1) + 1;
+  const nl = src.indexOf('\n', end);
+  const lineEnd = nl < 0 ? src.length : nl;
+  const inline = `cat(${texts.join(', ')})`;
+  const long = texts.some((t) => t.length > CAT_SLOT_WIDTH || t.includes('\n'))
+    || (start - lineStart) + inline.length + (lineEnd - end) > CAT_LINE_WIDTH;
+  const indent = /^[ \t]*/.exec(src.slice(lineStart, lineEnd))[0];
+  const open = long ? `cat(\n${indent}  ` : 'cat(';
+  const sep = long ? `,\n${indent}  ` : ', ';
+  const close = long ? `,\n${indent})` : ')';
+  const at = open.length + texts.slice(0, n - 1).reduce((sum, t) => sum + t.length + sep.length, 0);
+  const text = `${open}${texts.join(sep)}${close}`;
+  return { from: start, to: end, text, caret: start + at + Math.max(0, Math.min(newText.length, caretIn)) };
 }
 
 /**
@@ -437,7 +486,7 @@ function catOf(start, end, oldText, newText, n, m, caretIn) {
 export function catGesture(doc, start, end, oldCall, n, m) {
   const now = String(doc).slice(start, end);
   if (now === oldCall) return null;
-  return catOf(start, end, oldCall, now, n, m, 0);
+  return catOf(String(doc), start, end, oldCall, now, n, m, 0);
 }
 
 // ---------------------------------------------------------------------------------------------

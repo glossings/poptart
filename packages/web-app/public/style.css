@@ -830,6 +830,8 @@ aside h2 {
 
 .states-badge.on {
   visibility: visible;
+  pointer-events: auto;
+  cursor: pointer;
 }
 
 /* Two lines per row: what the pattern calls itself, then its file name / @by / @tags / date,
