@@ -400,12 +400,15 @@ function testSignal(frames, channels = 2, seed = 7, keyed = true) {
  */
 // The Spring's first echo arrives after its Length, so a short run would compare silence.
 // A Pluck string rings past its release, and its voice is freed only once it is silent.
-const LONG_RUN = { Character: BLOCK * 240, VocalShift: BLOCK * 240, Stutter: BLOCK * 240, Spring: BLOCK * 240, Pluck: BLOCK * 240 };
+// GrainEcho's shortest echo is 10 ms, its default 250 ms: long enough for that, and the grains fed back.
+const LONG_RUN = { Character: BLOCK * 240, VocalShift: BLOCK * 240, Stutter: BLOCK * 240, Spring: BLOCK * 240, Pluck: BLOCK * 240, GrainEcho: BLOCK * 1200 };
 
 // Settings a device is always ALSO played at, on top of its defaults and the seeded draws: a
 // mode the draws may never land on, with whatever it depends on turned up. Each is the defaults
 // with these controls changed.
 const PINNED = {
+  // A dense cloud repitched: the grains cancel, and what is heard is lifted back.
+  GrainEcho: [{ time: 0.02, size: 300, density: 97, spray: 0, feedback: 0.78, pitch: 0.5 }],
   // The two presets character() ships (pattern-core's character.mjs), then each stage on its own.
   Character: [
     { drive: 0.1, tone: 18000, wow: 0.015, flutter: 0.01, hiss: -88 },

@@ -92,3 +92,16 @@ test('more grains overlapping is not a louder echo', () => {
   const sparse = wet(10);
   for (const density of [40, 100, 200]) assert.ok(wet(density) <= sparse * 1.1, `at ${density} Hz the wet is ${wet(density)} against ${sparse}`);
 });
+
+test('a dense cloud repitched is as loud as it is at no pitch', () => {
+  // Thirty grains overlapping, all reading the same place at no pitch. Any pitch sets them
+  // drifting apart and they cancel - a tenth of a semitone was enough to lose most of the echo.
+  const input = new Float32Array(3 * SR);
+  for (let i = 0; i < input.length; i++) input[i] = 0.3 * (((i * 220 / SR) % 1) * 2 - 1);
+  const wet = (pitch) => stats(run(input, { time: 0.02, size: 300, density: 97, spray: 0, feedback: 0, mix: 1, pitch }), SR, 3 * SR).rms;
+  const level = wet(0);
+  for (const pitch of [0.05, 0.1, 0.5, 1, 3, 12, -0.1, -12]) {
+    const db = 20 * Math.log10(wet(pitch) / level);
+    assert.ok(Math.abs(db) < 3, `at ${pitch} st the echo is ${db.toFixed(1)} dB from its level at no pitch`);
+  }
+});

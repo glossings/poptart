@@ -3,7 +3,8 @@
 // Translated from web-engine/src/devices/grainecho.mjs. Each grain reads from around the delay
 // time, windowed, transposed and panned, with what comes out fed back into the buffer - so the
 // repeats smear and scatter instead of arriving whole. The grains are divided by how many
-// overlap and DC-blocked before they are heard or fed back.
+// overlap and DC-blocked before they are heard or fed back, and what is heard is lifted by as
+// much as the grains canceled.
 
 #include "own/pd-own.h"
 #include "own/dsp/sync.h"
@@ -18,6 +19,10 @@ constexpr double kGrainMaxSec = 4.0;
 constexpr int kMaxGrains = 48;
 /** Where the DC blocker on the grains starts to let through, in Hz. */
 constexpr double kDcHz = 20.0;
+/** How fast the level match follows the grains, in seconds. */
+constexpr double kMatchSec = 0.03;
+/** The most the level match lifts the grains: 30 dB. */
+constexpr double kMatchMax = 32.0;
 /** Four seconds at 96 kHz. Above that rate the buffer stops growing and the delay is shorter. */
 constexpr int kCapacity = 384000;
 
@@ -43,6 +48,8 @@ struct Device : pd_own::Device<ids::kCount> {
   double bpm = 120;
   double dcK = 1;
   double dcInL = 0, dcInR = 0, dcOutL = 0, dcOutR = 0;
+  double matchK = 0;
+  double heard = 0, whole = 0;
 
   void pd_init(double sr) {
     sampleRate = sr;
@@ -56,6 +63,8 @@ struct Device : pd_own::Device<ids::kCount> {
     bpm = 120;
     dcK = 1 - (2 * M_PI * kDcHz) / sr;
     dcInL = 0; dcInR = 0; dcOutL = 0; dcOutR = 0;
+    matchK = std::exp(-1 / (kMatchSec * sr));
+    heard = 0; whole = 0;
   }
 
   void pd_transport(double tempo, double seconds) { (void)seconds; bpm = tempo; }
@@ -119,6 +128,9 @@ struct Device : pd_own::Device<ids::kCount> {
       }
       double wetL = 0;
       double wetR = 0;
+      double wetMono = 0;  // the grains summed, before panning
+      double wSum = 0;     // their windows summed
+      double wPow = 0;     // each grain's power, weighted by its window
       for (auto& g : grains) {
         if (!g.on) continue;
         const double w = 0.5 - 0.5 * std::cos((2 * M_PI * g.at) / g.len);
@@ -127,17 +139,29 @@ struct Device : pd_own::Device<ids::kCount> {
         const double frac = pos - whole;
         const int a = whole % size;
         const int b = (a + 1) % size;
-        const double sl = (bufL[a] + (bufL[b] - bufL[a]) * frac) * w;
-        const double sr2 = (bufR[a] + (bufR[b] - bufR[a]) * frac) * w;
-        const double mono = (sl + sr2) * 0.5;
+        const double sl = bufL[a] + (bufL[b] - bufL[a]) * frac;
+        const double sr2 = bufR[a] + (bufR[b] - bufR[a]) * frac;
+        const double read = (sl + sr2) * 0.5;
+        const double mono = read * w;
         wetL += mono * g.l;
         wetR += mono * g.r;
+        wetMono += mono;
+        wSum += w;
+        wPow += w * read * read;
         g.pos += g.rate;
         if (g.pos >= size) g.pos -= size;
         if (++g.at >= g.len) g.on = false;
       }
       // Two Hann windows overlapping half way sum to one; more than that is brought back to it.
       const double overlap = std::fmin(kMaxGrains, ctl(ids::size, i) * 0.001 * ctl(ids::density, i));
+      // That holds while the grains read the same place, as at no pitch and no spray. Read from
+      // places drifting apart - any pitch does that - they partly cancel, and the more overlap,
+      // the more is lost. So what is heard is lifted back to the level the grains would have
+      // together in step: by Cauchy-Schwarz never below it, so the lift is never under one. What
+      // is fed back is not lifted: there the canceling is what keeps a dense cloud from ringing.
+      heard = matchK * heard + (1 - matchK) * wetMono * wetMono;
+      whole = matchK * whole + (1 - matchK) * wSum * wPow;
+      const double lift = std::fmin(kMatchMax, std::fmax(1.0, std::sqrt((whole + 1e-12) / (heard + 1e-12))));
       const double norm = 1 / std::fmax(1.0, overlap * 0.5);
       const double rawL = wetL * norm;
       const double rawR = wetR * norm;
@@ -154,8 +178,8 @@ struct Device : pd_own::Device<ids::kCount> {
       bufR[write] = isPlayable(keepR) ? static_cast<float>(keepR) : 0.f;
       write = (write + 1) % size;
       const double mix = ctl(ids::mix, i);
-      outl[i] = static_cast<float>(l + (wetL - l) * mix);
-      outr[i] = static_cast<float>(r + (wetR - r) * mix);
+      outl[i] = static_cast<float>(l + (wetL * lift - l) * mix);
+      outr[i] = static_cast<float>(r + (wetR * lift - r) * mix);
     }
   }
 };

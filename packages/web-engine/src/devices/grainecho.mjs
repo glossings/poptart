@@ -9,6 +9,8 @@
 // denser cloud is not a louder one and the feedback can never gain on itself. The sum then goes
 // through a DC blocker before it is heard or fed back: windowed, repitched grains leave an
 // offset, and round the loop it would build up.
+// Repitched or sprayed, the grains read places drifting apart and partly cancel, so what is heard
+// is lifted by as much as they canceled, and the echo is as loud at any pitch.
 
 import { defineDevice } from '../descriptor.mjs';
 import { at } from '../dsp/control.mjs';
@@ -18,6 +20,10 @@ const GRAIN_MAX_SEC = 4;
 const MAX_GRAINS = 48;
 /** Where the DC blocker on the grains starts to let through, in Hz. */
 const GRAINECHO_DC_HZ = 20;
+/** How fast the level match follows the grains, in seconds. */
+const GRAINECHO_MATCH_SEC = 0.03;
+/** The most the level match lifts the grains: 30 dB. */
+const GRAINECHO_MATCH_MAX = 32;
 
 /** Starting points for the preset menu: each the defaults with these controls changed. */
 export const GRAINECHO_PRESETS = Object.freeze({
@@ -154,6 +160,8 @@ export class GrainEchoProcessor {
     this.bpm = 120;
     this.dcK = 1 - (2 * Math.PI * GRAINECHO_DC_HZ) / sampleRate;
     this.dcInL = 0; this.dcInR = 0; this.dcOutL = 0; this.dcOutR = 0;
+    this.matchK = Math.exp(-1 / (GRAINECHO_MATCH_SEC * sampleRate));
+    this.heard = 0; this.whole = 0;
   }
 
   setTempo(bpm) { this.bpm = bpm; }
@@ -206,6 +214,9 @@ export class GrainEchoProcessor {
       }
       let wetL = 0;
       let wetR = 0;
+      let wetMono = 0; // the grains summed, before panning
+      let wSum = 0;    // their windows summed
+      let wPow = 0;    // each grain's power, weighted by its window
       for (const g of this.grains) {
         if (!g.on) continue;
         const w = 0.5 - 0.5 * Math.cos((2 * Math.PI * g.at) / g.len);
@@ -214,17 +225,30 @@ export class GrainEchoProcessor {
         const frac = p - whole;
         const a = whole % this.size;
         const b = (a + 1) % this.size;
-        const sl = (this.bufL[a] + (this.bufL[b] - this.bufL[a]) * frac) * w;
-        const sr2 = (this.bufR[a] + (this.bufR[b] - this.bufR[a]) * frac) * w;
-        const mono = (sl + sr2) * 0.5;
+        const sl = this.bufL[a] + (this.bufL[b] - this.bufL[a]) * frac;
+        const sr2 = this.bufR[a] + (this.bufR[b] - this.bufR[a]) * frac;
+        const read = (sl + sr2) * 0.5;
+        const mono = read * w;
         wetL += mono * g.l;
         wetR += mono * g.r;
+        wetMono += mono;
+        wSum += w;
+        wPow += w * read * read;
         g.pos += g.rate;
         if (g.pos >= this.size) g.pos -= this.size;
         if (++g.at >= g.len) g.on = false;
       }
       // Two Hann windows overlapping half way sum to one; more than that is brought back to it.
       const overlap = Math.min(MAX_GRAINS, at(params.size, i) * 0.001 * at(params.density, i));
+      // That holds while the grains read the same place, as at no pitch and no spray. Read from
+      // places drifting apart - any pitch does that - they partly cancel, and the more overlap,
+      // the more is lost. So what is heard is lifted back to the level the grains would have
+      // together in step: by Cauchy-Schwarz never below it, so the lift is never under one. What
+      // is fed back is not lifted: there the canceling is what keeps a dense cloud from ringing.
+      const k = this.matchK;
+      this.heard = k * this.heard + (1 - k) * wetMono * wetMono;
+      this.whole = k * this.whole + (1 - k) * wSum * wPow;
+      const lift = Math.min(GRAINECHO_MATCH_MAX, Math.max(1, Math.sqrt((this.whole + 1e-12) / (this.heard + 1e-12))));
       const norm = 1 / Math.max(1, overlap * 0.5);
       const rawL = wetL * norm;
       const rawR = wetR * norm;
@@ -241,8 +265,8 @@ export class GrainEchoProcessor {
       this.bufR[this.write] = Number.isFinite(keepR) ? keepR : 0;
       this.write = (this.write + 1) % this.size;
       const mix = at(params.mix, i);
-      outL[i] = l + (wetL - l) * mix;
-      if (outR !== outL) outR[i] = r + (wetR - r) * mix;
+      outL[i] = l + (wetL * lift - l) * mix;
+      if (outR !== outL) outR[i] = r + (wetR * lift - r) * mix;
     }
   }
 }

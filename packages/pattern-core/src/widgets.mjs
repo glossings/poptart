@@ -763,6 +763,7 @@ function stepsWidget(where, [cells]) {
   const text = rowOf('steps', cells, restRow, 'steps("x . x . x . . x") or steps(8)');
   if (!where) {
     const sig = cellPattern(() => text, () => -1);
+    sig.hitRow = true;
     sig.rowText = () => text;
     return sig;
   }
@@ -770,6 +771,7 @@ function stepsWidget(where, [cells]) {
   register({ input: true, kind: 'steps', at: where.at, value: text, opts: where.opts ?? {} });
   const sig = cellPattern(() => values.get(key) ?? text, () => litOf(key), tokenValue, { probeKey: key });
   sig.widgetLive = true;
+  sig.hitRow = true;
   // Its text as it stands, and its key: what a button's take written as a row reads and writes.
   sig.rowText = () => values.get(key) ?? text;
   sig.rowKey = key;

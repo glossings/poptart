@@ -328,6 +328,9 @@ export class Sig {
     // song ITSELF (see clips()). The host reads this to leave such a track on the song's own
     // clock - handing it clip-relative time as well would move every roll twice.
     this.clipsHead = opts.clipsHead ?? false;
+    // A row of hits (steps()): an x is a hit, worth 1, not a pitch - so where the values become
+    // notes (.s(), .synth()) each x plays the default note (see _hitsAsNotes).
+    this.hitRow = opts.hitRow ?? false;
     // What this signal means as a LAYER of a binop (see _layers). null (the common case) says its
     // values take the verb of the binop they are handed to; a list of { op, fn, raw } says they are to be combined
     // with what those events already have in force, one operation at a time. `add(note(2))` is
@@ -384,6 +387,7 @@ export class Sig {
       logging: this.logging,
       trackColor: this.trackColor,
       clipsHead: this.clipsHead,
+      hitRow: this.hitRow,
       pending: this.pending,
     };
   }
@@ -827,6 +831,7 @@ export class Sig {
     // vel("1 0.5").synth("X") plays the default note at those velocities, the same thing
     // "1 0.5".as("vel").synth("X") means - not MIDI notes 1 and 0.5 (see _fromHeadCtl).
     if (this.ctl) return this._fromHeadCtl((trigger) => trigger.synth(pluginId, config));
+    if (this.hitRow) return this._hitsAsNotes().synth(pluginId, config);
     assertPluginName('synth', pluginId);
     // Envelope options written before the synth (`n(0).decay(0.2).synth("W")`) were waiting for a
     // sampler; on a synth they are its own amp envelope.
@@ -4235,6 +4240,7 @@ export class Sig {
     // A control in head position - vel("1!4").s("bd") - is a channel plus a trigger grid, never a
     // pitch: without this its velocities would be read as the repitch note (see _fromHeadCtl).
     if (this.ctl) return this._fromHeadCtl((trigger) => trigger._asSampler(method, value, kind, expected));
+    if (this.hitRow) return this._hitsAsNotes()._asSampler(method, value, kind, expected);
     // A Sig argument is a patterned source name - both what the editor's transpile hands us for
     // ANY string (it wraps every pattern-position literal in mini(), so .s("bd") arrives as a
     // one-atom Sig) and the method spelling note("c e g").s("<bd sd>"). It's sampled at each
@@ -4374,6 +4380,14 @@ export class Sig {
     return this._clone({
       recordOpts: { cycles: Math.round(Number(cycles)), name: opts.name ?? null, wrapTail: opts.wrapTail === true, normalize: opts.normalize !== false },
     });
+  }
+
+  /**
+   * A row of hits as notes: steps("x . x .").s("sd") plays each x at the default note, where
+   * reading the hit's 1 as a pitch would play MIDI note 1. A number written in a cell is that note.
+   */
+  _hitsAsNotes() {
+    return withPitchKind(this.mapValue((v) => (v === 1 ? DEFAULT_SYNTH_NOTE : v))._clone({ hitRow: false }), 'note');
   }
 
   _noteLike(sig) {
