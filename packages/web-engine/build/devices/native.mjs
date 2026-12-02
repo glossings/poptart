@@ -46,6 +46,7 @@ import { normalize } from '../../src/descriptor.mjs';
 import { FILTER } from '../../src/devices/filter.mjs';
 import { EQ } from '../../src/devices/eq.mjs';
 import { CRUSH } from '../../src/devices/crush.mjs';
+import { GRIT } from '../../src/devices/grit.mjs';
 import { OVERDRIVE } from '../../src/devices/overdrive.mjs';
 import { COMPRESSOR } from '../../src/devices/compressor.mjs';
 import { DISTORT } from '../../src/devices/distort.mjs';
@@ -142,6 +143,7 @@ const OWN = [
   { descriptor: FILTER, source: 'filter.cc' },
   { descriptor: EQ, source: 'eq.cc' },
   { descriptor: CRUSH, source: 'crush.cc' },
+  { descriptor: GRIT, source: 'grit.cc' },
   { descriptor: OVERDRIVE, source: 'overdrive.cc' },
   { descriptor: COMPRESSOR, source: 'compressor.cc' },
   { descriptor: DISTORT, source: 'distort.cc' },

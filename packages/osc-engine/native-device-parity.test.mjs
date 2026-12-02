@@ -34,6 +34,7 @@ import { FilterProcessor } from '../web-engine/src/devices/filter.mjs';
 import { DRIVEN_MODES, FILTER_MODES } from '../web-engine/src/dsp/filters.mjs';
 import { EqProcessor } from '../web-engine/src/devices/eq.mjs';
 import { CrushProcessor } from '../web-engine/src/devices/crush.mjs';
+import { GritProcessor } from '../web-engine/src/devices/grit.mjs';
 import { OverdriveProcessor } from '../web-engine/src/devices/overdrive.mjs';
 import { CompressorProcessor } from '../web-engine/src/devices/compressor.mjs';
 import { DistortProcessor } from '../web-engine/src/devices/distort.mjs';
@@ -90,6 +91,7 @@ const PROCESSORS = {
   Filter: FilterProcessor,
   EQ: EqProcessor,
   Crush: CrushProcessor,
+  Grit: GritProcessor,
   Overdrive: OverdriveProcessor,
   Compressor: CompressorProcessor,
   Distort: DistortProcessor,
@@ -401,7 +403,8 @@ function testSignal(frames, channels = 2, seed = 7, keyed = true) {
 // The Spring's first echo arrives after its Length, so a short run would compare silence.
 // A Pluck string rings past its release, and its voice is freed only once it is silent.
 // GrainEcho's shortest echo is 10 ms, its default 250 ms: long enough for that, and the grains fed back.
-const LONG_RUN = { Character: BLOCK * 240, VocalShift: BLOCK * 240, Stutter: BLOCK * 240, Spring: BLOCK * 240, Pluck: BLOCK * 240, GrainEcho: BLOCK * 1200 };
+// Grit's noise hangs on after the input's gap for as long as Noise Decay says: long enough to hear that.
+const LONG_RUN = { Grit: BLOCK * 96, Character: BLOCK * 240, VocalShift: BLOCK * 240, Stutter: BLOCK * 240, Spring: BLOCK * 240, Pluck: BLOCK * 240, GrainEcho: BLOCK * 1200 };
 
 // Settings a device is always ALSO played at, on top of its defaults and the seeded draws: a
 // mode the draws may never land on, with whatever it depends on turned up. Each is the defaults
@@ -417,6 +420,23 @@ const PINNED = {
   ],
   // Trigger pressed from the first sample: a dip, on top of whatever notes play.
   Ducker: [{ trigger: 1, length: 0.2 }],
+  // Each noise type on its own, short and long, at both ends of the tone; the smear narrow and
+  // wide; every crush mode, and all of it at the top; the compressor at the top with and without
+  // drive; and the tilt both ways at both ends of the crossover, and under a dry blend.
+  Grit: [
+    ...[0, 1, 2].map((noisetype) => ({ noise: 1, noisetype, noisedecay: 0.01, noisetone: 1500, compress: 0 })),
+    ...[0, 1, 2].map((noisetype) => ({ noise: 1, noisetype, noisedecay: 2, noisetone: 100, drive: 0 })),
+    { noise: 0.8, noisetype: 2, noisetone: 12000, noisedecay: 0.3 },
+    { noise: 0, smear: 1, smearwidth: 3 },
+    { noise: 0, smear: 1, smearwidth: 3000, drive: 0, compress: 0 },
+    ...[0, 1, 2].map((crushmode) => ({ crush: 0.6, crushmode, drive: 12 })),
+    { crush: 1, crushmode: 2, drive: 36, compress: 1 },
+    { compress: 1, drive: 0, noise: 0 },
+    { compress: 0.5, drive: 18 },
+    { tilt: 1, crossover: 80, drive: 24 },
+    { tilt: -1, crossover: 4000, drive: 24 },
+    { tilt: 0.4, mix: 0.5, output: -6 },
+  ],
   // Dry, a blend over a shift, and a blend over a shift and a formant move.
   VocalShift: [{ mix: 0 }, { mix: 0.5, pitch: 7 }, { mix: 0.3, pitch: -5, formant: 3 }],
   // Every circuit model at the ends of its controls: singing and driven hard low down, wide open
@@ -1192,6 +1212,16 @@ const PATCHED = [
   { id: 'Crossover', param: 'frequency' },
   { id: 'Distort', param: 'drive' },
   { id: 'Distort', param: 'character' },
+  // Every Grit control a signal moves per sample, each with the stage it feeds turned up.
+  { id: 'Grit', param: 'noise', pin: { noise: 1, noisetype: 1 } },
+  { id: 'Grit', param: 'smear', pin: { smearwidth: 40 } },
+  { id: 'Grit', param: 'smearwidth', pin: { smear: 1 } },
+  { id: 'Grit', param: 'drive' },
+  { id: 'Grit', param: 'crush', pin: { drive: 12 } },
+  { id: 'Grit', param: 'compress', pin: { drive: 12 } },
+  { id: 'Grit', param: 'tilt', pin: { drive: 24 } },
+  { id: 'Grit', param: 'mix', pin: { drive: 24 } },
+  { id: 'Grit', param: 'output' },
   { id: 'FM', param: 'level' },
   { id: 'Wavetable', param: 'osc1.semi' },
   { id: 'Additive', param: 'level' },

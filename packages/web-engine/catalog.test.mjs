@@ -29,7 +29,7 @@ test('the synths and the effects land on the right side of synth() and fx()', ()
     catalog.list('fx').map((d) => d.id).sort(),
     [
       'Chorus', 'CloudSeed', 'Clouds', 'Compressor', 'Convolver', 'Crush', 'Delay', 'Distort',
-      'Ducker', 'EQ', 'Filter', 'Filterbank', 'Flanger', 'FreqShift', 'Galactic', 'GrainEcho', 'LPG', 'Limiter', 'Looper', 'Multiband',
+      'Ducker', 'EQ', 'Filter', 'Filterbank', 'Flanger', 'FreqShift', 'Galactic', 'GrainEcho', 'Grit', 'LPG', 'Limiter', 'Looper', 'Multiband',
       'Overdrive', 'Phaser', 'Resonator', 'Reverb', 'Shift', 'Spring', 'Stutter', 'VocalShift',
     ],
   );

@@ -59,7 +59,7 @@
           <tr><th>Effects</th><th></th></tr>
           <tr><td><code>Filter</code> · <code>EQ</code> · <code>LPG</code></td><td>multimode filter: the classical shapes, and eight analog circuits modeled with their saturation and resonance · four-band equalizer, each band's <code>Slope</code> setting a cut or shelf to 12, 24, 36, 48, 72 or 96 dB per octave · low-pass gate, struck by notes routed in with <code>.midi()</code> or by its <code>Trigger</code>: <code>.param("Trigger", button())</code></td></tr>
           <tr><td><code>Filterbank</code> · <code>Resonator</code></td><td>filter banks whose band levels <code>Shape</code> moves, scrolled across the bands, rippling across them or on random lines of their own, and <code>Levels</code> steps, a cycle of a pattern at a time · narrow ringing bands on every note of the track's scale, or on the notes another track holds, with <code>.midi()</code></td></tr>
-          <tr><td><code>Distort</code> · <code>Overdrive</code> · <code>Crush</code></td><td>waveshaping, with curves you draw as named shapes · band-limited drive · bits and rate</td></tr>
+          <tr><td><code>Distort</code> · <code>Overdrive</code> · <code>Crush</code> · <code>Grit</code></td><td>waveshaping, with curves you draw as named shapes · band-limited drive · bits and rate · noise that follows the signal, then drive, crush and compression</td></tr>
           <tr><td><code>Compressor</code> · <code>Multiband</code> · <code>Limiter</code> · <code>Ducker</code></td><td>dynamics; the compressor and ducker take a sidechain</td></tr>
           <tr><td><code>Delay</code> · <code>GrainEcho</code> · <code>Stutter</code></td><td>stereo delay, its line clean, a bucket-brigade (<code>bbd</code>) or a lo-fi chip (<code>lofi</code>), its <code>Time</code> following a patched signal every sample · grain delay · synced repeats</td></tr>
           <tr><td><code>Chorus</code> · <code>Flanger</code> · <code>Phaser</code></td><td>modulation</td></tr>
@@ -113,6 +113,24 @@ pad: n("&lt;0 3&gt; [4 7]").sc(3).synth("Wavetable")
 kick: s("bd*4")
   .fx("Filterbank").param("Mode", "ripple").param("Where", 0.2)
   .param("Shape", perlin(4)).param("Width", 0.3)
+  .postgain(0.5)</code></pre>
+
+        <p>
+          <code>Grit</code> dirties whatever comes into it, always in one order: noise, then
+          <code>Drive</code>, <code>Crush</code> and <code>Compress</code>. <code>Noise</code> is added as loud
+          as the signal is, so silence stays silent. <code>Noise type</code> is <code>white</code>,
+          <code>pink</code> or <code>dust</code>, sparse clicks that come faster as the signal gets louder;
+          <code>Noise decay</code> is how long it hangs on after the signal falls, from only the attacks to a
+          cloud after the sound. <code>Smear</code> spreads every partial into a band of noise around its own
+          pitch, <code>Smear width</code> wide: narrow flutters, wide is air. <code>Tilt</code> pushes the band
+          above <code>Crossover</code> harder into the dirt and eases the one below, or the other way round,
+          at the same level. <code>Crush</code> and <code>Compress</code> are off at zero.
+        </p>
+        <pre data-run><code>drums: s("pt_kit:0*4, ~ pt_kit:4 ~ pt_kit:4")
+  .fx("Grit").preset("dusty").param("Noise decay", 0.6)
+  .postgain(0.7)
+keys: n("0 2 4 &lt;5 7&gt;").scale("D dorian").synth("Plaits")
+  .fx("Grit").param("Smear", sine(0.25)).param("Tilt", 0.5).param("Crush", 0.3)
   .postgain(0.5)</code></pre>
 
         <p>

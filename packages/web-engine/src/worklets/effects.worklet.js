@@ -35,6 +35,7 @@ import { RESONATOR, ResonatorProcessor } from '../devices/resonator.mjs';
 import { SPRING, SpringProcessor } from '../devices/spring.mjs';
 import { CROSSOVER, CrossoverProcessor } from '../devices/crossover.mjs';
 import { CHARACTER_DEVICE, CharacterProcessor } from '../devices/character.mjs';
+import { GRIT, GritProcessor } from '../devices/grit.mjs';
 import { RecorderTap } from '../devices/recorder.mjs';
 import { compileExpr, exprConsts, exprHasFollower, exprInputCount, renderExpr } from '../dsp/expr.mjs';
 import { finiteBlock } from '../dsp/finite.mjs';
@@ -94,7 +95,7 @@ class EffectProcessor extends AudioWorkletProcessor {
 }
 
 const EFFECTS = [
-  [DISTORT, DistortProcessor], [CRUSH, CrushProcessor], [REVERB, ReverbProcessor], [FILTER, FilterProcessor],
+  [DISTORT, DistortProcessor], [CRUSH, CrushProcessor], [GRIT, GritProcessor], [REVERB, ReverbProcessor], [FILTER, FilterProcessor],
   [DELAY, DelayProcessor], [COMPRESSOR, CompressorProcessor], [LIMITER, LimiterProcessor],
   [EQ, EqProcessor], [CHORUS, ChorusProcessor], [FLANGER, FlangerProcessor], [PHASER, PhaserProcessor],
   [DUCKER, DuckerProcessor], [OVERDRIVE, OverdriveProcessor], [MULTIBAND, MultibandProcessor],

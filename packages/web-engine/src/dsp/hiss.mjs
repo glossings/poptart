@@ -16,7 +16,7 @@ export const HISS_OFF_DB = -120;
 /** The RMS of the pinking filter's output on this PRNG's white noise (measured over ten minutes). */
 export const PINK_RMS = 1.719676;
 
-class HissPink {
+export class HissPink {
   constructor(seed) {
     this.prng = new Prng(seed);
     this.reset();
