@@ -5801,6 +5801,7 @@ const {
   patternRelName,
   ensurePatternDir,
   wipFilePath,
+  wipStatesPath,
   listSavedPatterns,
   listWipPatterns,
   wipOlderThan,
@@ -9822,7 +9823,36 @@ const routes = {
     const file = wipFilePath(body.id);
     if (!fs.existsSync(file)) throw new Error(`no work-in-progress session "${body.id}"`);
     fs.unlinkSync(file);
+    await fs.promises.unlink(wipStatesPath(body.id)).catch(() => {}); // its row of states goes with it
     return { status: 200, body: {} };
+  },
+
+  // A session's row of editor states (see public/editor-states.mjs), beside its file.
+  // Body: { id, row: { at, states: [code, ...] } | null } - a row of fewer than two takes the file
+  // away. Handles, like the autosave it sits beside.
+  'POST /api/patterns/wip/states': async (body) => {
+    const file = wipStatesPath(body.id);
+    const states = Array.isArray(body?.row?.states) ? body.row.states : [];
+    if (states.length < 2) {
+      await fs.promises.unlink(file).catch(() => {});
+      return { status: 200, body: { saved: false } };
+    }
+    const kept = [];
+    for (const s of states) kept.push((await blobs.dehydrate(String(s ?? ''))).code);
+    const at = Math.min(kept.length - 1, Math.max(0, Math.round(Number(body.row.at) || 0)));
+    await fs.promises.mkdir(path.dirname(file), { recursive: true });
+    await fs.promises.writeFile(file, JSON.stringify({ at, states: kept }), 'utf8');
+    return { status: 200, body: { saved: true } };
+  },
+
+  // Body: { id } -> { row } - null when the session has none.
+  'POST /api/patterns/wip/states/load': async (body) => {
+    const file = wipStatesPath(body.id);
+    try {
+      return { status: 200, body: { row: JSON.parse(await fs.promises.readFile(file, 'utf8')) } };
+    } catch {
+      return { status: 200, body: { row: null } };
+    }
   },
 
   // The editor's own two crossings of the same line the routes above handle for it.

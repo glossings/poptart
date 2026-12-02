@@ -795,6 +795,43 @@ aside h2 {
   to { opacity: 0; }
 }
 
+/* Temp (see the states section of client.js): the save flash's frame, held in the warning color
+   for as long as the buffer is going to snap back. Over the editor, taking no room. */
+.states-temp-edge {
+  position: absolute;
+  inset: 0;
+  z-index: 7;
+  pointer-events: none;
+  outline: 2px solid var(--warn);
+  outline-offset: -2px;
+  visibility: hidden;
+}
+
+.states-temp-edge.on {
+  visibility: visible;
+}
+
+/* Which state of the row the buffer is, of how many: "2/5", in the editor's top corner, only once
+   there is more than one. Over the code, so it never moves anything. */
+.states-badge {
+  position: absolute;
+  top: 4px;
+  right: 14px;
+  z-index: 7;
+  pointer-events: none;
+  font: 11px var(--mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-dim);
+  background: var(--bg);
+  padding: 0 4px;
+  border-radius: 3px;
+  visibility: hidden;
+}
+
+.states-badge.on {
+  visibility: visible;
+}
+
 /* Two lines per row: what the pattern calls itself, then its file name / @by / @tags / date,
    dim underneath. Stacking them keeps a long tag list from squeezing the name in a narrow
    sidebar - both lines ellipsize instead of wrapping. */
@@ -3716,6 +3753,20 @@ body.mix-on #phraseViz {
 
 #phraseViz.rec .arc {
   stroke: var(--err);
+}
+
+/* Cycles on: the circles are its variations - the one being edited ringed in the warning color
+   (Temp's), clicked to choose another. Shown on the desk too, where it reads the deck edited. */
+#phraseViz.cycles {
+  cursor: pointer;
+}
+
+body.mix-on #phraseViz.cycles {
+  visibility: visible;
+}
+
+.phrase-c.edit .ring {
+  stroke: var(--warn);
 }
 
 .rec-wrap {

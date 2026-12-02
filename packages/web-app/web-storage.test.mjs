@@ -67,6 +67,21 @@ test('a session id has to name the month its date actually falls in', async () =
   }
 });
 
+test('a session keeps its row of editor states beside it, unlisted, and loses it with the session', async () => {
+  const { storage } = fresh();
+  const id = '2026-08/2026-08-02-143205';
+  await storage.writeWip(id, 'b');
+  await storage.writeWipStates(id, { at: 1, states: ['a', 'b'] });
+  assert.deepEqual(await storage.readWipStates(id), { at: 1, states: ['a', 'b'] });
+  assert.equal((await storage.listWip()).length, 1, 'the row is not a session of its own');
+  await storage.writeWipStates(id, null);
+  assert.equal(await storage.readWipStates(id), null);
+  await storage.writeWipStates(id, { at: 0, states: ['a', 'b'] });
+  await storage.deleteWip(id);
+  assert.equal(await storage.readWipStates(id), null);
+  await assert.rejects(() => storage.writeWipStates('../x', { at: 0, states: ['a', 'b'] }), /work-in-progress id/);
+});
+
 test('sessions do not appear among the saved patterns, though they share a prefix', async () => {
   const { storage } = fresh();
   await storage.writePattern('song', 'a');

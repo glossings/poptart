@@ -1637,6 +1637,20 @@ export function createHost({
       await storage.deleteWip(body.id);
       return { ok: true };
     },
+    // A session's row of editor states, beside it - as the desktop keeps it.
+    'POST /api/patterns/wip/states': async (body) => {
+      const states = Array.isArray(body?.row?.states) ? body.row.states : [];
+      if (states.length < 2) {
+        await storage.writeWipStates(body.id, null);
+        return { saved: false };
+      }
+      const kept = [];
+      for (const s of states) kept.push((await storage.dehydrateOnLoad(String(s ?? ''))).code);
+      const at = Math.min(kept.length - 1, Math.max(0, Math.round(Number(body.row.at) || 0)));
+      await storage.writeWipStates(body.id, { at, states: kept });
+      return { saved: true };
+    },
+    'POST /api/patterns/wip/states/load': async (body) => ({ row: await storage.readWipStates(body.id) }),
 
     // Replays (see storage.mjs). Old ones without a star expire on the first eval of a page load:
     // this build has no timer of its own to do it on.

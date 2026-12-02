@@ -145,6 +145,9 @@ export function createStorage(store, { meta = globalThis, now = () => Date.now()
     return `${WIP}${m[0]}.js`;
   }
 
+  /** Where a session's row of editor states lives: beside it, not a `.js`, so never listed. */
+  const wipStatesKey = (id) => wipKey(id).replace(/\.js$/, '.states.json');
+
   /** One row of the files tab: what a pattern says about itself, plus how the row should read. */
   async function entryFor(key, { kind, name, id, displayName, fallbackLabel, borrowBlockLabel }) {
     const record = await store.get(key);
@@ -518,7 +521,19 @@ export function createStorage(store, { meta = globalThis, now = () => Date.now()
     // the autosaved trail
     readWip: async (id) => read(wipKey(id)),
     writeWip: async (id, code) => write(wipKey(id), code),
-    deleteWip: async (id) => store.delete(wipKey(id)),
+    deleteWip: async (id) => {
+      await store.delete(wipKey(id));
+      await store.delete(wipStatesKey(id)); // its row of states goes with it
+    },
+    // a session's row of editor states (see editor-states.mjs): { at, states } or null
+    readWipStates: async (id) => {
+      try {
+        return JSON.parse(await read(wipStatesKey(id)) ?? 'null');
+      } catch {
+        return null;
+      }
+    },
+    writeWipStates: async (id, row) => (row ? write(wipStatesKey(id), JSON.stringify(row)) : store.delete(wipStatesKey(id))),
 
     // the files tab's own ordering, and the music library's collection (see library-tracks.js):
     // stored in the desktop's shape, handed out hydrated as the desktop hands it out

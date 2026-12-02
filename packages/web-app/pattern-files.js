@@ -73,6 +73,13 @@ function wipFilePath(id) {
   return path.join(WIP_DIR, `${m[0]}.js`);
 }
 
+// A session's row of editor states (see public/editor-states.mjs), beside its file: the same id,
+// `.states.json`. Not a `.js`, so the files tab never lists it; in the wip folder, so the state
+// sweep sees the handles it holds (see blobs.js) and the retention takes it with its session.
+function wipStatesPath(id) {
+  return wipFilePath(id).replace(/\.js$/, '.states.json');
+}
+
 // A song's native tempo, read straight from its source: the LAST plain-number setbpm() in the
 // buffer is the one an eval leaves in force. Quoted numbers count (setbpm("140") is the same
 // call); a signal tempo ("<120 140>", an lfo) has no single native bpm and reads as null.
@@ -482,6 +489,11 @@ function pruneWipSessions(months) {
     } catch {
       // already gone, or not ours to delete - either way it isn't holding anything up
     }
+    try {
+      fs.unlinkSync(wipStatesPath(id));
+    } catch {
+      // the session never forked a state
+    }
   }
   return { deleted, freed: bytes };
 }
@@ -491,6 +503,7 @@ module.exports = {
   wipOlderThan,
   pruneWipSessions,
   WIP_DIR,
+  wipStatesPath,
   patternFilePath,
   patternRelName,
   ensurePatternDir,

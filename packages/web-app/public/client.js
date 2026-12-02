@@ -1027,6 +1027,7 @@ function mainEditorKeys() {
       deckZoom: () => { if (mixModeOn) djToggleZoom(); },
       learn: (ed) => toggleWidgetLearn(ed),
     }),
+    ...statesCMKeys(),
   };
 }
 // DJ mode's second livecode deck: the CodeMirror in the deck B pane, made the first time the split
@@ -1525,6 +1526,7 @@ queueMicrotask(async () => {
   } finally {
     editorReady();
   }
+  adoptSessionRow(); // the row of states this session made, if it made one (see the states section)
 });
 
 // The session last worked in, opened as itself - or nothing, leaving the default, when there is
@@ -20276,24 +20278,46 @@ function stopHighlighting() {
 
 const PHRASE_CYCLES = 4;
 const phraseViz = document.getElementById('phraseViz');
-for (let i = 0; i < PHRASE_CYCLES; i++) {
-  phraseViz.insertAdjacentHTML(
-    'beforeend',
-    '<svg class="phrase-c" viewBox="0 0 16 16"><circle class="ring" cx="8" cy="8" r="6"></circle><circle class="arc" cx="8" cy="8" r="6" pathLength="1"></circle></svg>',
-  );
-}
-const phraseArcs = [...phraseViz.querySelectorAll('.arc')];
+// The box is a fixed width (see style.css), so a count other than four fits its circles into it.
+const PHRASE_WIDTH_PX = 72;
+const PHRASE_CIRCLE = '<svg class="phrase-c" viewBox="0 0 16 16"><circle class="ring" cx="8" cy="8" r="6"></circle><circle class="arc" cx="8" cy="8" r="6" pathLength="1"></circle></svg>';
+let phraseArcs = [];
+const phraseCircles = () => [...phraseViz.querySelectorAll('.phrase-c')];
 
+function setPhraseCircles(count) {
+  if (phraseArcs.length === count) return;
+  phraseViz.replaceChildren();
+  phraseViz.insertAdjacentHTML('beforeend', PHRASE_CIRCLE.repeat(count));
+  const gap = count > PHRASE_CYCLES ? 2 : 4;
+  const size = Math.min(15, (PHRASE_WIDTH_PX - gap * (count - 1)) / count);
+  phraseViz.style.gap = `${gap}px`;
+  for (const c of phraseCircles()) {
+    c.style.width = `${size}px`;
+    c.style.height = `${size}px`;
+  }
+  phraseArcs = [...phraseViz.querySelectorAll('.arc')];
+}
+setPhraseCircles(PHRASE_CYCLES);
+
+// With cycles on (see the states section), the circles are its M variations: the one being edited
+// ringed, the one playing filling - on the deck being edited, so on the desk as well.
 function updatePhraseViz() {
+  const on = cycles.on;
+  const count = on ? cycles.m : PHRASE_CYCLES;
+  setPhraseCircles(count);
+  const deck = on ? deckOfCM(activeCM()) : 'a';
   const active = playing || recState != null;
   phraseViz.classList.toggle('rec', recState != null);
-  const pos = currentCyclePos();
+  phraseViz.classList.toggle('cycles', on);
+  phraseViz.title = on ? 'variations - click one to edit it, scroll for more or fewer' : 'position in the 4-cycle phrase - one circle per cycle';
+  const pos = currentCyclePos(deck);
   const cycle = Math.floor(pos);
-  const idx = ((cycle % PHRASE_CYCLES) + PHRASE_CYCLES) % PHRASE_CYCLES;
+  const idx = ((cycle % count) + count) % count;
   const phase = pos - cycle;
   phraseArcs.forEach((arc, i) => {
     const p = !active ? 0 : i < idx ? 1 : i === idx ? phase : 0;
     arc.style.strokeDasharray = `${p} 1`;
+    arc.parentNode.classList.toggle('edit', on && i === cycles.n - 1);
   });
 }
 
@@ -32092,6 +32116,7 @@ async function openInEditor(code, name, wipSession = null) {
   saveNameHint = null;
   setCurrentSavedName(name);
   checkpointUrl();
+  adoptSessionRow(); // a session reopened brings back its row of states
 }
 
 async function loadPatternFile(name) {
@@ -33203,6 +33228,325 @@ addBuiltinHotkey('mixDrawer', () => (mixModeOn ? toggleMixer() : toggleCodeMixer
 addBuiltinHotkey('mixer', () => toggleMixer());
 
 // ---------------------------------------------------------------------------------------------
+// A row of editor states, Temp, and cycles (the logic is public/editor-states.mjs).
+//
+//   temp     held: whatever you change is heard as usual, and the buffer snaps back to what it was
+//            when you let go - text, controls, and the sound, by an evaluation. A tap latches it
+//            on; the next tap snaps back. An inset edge round the editor says it is on.
+//   fork     keeps the buffer as a state and goes on in a copy after it (in temp: the temp edits
+//            become that copy, and temp is over). The previous / next keys swap the buffer for
+//            the state either side and evaluate it, as a pattern change would. "2/5" in the
+//            editor's corner says where you are once there is more than one.
+//   cycles   "editing variation N of M": a value you change is written as an alternation of M
+//            with your change in slot N only. The phrase circles in the header become the M
+//            variations while it is on - the one being edited ringed, the one playing filling.
+//
+// The row belongs to the editing session, like its autosave: written beside the session file
+// (wip/<session>.states.json) when it changes, and back with the session when it is reopened or
+// the tab reloads. Deck B's row lives as long as the page.
+// ---------------------------------------------------------------------------------------------
+
+let statesMod = null;
+let locationsMod = null;
+const statesEditors = new Set();
+// The editor Temp is on in (one for the page), and the held key while it is down.
+let tempEd = null;
+let tempHold = null; // { downAt } while the key is held
+// Shorter than this between the key going down and up is a tap: Temp latches on.
+const TEMP_TAP_MS = 250;
+const cycles = { on: false, n: 4, m: 4 };
+
+Promise.all([import('/editor-states.mjs'), import('/pattern-core/locations.mjs')])
+  .then(([s, l]) => {
+    statesMod = s;
+    locationsMod = l;
+    for (const ed of statesEditors) wireStates(ed);
+    adoptSessionRow();
+  })
+  .catch((e) => logLine(`editor states failed to load: ${e.message}`, true));
+
+onEveryDeck((ed) => {
+  statesEditors.add(ed);
+  wireStates(ed);
+});
+
+/** An editor's own: its row (null until the first fork) and Temp's snapshot (null when off). */
+function statesOf(ed) {
+  return (ed.state.poptartStates ??= { row: null, temp: null, edge: null, badge: null });
+}
+
+function wireStates(ed) {
+  const st = statesOf(ed);
+  if (!statesMod || st.edge) return;
+  // Drawn over CodeMirror rather than as a style on it: its own backgrounds paint over an inset
+  // border (the save flash is an overlay for the same reason). Neither takes any room.
+  const wrap = ed.getWrapperElement();
+  st.edge = document.createElement('div');
+  st.edge.className = 'states-temp-edge';
+  st.badge = document.createElement('div');
+  st.badge.className = 'states-badge';
+  wrap.append(st.edge, st.badge);
+  statesMod.installCycles(ed, cyclesSettings, cyclesDefer);
+  // A buffer replaced whole (a file, a session, a song onto the deck) is another piece of work:
+  // its row is its own, and Temp's snapshot was of something that is not here any more.
+  ed.on('change', (_ed, change) => {
+    if (change.origin !== 'setValue') return;
+    st.row = null;
+    if (tempEd === ed) endTemp();
+    paintStates(ed);
+  });
+  paintStates(ed);
+}
+
+function paintStates(ed) {
+  const st = statesOf(ed);
+  if (!st.edge) return;
+  st.edge.classList.toggle('on', !!st.temp);
+  const label = statesMod.rowLabel(st.row);
+  st.badge.textContent = label;
+  st.badge.classList.toggle('on', !!label);
+}
+
+/** Puts `text` in the editor as one edit of only what differs, so the rest keeps its marks and folds. */
+function writeStateText(ed, text) {
+  const e = statesMod.minimalEdit(ed.getValue(), text);
+  if (!e) return;
+  ed.operation(() => ed.replaceRange(e.text, ed.posFromIndex(e.from), ed.posFromIndex(e.to), 'states'));
+}
+
+function endTemp() {
+  if (tempEd) statesOf(tempEd).temp = null;
+  const ed = tempEd;
+  tempEd = null;
+  tempHold = null;
+  if (ed) paintStates(ed);
+}
+
+function tempEnter(ed) {
+  if (!statesMod) return;
+  if (tempEd) tempLeave();
+  const st = statesOf(ed);
+  st.temp = { text: ed.getValue(), sels: ed.listSelections(), scroll: ed.getScrollInfo() };
+  tempEd = ed;
+  paintStates(ed);
+}
+
+/** Temp is over: the buffer goes back to what it was, and is heard that way. */
+function tempLeave() {
+  const ed = tempEd;
+  if (!ed) return;
+  const { text, sels, scroll } = statesOf(ed).temp;
+  endTemp();
+  if (ed.getValue() === text) return;
+  writeStateText(ed, text);
+  ed.setSelections(sels);
+  ed.scrollTo(scroll.left, scroll.top);
+  evalEditor(ed);
+}
+
+function tempKeyDown() {
+  if (tempEd) {
+    if (!tempHold) tempLeave(); // latched: this tap snaps back
+    return;
+  }
+  tempEnter(activeCM());
+  if (tempEd) tempHold = { downAt: performance.now() };
+}
+
+function tempKeyUp() {
+  if (!tempHold) return;
+  const { downAt } = tempHold;
+  tempHold = null;
+  if (performance.now() - downAt < TEMP_TAP_MS) return; // a tap: Temp stays on
+  tempLeave();
+}
+
+// Whether the held chord's modifiers are still down, for the release that happened while another
+// window had the keyboard (a plugin's window, clicked while holding) and never reached this page.
+function tempModsHeld(e) {
+  const combo = hotkeyCombos('temp')[0];
+  if (!combo) return true;
+  const canon = comboCanon(combo);
+  return (!canon.includes('ctrl') || e.ctrlKey) && (!canon.includes('alt') || e.altKey) && (!canon.includes('meta') || e.metaKey);
+}
+
+addBuiltinHotkey('temp', () => tempKeyDown());
+document.addEventListener('keyup', (e) => {
+  if (tempHold && hotkeyReleases('temp', e)) tempKeyUp();
+});
+window.addEventListener('pointermove', (e) => {
+  if (tempHold && !tempModsHeld(e)) tempKeyUp();
+}, true);
+// Holding the chord on a Mac holds ctrl, and ctrl-click there is a right click: while Temp is held
+// a click is the control it lands on, not a context menu.
+window.addEventListener('contextmenu', (e) => {
+  if (tempHold) e.preventDefault();
+}, true);
+
+function forkState(ed = activeCM()) {
+  if (!statesMod) return;
+  const st = statesOf(ed);
+  const now = ed.getValue();
+  st.row = statesMod.forkRow(st.row ?? statesMod.newRow(now), now, st.temp ? st.temp.text : now);
+  if (tempEd === ed) endTemp(); // the temp edits are the new state now: nothing snaps back
+  paintStates(ed);
+  persistRow(ed);
+}
+
+function stepState(dir, ed = activeCM()) {
+  if (!statesMod) return;
+  const st = statesOf(ed);
+  if (!st.row) return;
+  // Leaving a state from Temp leaves the temp edits behind: the state is what it was before them.
+  const next = statesMod.stepRow(st.row, st.temp ? st.temp.text : ed.getValue(), dir);
+  if (!next) return;
+  if (tempEd === ed) endTemp();
+  const caret = ed.indexFromPos(ed.getCursor());
+  st.row = next;
+  writeStateText(ed, next.states[next.at]);
+  ed.setCursor(ed.posFromIndex(Math.min(caret, ed.getValue().length)));
+  paintStates(ed);
+  persistRow(ed);
+  evalEditor(ed);
+}
+
+addBuiltinHotkey('fork', () => forkState());
+addBuiltinHotkey('statePrev', () => stepState(-1));
+addBuiltinHotkey('stateNext', () => stepState(1));
+
+// The row of the main editor, written beside its session's autosave: the state being edited as
+// it stands (from Temp, as it was before it). An empty row takes the file away.
+function persistRow(ed) {
+  if (ed !== cm || EMBEDDED) return;
+  const st = statesOf(cm);
+  const row = st.row && st.row.states.length > 1
+    ? { at: st.row.at, states: st.row.states.map((s, i) => (i === st.row.at ? (st.temp ? st.temp.text : cm.getValue()) : s)) }
+    : null;
+  api('POST', '/api/patterns/wip/states', { id: wipSessionId, row }).catch((e) => logLine(`states: not written (${e.message ?? e})`, true));
+}
+
+// The row of the session the main editor is on now, if it has one: on opening, and whenever a
+// session is reopened. Its current state is the buffer - the autosave is the newer of the two.
+async function adoptSessionRow() {
+  if (EMBEDDED || !statesMod) return;
+  const id = wipSessionId;
+  try {
+    const { row } = await api('POST', '/api/patterns/wip/states/load', { id });
+    if (id !== wipSessionId) return;
+    const st = statesOf(cm);
+    st.row = statesMod.adoptRow(row, cm.getValue());
+    paintStates(cm);
+  } catch {
+    // no row: one state, the buffer
+  }
+}
+
+// --- cycles ---
+
+function cyclesSettings() {
+  if (!cycles.on || !inlineWidgetsMod || !locationsMod) return null;
+  const c = inlineWidgetsMod.calls;
+  return {
+    n: cycles.n,
+    m: cycles.m,
+    deps: { maskCode: c.maskCode, callArgs: c.callArgs, optionsIndex: c.optionsIndex, inputWidgets: c.INPUT_WIDGETS, isPatternPosition: locationsMod.isPatternPosition },
+  };
+}
+
+// A control the hand is moving goes on writing its own call until it is let go of; then the call
+// becomes cat() of M copies, the moved one in slot N (see cyclesRewrite). A press (pointer) ends
+// at pointerup; a wheel, a key or a MIDI knob, once its writes stop.
+const cyclesPending = []; // { ed, mark, oldCall }
+let cyclesPointerDown = false;
+let cyclesIdleTimer = null;
+const CYCLES_IDLE_MS = 600;
+
+function cyclesDefer(ed, { start, oldCall }) {
+  const known = cyclesPending.some((p) => p.ed === ed && p.mark.find() && ed.indexFromPos(p.mark.find()) === start);
+  if (!known) cyclesPending.push({ ed, mark: ed.setBookmark(ed.posFromIndex(start)), oldCall });
+  clearTimeout(cyclesIdleTimer);
+  cyclesIdleTimer = setTimeout(() => { if (!cyclesPointerDown) cyclesSettle(); }, CYCLES_IDLE_MS);
+}
+
+function cyclesSettle() {
+  clearTimeout(cyclesIdleTimer);
+  const pending = cyclesPending.splice(0);
+  const touched = new Set();
+  for (const { ed, mark, oldCall } of pending) {
+    const pos = mark.find();
+    mark.clear();
+    const opts = cyclesSettings();
+    if (!pos || !opts) continue;
+    const doc = ed.getValue();
+    const start = ed.indexFromPos(pos);
+    const name = /^[A-Za-z_$][\w$]*\s*\(/.exec(doc.slice(start, start + 40));
+    const parsed = name && opts.deps.callArgs(doc, start + name[0].length - 1);
+    if (!parsed) continue;
+    const out = statesMod.catGesture(doc, start, parsed.close + 1, oldCall, opts.n, opts.m);
+    if (!out) continue;
+    ed.replaceRange(out.text, ed.posFromIndex(out.from), ed.posFromIndex(out.to), 'cycles');
+    touched.add(ed);
+  }
+  for (const ed of touched) evalEditor(ed);
+}
+
+window.addEventListener('pointerdown', () => { cyclesPointerDown = true; }, true);
+window.addEventListener('pointerup', () => {
+  cyclesPointerDown = false;
+  if (cyclesPending.length) setTimeout(cyclesSettle, 0); // after the control's own pointerup wrote its last value
+}, true);
+
+function setCycles(patch) {
+  Object.assign(cycles, patch);
+  cycles.m = Math.max(2, Math.round(cycles.m));
+  cycles.n = Math.min(cycles.m, Math.max(1, Math.round(cycles.n)));
+  if (!cycles.on && cyclesPending.length) cyclesSettle();
+  updatePhraseViz();
+}
+
+addBuiltinHotkey('cycles', () => setCycles({ on: !cycles.on }));
+
+// Which variation is edited and how many there are: their keys act while cycles is on and are
+// nothing otherwise, so the chords stay free for whatever else wants them.
+const CYCLES_KEYS = {
+  variationPrev: () => setCycles({ n: cycles.n <= 1 ? cycles.m : cycles.n - 1 }),
+  variationNext: () => setCycles({ n: cycles.n >= cycles.m ? 1 : cycles.n + 1 }),
+  variationsFewer: () => setCycles({ m: cycles.m - 1 }),
+  variationsMore: () => setCycles({ m: cycles.m + 1 }),
+};
+window.addEventListener('keydown', (e) => {
+  if (!cycles.on || anyModalOpen()) return;
+  const id = Object.keys(CYCLES_KEYS).find((k) => hotkeyMatches(k, e));
+  if (!id) return;
+  e.preventDefault();
+  e.stopPropagation();
+  CYCLES_KEYS[id]();
+}, true);
+
+// The phrase circles, while cycles is on: a click on one edits that variation, the wheel over
+// them makes more or fewer.
+phraseViz.addEventListener('click', (e) => {
+  if (!cycles.on) return;
+  const i = phraseCircles().indexOf(e.target.closest('.phrase-c'));
+  if (i >= 0) setCycles({ n: i + 1 });
+});
+phraseViz.addEventListener('wheel', (e) => {
+  if (!cycles.on) return;
+  e.preventDefault();
+  setCycles({ m: cycles.m + (e.deltaY < 0 ? 1 : -1) });
+}, { passive: false });
+
+// The chords a CodeMirror would otherwise take for its own on a held key's repeats (the Mac
+// keymap's Ctrl-T transposes, Ctrl-V pages down): the page's handler has every first press.
+function statesCMKeys() {
+  const none = () => {};
+  // Spelled out rather than read off CYCLES_KEYS: the main editor asks for these while it is being
+  // built, long before this part of the file has run.
+  const ids = ['temp', 'fork', 'statePrev', 'stateNext', 'cycles', 'variationPrev', 'variationNext', 'variationsFewer', 'variationsMore'];
+  return hotkeyCMKeys(Object.fromEntries(ids.map((id) => [id, none])));
+}
+
+// ---------------------------------------------------------------------------------------------
 // Settings → hotkeys…: every rebindable action with the chord it holds now, and a way to learn
 // another. Click a chord and press the new one; esc keeps the old one, backspace leaves the action
 // without a key. A chord another action holds is taken from it, and the foot says which.
@@ -33560,6 +33904,7 @@ function deckBEditorKeys() {
       deckZoom: () => { if (mixModeOn) djToggleZoom(); },
       learn: (ed) => toggleWidgetLearn(ed),
     }),
+    ...statesCMKeys(),
   };
 }
 let deckBFileName = null; // the saved pattern deck B holds - what complete hands the files tab

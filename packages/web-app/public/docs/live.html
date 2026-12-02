@@ -71,6 +71,32 @@ riff: n("&lt;0 1 2&gt;").sc(3).pianoroll()       // draw a counter-line under a 
           <strong>settings → music folder</strong> and read where it is.
         </p>
 
+        <h2 id="states">Temp, states and variations</h2>
+        <p>
+          Hold <strong>{#temp}</strong> and change anything: type, drag a control, turn a knob. You hear
+          it as usual, and when you let go the code and the sound snap back to what they were. A quick
+          tap keeps temp on until the next tap. The editor has a colored frame while it is on.
+        </p>
+        <p>
+          <strong>{#fork}</strong> keeps the code as a state and goes on in a copy of it, so the code
+          becomes a row of states. <strong>{#statePrev}</strong> and <strong>{#stateNext}</strong> step
+          along the row, playing each state as you get there; the corner of the editor says which state
+          you are on, of how many. A fork from an earlier state goes in right after it. In temp,
+          {#fork} keeps the temp edits as a new state. The row is kept with the session, so it comes back
+          when you reopen it.
+        </p>
+        <p>
+          <strong>{#cycles}</strong> turns on variations: the phrase circles in the header become
+          M variations, the one you are editing ringed. Any value you change then changes in that
+          variation only. A number becomes <code>"&lt;…&gt;"</code>, one step of a mini string becomes
+          <code>&lt;…&gt;</code>, and a control becomes <code>cat()</code> of a copy for each variation.
+          Click a circle to edit that variation, scroll over them for more or fewer, or use
+          {#variationPrev} / {#variationNext} and {#variationsFewer} / {#variationsMore}.
+        </p>
+        <pre data-run><code>// variation 4 of 4: the fill bar
+beat: s("bd*4, ~ hh ~ &lt;hh hh hh [hh hh]&gt;").postgain(0.3)
+bass: note("c2 c2 &lt;c2 c2 c2 g1&gt; c2").synth("Wavetable").gain("&lt;0.5 0.5 0.5 0.7&gt;")</code></pre>
+
         <h2 id="controls">Controls and displays</h2>
         <p>
           Sliders, knobs, step grids, scopes and meters drawn in the code, to play by hand: see
