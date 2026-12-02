@@ -44,7 +44,7 @@ function constant(name) {
   return m[1];
 }
 
-const bodies = ['fieldGrab', 'figurePosition', 'adsrGrab', 'figureLevelY', 'figureLevelAt', 'figurePad', 'figureSeconds', 'figureHz', 'isPlainSetting', 'wrappedSpans', 'matrixGeometry', 'matrixCell', 'matrixGrab', 'figureRefuses', 'laneColumns', 'clockLaneRuns']
+const bodies = ['fieldGrab', 'figurePosition', 'adsrGrab', 'figureLevelY', 'figureLevelAt', 'figurePad', 'figureSeconds', 'figureHz', 'isPlainSetting', 'wrappedSpans', 'matrixGeometry', 'matrixCell', 'matrixGrab', 'figureRefuses', 'figureGrabAt', 'eqGrab', 'bandGrab', 'figureLogX', 'laneColumns', 'clockLaneRuns']
   .map(grab).join('\n\n');
 const { fieldGrab, figurePosition, adsrGrab, figureLevelY, figureLevelAt, figureSeconds, figureHz, isPlainSetting, wrappedSpans, matrixGeometry, matrixCell, matrixGrab, figureRefuses, laneColumns, clockLaneRuns } =
   new Function(`

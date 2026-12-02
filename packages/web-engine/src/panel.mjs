@@ -8,7 +8,7 @@
 // The layout rule is the descriptor's own `group` field, in declaration order, and its `panel`
 // hint says which sections sit beside one another. Nothing here invents sections.
 
-import { argToValue, clampParam, decimalsFor, formatValue, isCount, isToggle, normalize, paramGroups, positionBounds, valueToArg, widestText } from './descriptor.mjs';
+import { altInForce, argToValue, clampParam, decimalsFor, formatValue, isCount, isToggle, normalize, paramGroups, positionBounds, valueToArg, widestText } from './descriptor.mjs';
 import { buildFigures, subsumedParams } from './figures.mjs';
 
 /** How wide a device window is when its descriptor does not say. */
@@ -91,7 +91,15 @@ export function buildPanel(descriptor, values = {}, modulated = new Map(), opts 
         widest: widestText(p, loaded),
         // A second reading of the knob, which the editor writes values in that unit back with.
         alt: p.alt ? { unit: p.alt.unit, min: p.alt.min, max: p.alt.max, decimals: decimalsFor({ decimals: null, step: null, min: p.alt.min, max: p.alt.max }) } : null,
+        // Whether the readout prints that second reading right now, so a value typed into the
+        // control as a bare number is in it.
+        altOn: !!altInForce(p, values),
         unit: p.unit,
+        // How far a typed value may go: past the nominal range where the control does (`beyond`),
+        // with no top on an open count, in divisions of the beat on a time that takes them.
+        beyond: p.beyond ?? null,
+        open: !!p.open,
+        beats: !!p.beats,
         // A count's `.param()` number is the value itself (see descriptor.mjs's isCount), which is
         // how a turn here is written back.
         count: isCount(p),
@@ -137,6 +145,9 @@ export function buildPanel(descriptor, values = {}, modulated = new Map(), opts 
     const spec = descriptor.figures.find((x) => x.id === f.id);
     const taken = (spec?.subsumes ?? []).map((role) => byId.get(spec.params[role])).filter(Boolean);
     f.widgets = taken.filter((p) => p.takes).map(widgetFor_);
+    // Every control the picture is drawn from, as its widget: what a value typed on the picture
+    // is read against, the ones it took over from the knobs included.
+    f.controls = Object.fromEntries(Object.values(spec?.params ?? {}).map((id) => byId.get(id)).filter(Boolean).map((p) => [p.id, widgetFor_(p)]));
   }
 
   const sections = groups.map(({ group, params }) => ({

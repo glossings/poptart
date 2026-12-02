@@ -908,7 +908,7 @@
         <button id="grooveFlat" class="small pr-text-btn" title="back to straight — every slot on the grid, every velocity as written">straight</button>
         <button id="grooveClose" class="small">✕</button>
       </div>
-      <canvas id="grooveCanvas" width="640" height="300" title="drag across either lane to draw it — double-click a slot to put it back"></canvas>
+      <canvas id="grooveCanvas" width="640" height="300" data-chord-title="drag across either lane to draw it — double-click a slot to type its value, {alt}-click to put it back"></canvas>
       <div class="groove-controls">
         <label id="grooveDepthWrap">depth
           <div id="grooveDepthBox" class="pr-box-slider" role="slider" tabindex="0" aria-label="groove depth"
@@ -999,14 +999,14 @@
           <div class="pianoroll-ctl pr-side-ctl">swing
             <div id="pianorollSwing" class="pr-box-slider" role="slider" tabindex="0" aria-label="swing"
               aria-valuemin="-0.5" aria-valuemax="0.5" aria-valuenow="0"
-              title="how far offbeats are delayed, as a fraction of one sw-grid step — drag sideways (shift for fine), double-click for straight"><span class="pr-box-fill"></span><span class="pr-box-val">0</span></div>
+              data-chord-title="how far offbeats are delayed, as a fraction of one sw-grid step — drag sideways (shift for fine), double-click to type, {alt}-click for straight"><span class="pr-box-fill"></span><span class="pr-box-val">0</span></div>
           </div>
           <label class="pianoroll-ctl pr-side-ctl">sw grid <select id="pianorollSwingGrid" title="which division swing swings"></select></label>
           <label class="pianoroll-ctl pr-side-ctl">groove <select id="pianorollGrooveSel" title="this roll's feel — plain swing, a drawn table, or a named groove; picking one opens its lanes under the roll"></select></label>
           <div class="pianoroll-ctl pr-side-ctl">accents
             <div id="pianorollAccents" class="pr-box-slider" role="slider" tabindex="0" aria-label="accent depth"
               aria-valuemin="0" aria-valuemax="2" aria-valuenow="1"
-              title="how much of the groove's accents to apply — 1 is as drawn, 0 none; double-click for as drawn"><span class="pr-box-fill"></span><span class="pr-box-val">1</span></div>
+              data-chord-title="how much of the groove's accents to apply — 1 is as drawn, 0 none; double-click to type, {alt}-click for as drawn"><span class="pr-box-fill"></span><span class="pr-box-val">1</span></div>
           </div>
           <div class="pr-side-row">
             <button id="pianorollCommitSwing" class="small pr-text-btn" title="write the swing into the notes as per-note offsets, and set swing back to 0">commit</button>
@@ -1350,7 +1350,7 @@
         </div>
         <div class="slice-body">
           <canvas id="envCanvas" class="slice-canvas" tabindex="0"
-            data-chord-title="drag a point to set the envelope, a tab to set begin or end ({mod} for fine control) · double-click a point or tab to reset it · wheel scrolls, {mod}-wheel zooms, 0 shows the whole file · space plays the note"></canvas>
+            data-chord-title="drag a point to set the envelope, a tab to set begin or end ({mod} for fine control) · double-click a point or tab to type its value, {alt}-click to reset it · wheel scrolls, {mod}-wheel zooms, 0 shows the whole file · space plays the note"></canvas>
         </div>
         <div class="dir-picker-foot slice-foot">
           <button id="envPlayBtn" class="small slice-play" title="play one note from begin to the end of its release, through the track's chain (space)">▶</button>

@@ -34,6 +34,7 @@
 
 import * as M from './widget-math.mjs';
 import { editOutsideHistory } from './history-rebase.mjs';
+import { openTypeField } from './type-field.mjs';
 
 const INLINE_KINDS = new Set(['slider', 'knob', 'toggle', 'button', 'meter']);
 const HARDWARE = new Set(['slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'matrix', 'sliders', 'switcher']); // what a MIDI controller moves
@@ -164,6 +165,7 @@ export function createInlineWidgets({
   say = null,
   onPadsKeys = null,
   evaluate = null,
+  typedValue = null,
   doc = typeof document !== 'undefined' ? document : null,
   win = typeof window !== 'undefined' ? window : null,
 }) {
@@ -858,6 +860,32 @@ export function createInlineWidgets({
     }, { passive: false });
   }
 
+  // A ranged control's double-click: a value typed over `anchor` (see type-field.mjs), written
+  // into the call as a drag writes it. A number in the control's range, or - on a control handed
+  // to one that picks from a list - an option's name (see pattern-core's units.mjs typedValue).
+  function onType(node, w, anchor, text) {
+    node.addEventListener('dblclick', () => {
+      if (learning || !typedValue) return;
+      const s = rangedState(w);
+      openTypeField(anchor, {
+        text: text(),
+        doc,
+        win,
+        parse: (typed) => {
+          const r = typedValue(typed, { min: s.min, max: s.max, step: s.step, options: w.entry?.options?.length ? w.entry.options : null });
+          return r && Number.isFinite(r.value) ? r.value : null;
+        },
+        commit: (v) => {
+          if (w.gone) return;
+          setRanged(w, v);
+          release(w);
+        },
+        // The keyboard goes back to the code, where a drag on the control leaves it.
+        onClose: (away) => { if (!away) cm.focus?.(); },
+      });
+    });
+  }
+
   // What a knob or fader on a controller does to a slider or a knob: the drag's own moves, with
   // the control held while it turns (see hardware below).
   function rangedHand(w, root) {
@@ -907,6 +935,7 @@ export function createInlineWidgets({
         },
       });
       onWheel(root, w);
+      onType(root, w, val, () => val.textContent.trim());
       w.hw = rangedHand(w, root);
       addGrip(w, root, { box: true, current: () => boxOf(w), preview: (b) => sizeBox(root, b) });
       w.render = () => {
@@ -959,6 +988,10 @@ export function createInlineWidgets({
         },
       });
       onWheel(root, w);
+      onType(root, w, root, () => {
+        const s = rangedState(w);
+        return optionAt(w, s.value) ?? calls.formatNumber(s.value, M.decimalsFor(s.min, s.max, s.step));
+      });
       w.hw = rangedHand(w, root);
       addGrip(w, root, {
         axis: 'xy',

@@ -7613,3 +7613,29 @@ body.mix-on #mixStrip {
     grid-column: 1 / -1;
   }
 }
+
+/* A value typed into a control (widgets/type-field.mjs): a field floated over the control's
+   readout, in its font, so nothing around it moves. Text the control cannot take shakes it. */
+.type-field {
+  z-index: 10000;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0 3px;
+  border: 1px solid var(--accent);
+  border-radius: 3px;
+  background: var(--bg-panel);
+  color: var(--text);
+  outline: none;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+}
+
+.type-field.bad {
+  border-color: var(--err);
+  animation: type-field-shake 0.3s;
+}
+
+@keyframes type-field-shake {
+  0%, 100% { transform: translateX(0); }
+  20%, 60% { transform: translateX(-3px); }
+  40%, 80% { transform: translateX(3px); }
+}

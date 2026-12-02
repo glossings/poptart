@@ -293,3 +293,78 @@ export function restateParamArg(written, to) {
   }
   return null;
 }
+
+/**
+ * What somebody typed into a control's value field (double-click on a knob, a fader, a number
+ * box), read the way the code reads a value - or null for text the control cannot take.
+ *
+ *   "-12st", "880hz", "250ms", "-6db"   a value in units, converted to the control's own unit
+ *   "1/8", "3/16", "1/4."               a division of the beat, on a time that takes beats, at `cps`
+ *   "a4"                                a note, on a control in hertz
+ *   "ladder"                            an option's name, on a control with options
+ *   "-12", "880"                        a bare number: the value in the units the control shows
+ *   "50%", "12 bits"                    the control's own unit written out, where it is one of
+ *                                       its own (not a unit a value in the code can carry)
+ *
+ * `spec` is the control: `unit`, `min`, `max`, and where they apply `beyond` ({ min, max } past
+ * its nominal range), `open` (no top), `step`, `options` (names, by index), `beats` (a time that
+ * takes divisions of the beat), `alt` ({ unit, min, max }: a second reading along the knob's
+ * travel) and `altOn` (the readout shows that reading, so a bare number is in it).
+ *
+ * The answer is `{ value }` in the control's own unit, clamped to its range (its beyond range
+ * included) and stepped - or `{ position }`, 0..1 along the travel, for a value in the second
+ * reading, which is the only way that reading converts.
+ */
+export function typedValue(text, spec, cps = 0.5) {
+  if (!spec) return null;
+  let t = String(text ?? '').trim();
+  if (!t) return null;
+  if (Array.isArray(spec.options)) {
+    const want = t.toLowerCase();
+    const i = spec.options.findIndex((o) => o != null && String(o).trim().toLowerCase() === want);
+    if (i >= 0) return { value: i };
+    const n = NUMBER_TEXT.test(t) ? Number(t) : NaN;
+    return Number.isInteger(n) && n >= 0 && n < spec.options.length ? { value: n } : null;
+  }
+  if (t[0] === '+') t = t.slice(1).trim(); // a readout prints its sign; the code never needs one
+  const lo = spec.beyond?.min ?? spec.min ?? -Infinity;
+  const hi = spec.open ? Infinity : (spec.beyond?.max ?? spec.max ?? Infinity);
+  const clamp = (v) => {
+    let x = v;
+    if (spec.step > 0) x = Math.round(x / spec.step) * spec.step;
+    x = Math.min(hi, Math.max(lo, x));
+    return Object.is(x, -0) ? 0 : x;
+  };
+  const alt = spec.alt && Number.isFinite(spec.alt.min) && Number.isFinite(spec.alt.max) && spec.alt.max !== spec.alt.min ? spec.alt : null;
+  const along = (a) => ({ position: Math.min(1, Math.max(0, (a - alt.min) / (alt.max - alt.min))) });
+  if (NUMBER_TEXT.test(t)) {
+    const n = Number(t);
+    return alt && spec.altOn ? along(n) : { value: clamp(n) };
+  }
+  const own = unitOf(spec.unit);
+  // The control's own unit, where it is one no value in the code is written in ("%", "bits").
+  if (spec.unit && !own) {
+    const name = String(spec.unit).trim().toLowerCase();
+    const lower = t.toLowerCase();
+    if (name && lower.endsWith(name)) {
+      const n = t.slice(0, t.length - name.length).trim();
+      if (NUMBER_TEXT.test(n)) return { value: clamp(Number(n)) };
+    }
+  }
+  const u = parseUnitValue(t);
+  if (u) {
+    if (u.unit === BEATS) {
+      if (!spec.beats || own?.family !== 's') return null;
+      return { value: clamp((u.value * secondsPerBeat(cps)) / own.scale) };
+    }
+    if (own && own.family === u.unit) return { value: clamp(u.value / own.scale) };
+    const second = alt ? unitOf(alt.unit) : null;
+    if (second && second.family === u.unit) return along(u.value / second.scale);
+    return null;
+  }
+  if (takesHz(spec)) {
+    const hz = noteHz(t);
+    if (hz != null) return { value: clamp(hz) };
+  }
+  return null;
+}

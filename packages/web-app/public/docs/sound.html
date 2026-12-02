@@ -504,6 +504,11 @@ ruin: note("&lt;d2 a1&gt;").slow(8).synth("Drone").preset("ruin").param("Shimmer
           kept in a folded <code>_preset(…)</code> line at the foot of the buffer. There is nothing to press,
           and the song sounds the same when it is next opened.
         </p>
+        <p>
+          Double-click a knob to type its value: in its own units, as the code writes them
+          (<code>-12st</code>, <code>880hz</code>, <code>250ms</code>, <code>1/8</code> on a time that syncs), or as a plain
+          number in the units it shows. {alt}-click puts a control back to its default.
+        </p>
         <pre data-run><code>// a different preset each cycle
 lead: note("c4 e4 g4 [b4 c5]").synth("Wavetable").preset("&lt;soft buzz&gt;")
   .postgain(0.5)

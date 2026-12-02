@@ -195,6 +195,8 @@ function inlineWidgetsFor(editor) {
         return out;
       },
       gridChanged: () => refetchGrid(deck),
+      // How a value typed into a knob() or slider() reads (see units.mjs typedValue).
+      typedValue: (text, spec) => unitsMod?.typedValue?.(text, spec) ?? null,
       trackColor: (label) => trackColor(deck, label),
       listenHardware: listenWidgetHardware,
       // The track a control is in, by its call's place: the color it and its pads are lit in.
@@ -4782,6 +4784,7 @@ function hideDevicePanel() {
   deviceLiveEls.clear();
   deviceWidgetEls.clear();
   deviceWidgetSpecs.clear();
+  deviceParamTexts.clear();
 }
 
 document.getElementById('deviceClose').onclick = hideDevicePanel;
@@ -4794,12 +4797,74 @@ window.addEventListener('resize', () => {
   for (const entry of deviceFigureEls.values()) entry.paint();
 });
 
+// ---------------------------------------------------------------------------------------------
+// Typing a value into a control.
+//
+// Double-click a knob, a fader or a number and a field opens over its readout to type the value
+// in: in the control's own units, the way the code writes them ("-12st", "880hz", "1/8", an
+// option's name), a bare number being the value as the readout shows it. Enter or a click away
+// sets it, Esc leaves it. Alt-click (option-click) puts a control back to its default - the
+// gesture double-click used to be. See widgets/type-field.mjs.
+// ---------------------------------------------------------------------------------------------
+
+let typeFieldMod = null;
+import('/widgets/type-field.mjs')
+  .then((m) => { typeFieldMod = m; })
+  .catch((e) => logLine(`value fields failed to load: ${e.message}`, true));
+
+/**
+ * Opens the value field over `anchor` (an element or a viewport box) holding `text`: `parse`
+ * reads what is typed (null for text the control cannot take), `commit` sets it.
+ */
+function typeValue(anchor, { text, parse, commit, font = null }) {
+  return typeFieldMod?.openTypeField(anchor, { text, parse, commit, font, keydown: (e) => packTransportKey(e) }) ?? null;
+}
+
+/** Alt-click on `el` runs `reset` (see widgets/type-field.mjs's altClick). */
+function onAltClick(el, reset, when = null) {
+  el.addEventListener('pointerdown', (e) => { typeFieldMod?.altClick(e, reset, when); }, true);
+}
+
+/** How close two presses are to be one double-click, for valueBeforeDouble. */
+const DOUBLE_PRESS_MS = 500;
+
+/**
+ * What control `el` read before the presses of a double-click: a slider jumps to where it is
+ * pressed, so the first press of the double-click that opens a value field may have moved it - and
+ * the field puts it back first. `get()` reads the control. Pointer events carry no click count
+ * (and a slider that takes its own press cancels the mouse events that do), so the presses are
+ * timed: one that follows another within DOUBLE_PRESS_MS is the same gesture.
+ */
+function valueBeforeDouble(el, get) {
+  let before = null;
+  let last = -Infinity;
+  el.addEventListener('pointerdown', (e) => {
+    if (e.timeStamp - last > DOUBLE_PRESS_MS) before = get();
+    last = e.timeStamp;
+  }, true);
+  return () => before;
+}
+
+/** What the reset gesture is called on this platform, for tooltips ("⌥-click", "alt-click"), as the guide's {alt}-click. */
+const ALT_CLICK = `${chordLabel('alt')}-click`;
+
+/** A readout's text as the field starts from: the padding and the figure spaces gone. */
+const typedStart = (text) => String(text ?? '').replace(/[\u2007\u00a0]/g, ' ').trim();
+
+/** The tempo a typed division of the beat ("1/8") is read at, for a track on either deck. */
+const typedCps = (trackLabel) => deckClock(String(trackLabel ?? '').startsWith('b:') ? 'b' : 'a')?.cps ?? 0.5;
+
+/** A device control's typed value (see pattern-core's units.mjs typedValue), or null. */
+function deviceTyped(text, widget, trackLabel) {
+  return unitsMod?.typedValue?.(text, widget, typedCps(trackLabel)) ?? null;
+}
+
 /**
  * One knob, in the desk's shape and on the desk's metrics: the same class, the same sweep, the
  * same fine-drag modifier. It works in 0..1 positions throughout - the parameter's real units
  * and its curve live in the descriptor, on the other side of the call.
  */
-function deviceKnob(widget, { onDrag, onCommit, register }) {
+function deviceKnob(widget, { onDrag, onCommit, register, onType = null }) {
   const knob = document.createElement('div');
   knob.className = 'mix-knob';
   let pos = widget.position;
@@ -4855,7 +4920,11 @@ function deviceKnob(widget, { onDrag, onCommit, register }) {
     knob.addEventListener('pointercancel', up);
     knob.addEventListener('lostpointercapture', up);
   });
-  knob.addEventListener('dblclick', () => {
+  // Double-click types a value in (the caller opens the field over its readout); alt-click puts
+  // it back to its default.
+  knob.addEventListener('dblclick', () => onType?.());
+  onAltClick(knob, () => {
+    if (widget.defaultPosition == null) return;
     moveTo(widget.defaultPosition);
     onCommit(pos);
   });
@@ -4872,7 +4941,7 @@ function deviceKnob(widget, { onDrag, onCommit, register }) {
  * a transposition, where a knob's sweep says nothing the number does not say better. It sends
  * REAL values - what is typed is in the parameter's own units - and the host clamps and steps.
  */
-function deviceNumber(widget, { onDrag, onCommit, register }) {
+function deviceNumber(widget, { onDrag, onCommit, register, parse = null }) {
   const box = document.createElement('div');
   box.className = 'device-number';
   let value = widget.value;
@@ -4933,36 +5002,26 @@ function deviceNumber(widget, { onDrag, onCommit, register }) {
     box.addEventListener('pointerup', up);
     box.addEventListener('pointercancel', up);
   });
-  // A double-click opens the number for typing; enter or leaving it commits, escape cancels.
+  // A double-click opens the number for typing (see typeValue): in the control's own units, the
+  // way the code writes them, or a bare number. Alt-click puts it back to its default.
+  const typed = parse ?? ((text) => {
+    const r = unitsMod?.typedValue?.(text, widget) ?? null;
+    return r && Number.isFinite(r.value) ? r.value : null;
+  });
   box.addEventListener('dblclick', () => {
-    if (box.querySelector('input')) return;
-    const input = document.createElement('input');
-    input.type = 'text';
-    input.value = value.toFixed(digits);
-    box.textContent = '';
-    box.appendChild(input);
-    input.focus();
-    input.select();
-    let done = false;
-    const finish = (commit) => {
-      if (done) return;
-      done = true;
-      const typed = Number(input.value);
-      input.remove();
-      if (commit && Number.isFinite(typed)) {
-        value = clamp(typed);
+    typeValue(box, {
+      text: typedStart(box.textContent),
+      parse: typed,
+      commit: (v) => {
+        value = clamp(v);
         onCommit(value, paint);
-      } else {
-        paint();
-      }
-    };
-    input.addEventListener('keydown', (ev) => {
-      if (packTransportKey(ev)) return; // play and stop reach the page from a number box too
-      if (ev.key === 'Enter') finish(true);
-      else if (ev.key === 'Escape') finish(false);
-      ev.stopPropagation();
+      },
     });
-    input.addEventListener('blur', () => finish(true));
+  });
+  onAltClick(box, () => {
+    if (!Number.isFinite(widget.default)) return;
+    value = clamp(widget.default);
+    onCommit(value, paint);
   });
   box.addEventListener('wheel', (e) => {
     e.preventDefault();
@@ -5007,6 +5066,8 @@ const deviceFigureEls = new Map();
 const deviceWidgetEls = new Map();
 /** ...and what each of those controls is (its unit, its options, its readout's decimals). */
 const deviceWidgetSpecs = new Map();
+/** What each parameter's readout last said, by id: where a value typed on a picture starts from. */
+const deviceParamTexts = new Map();
 
 /**
  * The controls something else is driving, by parameter id, each with a way to move its readout:
@@ -5780,6 +5841,7 @@ function figureCell(figure, send, trackLabel = null, slot = null) {
     focus: 1,
   };
   wireFigureDrag(canvas, entry, send);
+  wireFigureTyping(canvas, entry, send, readout, figure.controls, trackLabel);
   // A canvas has no size until it is laid out, so the first paint waits a frame rather than
   // drawing into a one-pixel box.
   requestAnimationFrame(paint);
@@ -5808,6 +5870,7 @@ function figureSender(trackLabel, slot) {
         // position knob under it, and dragging the response curve moves the cutoff. A gesture
         // that moved two controls answers for both.
         for (const one of res.batch ?? [res]) {
+          if (one.id != null && one.text != null) deviceParamTexts.set(one.id, one.text);
           writeWindowParam(trackLabel, slot, one);
           deviceWidgetEls.get(one.id)?.(one);
         }
@@ -5858,11 +5921,7 @@ function wireFigureDrag(canvas, entry, send) {
     const rect = canvas.getBoundingClientRect();
     const px = e.clientX - rect.left;
     const py = e.clientY - rect.top;
-    const grab = f.kind === 'adsr' ? adsrGrab(f, px, py, rect.width, rect.height)
-      : f.kind === 'eq' ? eqGrab(f, px, py, rect.width, rect.height)
-        : f.kind === 'band' ? bandGrab(f, px, rect.width)
-          : f.kind === 'matrix' ? matrixGrab(f, px, py, rect.width, rect.height)
-            : fieldGrab(f);
+    const grab = figureGrabAt(f, px, py, rect.width, rect.height);
     if (!grab) return;
     e.preventDefault();
     canvas.setPointerCapture(e.pointerId);
@@ -5944,12 +6003,15 @@ function fieldGrab(f) {
     axes.push({ axis, paramId, from: figurePosition(f, axis), lo, hi });
   }
   if (!axes.length) return null;
+  // What a value typed on the picture sets: the horizontal one first (see wireFigureTyping).
+  const ids = [...axes].sort((a, b) => (a.axis === 'x' ? -1 : 0) - (b.axis === 'x' ? -1 : 0)).map((a) => a.paramId);
   // A two-axis figure is an x-y control: both parameters follow the hand at once, in one request
   // (the route takes a batch, and answers for each). It used to pick ONE axis per gesture, which
   // was a fix for an earlier version that re-decided the axis every frame and stuck - but a pad
   // that only moves one way at a time is not a pad, and the thing somebody wants from a filter's
   // picture is to sweep the cutoff and the resonance together.
   return {
+    ids,
     at: (dx, dy) => ({
       params: axes.map((a) => ({
         id: a.paramId,
@@ -6003,6 +6065,7 @@ function eqGrab(f, x, y, w, h) {
   // never land a frame apart.
   return {
     band: best.band,
+    ids: [movesX, movesY].filter(Boolean),
     at: (dx, dy, pointerY, height, pointerX, width) => {
       const params = [];
       if (movesX) params.push({ id: movesX, position: Math.min(1, Math.max(0, pointerX / Math.max(1, width))) });
@@ -6021,7 +6084,7 @@ function bandGrab(f, x, w) {
   const highX = figureLogX(f.high, f.range) * w;
   const id = Math.abs(x - lowX) <= Math.abs(x - highX) ? f.movesLow : f.movesHigh;
   if (!id || f.driven?.[id]) return null;
-  return { at: (dx, dy, pointerY, height, pointerX, width) => ({ id, position: Math.min(1, Math.max(0, pointerX / Math.max(1, width))) }) };
+  return { ids: [id], at: (dx, dy, pointerY, height, pointerX, width) => ({ id, position: Math.min(1, Math.max(0, pointerX / Math.max(1, width))) }) };
 }
 
 /** Where a matrix cell sits: the operator rows and columns, plus the level column on the right. */
@@ -6056,7 +6119,7 @@ function matrixGrab(f, x, y, w, h) {
   if (!id || f.driven?.[id]) return null;
   // Which cell the hand is on, so the heading can name the connection it is changing and the
   // grid can light the two operators it runs between.
-  return { role: `${at.row}:${at.col}`, at: (dx, dy) => ({ id, position: Math.min(1, Math.max(0, from - dy * 2)) }) };
+  return { role: `${at.row}:${at.col}`, ids: [id], at: (dx, dy) => ({ id, position: Math.min(1, Math.max(0, from - dy * 2)) }) };
 }
 
 /**
@@ -6067,12 +6130,77 @@ function matrixGrab(f, x, y, w, h) {
  */
 function figureRefuses(f, x, y, w, h) {
   if (!Object.keys(f.driven ?? {}).length) return false;
-  const grabAt = (fig) => (fig.kind === 'adsr' ? adsrGrab(fig, x, y, w, h)
-    : fig.kind === 'eq' ? eqGrab(fig, x, y, w, h)
-      : fig.kind === 'band' ? bandGrab(fig, x, w)
-        : fig.kind === 'matrix' ? matrixGrab(fig, x, y, w, h)
-          : fieldGrab(fig));
-  return grabAt(f) === null && grabAt({ ...f, driven: {} }) !== null;
+  return figureGrabAt(f, x, y, w, h) === null && figureGrabAt({ ...f, driven: {} }, x, y, w, h) !== null;
+}
+
+/** What a press at (x, y) on a figure takes hold of, by the figure's kind - or null for nothing. */
+function figureGrabAt(f, x, y, w, h) {
+  return f.kind === 'adsr' ? adsrGrab(f, x, y, w, h)
+    : f.kind === 'eq' ? eqGrab(f, x, y, w, h)
+      : f.kind === 'band' ? bandGrab(f, x, w)
+        : f.kind === 'matrix' ? matrixGrab(f, x, y, w, h)
+          : fieldGrab(f);
+}
+
+/**
+ * The positions that put a figure's pressed-to-place pieces back where figure `was` had them, where
+ * figure `now` has them somewhere else: an equalizer's vertices (frequency and gain) and a region's
+ * edges, the two kinds a plain press moves. Empty when nothing moved.
+ */
+function figureRestore(was, now, pressed = null) {
+  if (!was || !now || was.kind !== now.kind) return [];
+  // The press's own answer may not be back yet - the figure is still the one from before it - and
+  // will land after: then whatever it may have moved is put back after it (the sends are in order).
+  const pending = !!pressed && now === was;
+  const out = [];
+  if (was.kind === 'eq') {
+    const { topDb, bottomDb } = was.range;
+    for (const band of was.bands ?? []) {
+      const at = now.bands?.find((b) => b.band === band.band);
+      const mayMove = pending && (pressed === true || pressed?.band === band.band);
+      if (!at || (!mayMove && at.hz === band.hz && at.gainDb === band.gainDb)) continue;
+      if (band.movesX && !was.driven?.[band.movesX]) out.push({ id: band.movesX, position: figureLogX(band.hz, was.range) });
+      if (band.movesY && !was.driven?.[band.movesY]) out.push({ id: band.movesY, position: Math.min(1, Math.max(0, (band.gainDb - bottomDb) / (topDb - bottomDb))) });
+    }
+  } else if (was.kind === 'band') {
+    if (was.movesLow && (pending || now.low !== was.low)) out.push({ id: was.movesLow, position: figureLogX(was.low, was.range) });
+    if (was.movesHigh && (pending || now.high !== was.high)) out.push({ id: was.movesHigh, position: figureLogX(was.high, was.range) });
+  }
+  return out;
+}
+
+/**
+ * Double-click on a picture types a value into the control under the pointer, as double-click on
+ * its knob does: the field opens over the picture's readout. A spot that is two controls at once
+ * (an x-y field, an equalizer's vertex, the decay point) takes the horizontal one; the other has
+ * its own knob or its own handle. `controls` are the panel's widgets for what the picture draws.
+ */
+function wireFigureTyping(canvas, entry, send, readout, controls, trackLabel) {
+  if (!controls || !Object.keys(controls).length) return;
+  const before = valueBeforeDouble(canvas, () => entry.figure());
+  canvas.addEventListener('dblclick', (e) => {
+    // A press on an equalizer's vertex or a region's edge puts it where the pointer is: the first
+    // press of this double-click is undone before the field opens.
+    const rect0 = canvas.getBoundingClientRect();
+    const pressedOn = figureGrabAt(entry.figure(), e.clientX - rect0.left, e.clientY - rect0.top, rect0.width, rect0.height);
+    const restore = figureRestore(before(), entry.figure(), pressedOn);
+    if (restore.length) send({ params: restore }, true);
+    const f = entry.figure();
+    const rect = canvas.getBoundingClientRect();
+    const grab = figureGrabAt(f, e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height);
+    const id = grab?.ids?.find((one) => controls[one]);
+    if (!id) return;
+    const spec = controls[id];
+    // Over the readout, where the picture prints its numbers; at the pointer for one that prints none.
+    const shown = readout.getBoundingClientRect();
+    const anchor = shown.width > 0 ? readout : { left: e.clientX - 36, top: e.clientY - 10, width: 72, height: 20 };
+    typeValue(anchor, {
+      text: typedStart(deviceParamTexts.get(id) ?? spec.text),
+      font: readout,
+      parse: (text) => deviceTyped(text, spec, trackLabel),
+      commit: (r) => send({ id, ...(r.position !== undefined ? { position: r.position } : { value: r.value }) }, true),
+    });
+  });
 }
 
 /**
@@ -6109,6 +6237,7 @@ function adsrGrab(f, x, y, w, h) {
     if (!stage) return null;
     return {
       role: stage.role,
+      ids: [stage.moves],
       at: (dx, dy) => ({ id: stage.moves, position: Math.min(1, Math.max(0, stage.position - dy)) }),
     };
   }
@@ -6124,6 +6253,7 @@ function adsrGrab(f, x, y, w, h) {
   // fieldGrab, and the same wobble that stuck a detune stuck a decay.
   let axis = movesX && movesY ? null : (movesX ? 'x' : 'y');
   return {
+    ids: [movesX, movesY].filter(Boolean),
     at: (dx, dy, pointerY, height) => {
       if (!axis) {
         if (Math.max(Math.abs(dx), Math.abs(dy)) < AXIS_LATCH) return null;
@@ -7672,6 +7802,7 @@ function showDevicePanel(trackLabel, slot, panel, { raise = true } = {}) {
   deviceLiveEls.clear();
   deviceWidgetEls.clear();
   deviceWidgetSpecs.clear();
+  deviceParamTexts.clear();
   // As wide as the device asks: two oscillators side by side want more than a rack of knobs.
   devicePanelEl.style.width = `${panel.width ?? 560}px`;
 
@@ -7901,6 +8032,7 @@ function deviceWidget(trackLabel, slot, widget, { bare = false } = {}) {
   const plain = !widget.modulatedBy && !widget.takes && widget.widget !== 'button';
   if (plain && setByCodeOnly(trackLabel, slot, widget)) widget = { ...widget, modulatedBy: 'code' };
   deviceWidgetSpecs.set(widget.id, widget);
+  if (widget.text != null) deviceParamTexts.set(widget.id, widget.text);
   const cell = document.createElement('div');
   cell.className = bare ? 'device-widget device-widget-bare' : 'device-widget';
   if (widget.modulatedBy) cell.classList.add('driven');
@@ -7977,14 +8109,18 @@ function deviceWidget(trackLabel, slot, widget, { bare = false } = {}) {
   // (see writeWindowParam), so its gesture is not filed with the host at all.
   let inFlight = false;
   let queued = null;
-  const send = (body, commit) => {
-    if (inFlight) { queued = [body, commit]; return; }
+  // `moved`: the value was set from somewhere other than the control's own gesture - typed into
+  // its field - so the control is moved to the answer as well as the readout.
+  const send = (body, commit, moved = false) => {
+    if (inFlight) { queued = [body, commit, moved]; return; }
     inFlight = true;
     const filed = commit && !windowWritesParam(trackLabel, slot, widget.id);
     api('POST', '/api/deviceParam', { trackId: trackLabel, slot, id: widget.id, commit: filed, ...body })
       .then((res) => {
         writeWindowParam(trackLabel, slot, res);
         if (Number.isFinite(res.value)) widget = { ...widget, value: res.value, position: res.position ?? widget.position };
+        if (moved) setPosition(res.position, res.value, res.text);
+        if (res.text != null) deviceParamTexts.set(widget.id, res.text);
         showValue(res.text);
         // A knob and a figure can be two views of one parameter - the filter's cutoff is both -
         // so turning the knob redraws the picture.
@@ -7997,12 +8133,19 @@ function deviceWidget(trackLabel, slot, widget, { bare = false } = {}) {
       .catch((e) => logLine(e.message ?? String(e), true))
       .finally(() => {
         inFlight = false;
-        if (queued) { const [b, c] = queued; queued = null; send(b, c); }
+        if (queued) { const [b, c, m] = queued; queued = null; send(b, c, m); }
       });
   };
 
   // What moves this control when something else changes it. Filled in per widget kind below.
   let setPosition = () => {};
+
+  /** Double-click: a value typed over the readout, set as the end of a gesture is. */
+  const typeIn = (anchor) => typeValue(anchor, {
+    text: typedStart(anchor.textContent),
+    parse: (text) => deviceTyped(text, widget, trackLabel),
+    commit: (r) => send(r.position !== undefined ? { position: r.position } : { value: r.value }, true, true),
+  });
 
   if (isList) {
     // On a figure's heading there is no name above it, so the name goes with what it reads.
@@ -8140,6 +8283,10 @@ function deviceWidget(trackLabel, slot, widget, { bare = false } = {}) {
     const box = deviceNumber(widget, {
       onDrag: (value, paint) => { paint(); send({ value }, false); },
       onCommit: (value, paint) => { paint(); send({ value }, true); },
+      parse: (text) => {
+        const r = deviceTyped(text, widget, trackLabel);
+        return r && Number.isFinite(r.value) ? r.value : null;
+      },
       register: (fn) => { setPosition = (_position, value, text) => fn(value, text); },
     });
     // The box prints its own value, so the answer lands there rather than on a second line.
@@ -8183,10 +8330,12 @@ function deviceWidget(trackLabel, slot, widget, { bare = false } = {}) {
       onDrag: (position) => send({ position }, false),
       onCommit: (position) => send({ position }, true),
       register: (fn) => { setPosition = fn; },
+      onType: () => typeIn(valueEl),
     }));
   }
 
   deviceWidgetEls.set(widget.id, (res) => {
+    if (res.text != null) deviceParamTexts.set(widget.id, res.text);
     setPosition(res.position, res.value, res.text);
     showValue(res.text);
   });
@@ -12108,25 +12257,84 @@ function initGrooveCanvas() {
   grooveCanvas.addEventListener('pointerup', endDrag);
   grooveCanvas.addEventListener('pointercancel', endDrag);
 
-  // Double-click a slot: back to doing nothing. The gesture every other value control in the app
-  // uses for "back to the resting value".
-  grooveCanvas.addEventListener('dblclick', (e) => {
-    if (!grooveState) return;
+  // Alt-click a slot: back to doing nothing - the reset every value control in the app takes. A
+  // selected run alt-clicked goes back to resting all together, which is what "back to the
+  // resting value" means when a run is what you are holding. Double-click types a value into the
+  // slot (or into every slot of the run) instead.
+  const grooveSlotUnder = (e) => {
+    if (!grooveState) return null;
     const m = grooveMetrics();
     const { px, py } = pointAt(e);
     const lane = grooveLaneAt(py, m);
-    if (!lane) return;
-    // A selected run double-clicked goes back to resting all together, which is what "back to the
-    // resting value" means when a run is what you are holding.
+    if (!lane) return null;
+    const n = grooveState.time.length;
+    const slot = grooveSlotFromPx(px, m, n);
     const span = grooveSelSpan();
-    const slot = grooveSlotFromPx(px, m, grooveState.time.length);
-    if (span && span.lane === lane && slot >= span.a && slot < span.b) {
+    const run = span && span.lane === lane && slot >= span.a && slot < span.b ? span : null;
+    return { m, px, lane, slot, run };
+  };
+  onAltClick(grooveCanvas, (e) => {
+    const at = grooveSlotUnder(e);
+    if (!at) return;
+    if (at.run) {
       grooveResetSel();
       return;
     }
-    grooveSetSlot(lane, slot, grooveNeutral(lane));
+    grooveSetSlot(at.lane, at.slot, grooveNeutral(at.lane));
     drawGroove();
     writeGrooveCall();
+  });
+  // The pencil's press draws the slot it lands on, and the select tool's press selects it - so the
+  // first press of the double-click that types a value is undone before the field opens.
+  const grooveBefore = valueBeforeDouble(grooveCanvas, () => (grooveState
+    ? { time: [...grooveState.time], vel: grooveState.vel ? [...grooveState.vel] : null, sel: grooveSel && { ...grooveSel } }
+    : null));
+  grooveCanvas.addEventListener('dblclick', (e) => {
+    const was = grooveBefore();
+    if (was && grooveState && was.time.length === grooveState.time.length) {
+      const moved = was.time.some((v, k) => v !== grooveState.time[k])
+        || (was.vel ?? []).some((v, k) => v !== grooveState.vel?.[k]) || !!was.vel !== !!grooveState.vel;
+      grooveSel = was.sel;
+      if (moved) {
+        grooveState.time = was.time;
+        grooveState.vel = was.vel;
+        writeGrooveCall();
+      }
+      drawGroove();
+    }
+    const at = grooveSlotUnder(e);
+    if (!at) return;
+    const { m, lane, slot, run } = at;
+    // Over the slot the pointer is on, the height of a line of the canvas's text.
+    const rect = grooveCanvas.getBoundingClientRect();
+    const sx = rect.width / (grooveCanvas._cssW ?? grooveCanvas.width);
+    const sy = rect.height / (grooveCanvas._cssH ?? grooveCanvas.height);
+    const span = grooveSlotSpans(grooveState.time.length, m).find((sp) => sp.k === slot && at.px >= sp.x0 && at.px < sp.x1)
+      ?? { x0: at.px - 12, x1: at.px + 12 };
+    const laneBox = lane === 'time' ? m.time : m.vel;
+    const box = {
+      left: rect.left + span.x0 * sx,
+      width: (span.x1 - span.x0) * sx,
+      top: rect.top + (laneBox.top + laneBox.height / 2) * sy - 10,
+      height: 20,
+    };
+    const { lo, hi } = grooveRange(lane);
+    typeValue(box, {
+      text: String(grooveRow(lane)[slot] ?? grooveNeutral(lane)),
+      font: grooveDepthBox,
+      parse: (text) => {
+        const r = unitsMod?.typedValue?.(text, { min: lo, max: hi }) ?? null;
+        return r && Number.isFinite(r.value) ? r.value : null;
+      },
+      commit: (v) => {
+        if (!grooveState) return;
+        const value = grooveQuantize(v);
+        if (run) for (let k = run.a; k < run.b; k++) grooveSetSlot(lane, k, value);
+        else grooveSetSlot(lane, slot, value);
+        drawGroove();
+        writeGrooveCall();
+      },
+    });
   });
 
   // A dropped audio file is a feel to read (see grooveExtractFrom). `link` rather than `copy` for
@@ -12263,7 +12471,7 @@ function initGroovePanel() {
     min: 0,
     max: GROOVE_MAX_DEPTH,
     step: 0.01,
-    home: 1, // as drawn - what a double-click goes back to
+    home: 1, // as drawn - what an alt-click goes back to
     fmt: (v) => v.toFixed(2),
     onInput: () => {
       if (!grooveState) return;
@@ -14513,8 +14721,8 @@ function prFramePitch() {
  * A box slider: a control that READS as a value box and WORKS as a slider. Drag it sideways
  * and a fill sweeps behind the number, so the amount is legible at a glance without a track and a
  * handle eating a whole row of a 92px column. The drag is relative (it picks up from where the
- * value already was, rather than jumping to wherever the box was grabbed), shift makes it fine, and
- * double-click puts it back to `home`.
+ * value already was, rather than jumping to wherever the box was grabbed), shift makes it fine,
+ * double-click types a value and alt-click puts it back to `home`.
  *
  * `center: true` grows the fill from the value's zero instead of from the left edge, which is what a
  * bipolar control needs - on swing, which side of straight you are on is half the reading.
@@ -14587,7 +14795,18 @@ function prMakeBoxSlider(el, { min, max, step, home = 0, center = false, fmt, on
     el.addEventListener('pointercancel', onUp);
   });
 
-  el.addEventListener('dblclick', () => { if (apply(home)) onCommit?.(value); });
+  // Double-click types a value over the number; alt-click puts it back to `home`.
+  el.addEventListener('dblclick', () => {
+    typeValue(label, {
+      text: typedStart(label.textContent),
+      parse: (text) => {
+        const r = unitsMod?.typedValue?.(text, { min, max }) ?? null;
+        return r && Number.isFinite(r.value) ? r.value : null;
+      },
+      commit: (v) => { if (apply(v)) onCommit?.(value); },
+    });
+  });
+  onAltClick(el, () => { if (apply(home)) onCommit?.(value); });
 
   el.addEventListener('keydown', (e) => {
     const dir = e.key === 'ArrowRight' || e.key === 'ArrowUp' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowDown' ? -1 : 0;
@@ -14629,8 +14848,8 @@ function prSyncGridLenInputs() {
   if (asDepth) prSwingSlider?.setRange(0, 2, false, 1);
   else prSwingSlider?.setRange(-0.5, 0.5, true, 0);
   prSwingBox.title = asDepth
-    ? 'how much of the groove to apply - 1 is as drawn, 0 off; drag sideways, double-click for as drawn'
-    : 'how far offbeats are delayed, as a fraction of one sw-grid step - drag sideways (shift for fine), double-click for straight';
+    ? `how much of the groove to apply - 1 is as drawn, 0 off; drag sideways, double-click to type, ${ALT_CLICK} for as drawn`
+    : `how far offbeats are delayed, as a fraction of one sw-grid step - drag sideways (shift for fine), double-click to type, ${ALT_CLICK} for straight`;
   prSwingSlider?.set(prState.swing ?? 0);
   // The division swing acts on. The blank first option is "whatever the roll's grid is", which is
   // the default and what most rolls want - a stated resolution, swung.
@@ -16907,7 +17126,7 @@ let prHarmonySeed = Date.now() % 100000; // the seeded transforms' dice: one rol
  *           picks it; min/max/step are for the numeric types. A param's optional onChange(values, rows) runs when its value is
  *           picked or typed (not on hover), for cross-param bookkeeping - hiding rows, resizing
  *           another param's range. A param's optional `title` becomes its row's tooltip, and a
- *           numeric param's optional `reset` value snaps back on double-click, and its optional
+ *           numeric param's optional `reset` value snaps back on alt-click, and its optional
  *           `fmt(value)` renders the readout (units, say).
  *   make    (values, seed) -> the spec prHarmonyApply takes (a targets -> notes function)
  */
@@ -17015,7 +17234,26 @@ function prOpenHarmonyParams(at, { title, params, make, reroll = false }) {
         syncReroll();
         preview();
       });
-      if (p.reset != null) input.addEventListener('dblclick', () => { input.value = p.reset; input.dispatchEvent(new Event('input')); });
+      // Double-click types a value over the readout; alt-click puts back a param's `reset`.
+      const setTo = (v) => { input.value = v; input.dispatchEvent(new Event('input')); };
+      if (input.type === 'range') {
+        const before = valueBeforeDouble(input, () => Number(input.value));
+        input.addEventListener('dblclick', () => {
+          const was = before();
+          if (was != null && was !== Number(input.value)) setTo(was); // the first press's jump, undone
+          typeValue(readout, {
+            text: typedStart(readout.textContent),
+            parse: (text) => {
+              // The readout's own unit ("oct"), where its format prints one, can be typed with the number.
+              const unit = String(fmt(p.min)).replace(/^[-+\d.\s]+/, '').trim() || null;
+              const r = unitsMod?.typedValue?.(text, { min: p.min, max: p.max, step, unit }) ?? null;
+              return r && Number.isFinite(r.value) ? r.value : null;
+            },
+            commit: setTo,
+          });
+        });
+      }
+      if (p.reset != null) onAltClick(input, () => setTo(p.reset));
       row.appendChild(input);
       row.appendChild(readout);
       show();
@@ -17156,7 +17394,7 @@ function prHarmonyTransformItems(items, targets, scale, at) {
             prApplyPreset(v, rows, { ...p, offset: 0 });
           } },
         { key: 'range', label: 'range', title: "the walk's room in octaves, centered on the selection's middle", type: 'range', min: 0.25, max: 3, step: 0.25, value: Math.min(3, Math.max(1, Math.round((degSpan / size) * 4) / 4)), fmt: (x) => `${x.toFixed(2)} oct` },
-        { key: 'offset', label: 'offset', title: 'the whole window up or down, in scale steps - double-click for 0', type: 'range', min: -14, max: 14, step: 1, value: 0, reset: 0 },
+        { key: 'offset', label: 'offset', title: `the whole window up or down, in scale steps - ${ALT_CLICK} for 0`, type: 'range', min: -14, max: 14, step: 1, value: 0, reset: 0 },
         { key: 'shape', label: 'same shape', title: "how faithfully the new line follows the original's ups and downs", type: 'range', min: 0, max: 1, step: 0.02, value: 0, onChange: unpreset },
         { key: 'keep', label: 'same notes', title: 'the share of notes kept exactly as they were', type: 'range', min: 0, max: 1, step: 0.02, value: 0, onChange: unpreset },
       ],
@@ -19637,7 +19875,7 @@ function initPianorollEditor() {
     min: 0,
     max: 2,
     step: 0.01,
-    home: 1, // as drawn - what a double-click goes back to
+    home: 1, // as drawn - what an alt-click goes back to
     fmt: (v) => v.toFixed(2),
     onInput: () => {
       if (!prState?.groove) return;
@@ -21600,7 +21838,12 @@ const MIXER_KNOBS = [
     posOf: (v) => (v <= 1 ? v * 0.5 : 0.5 + (v - 1) / 6),
     valueAt: (p) => (p <= 0.5 ? p * 2 : 1 + (p - 0.5) * 6),
     format: (v) => `${Math.round(v * 100)}%`,
-    title: 'width — 0 mono, 100% untouched, up to 400%; drag, double-click to reset. Writes .width(x)',
+    // Typed as it reads, in percent ("150" or "150%").
+    parse: (text) => {
+      const r = unitsMod?.typedValue?.(text, { unit: '%', min: 0, max: 400 }) ?? null;
+      return r ? r.value / 100 : null;
+    },
+    title: `width — 0 mono, 100% untouched, up to 400%; drag, double-click to type, ${ALT_CLICK} to reset. Writes .width(x)`,
     patternedTitle: 'width is patterned in the code - grabbing the knob writes a .width(x) that takes over',
   },
   {
@@ -21609,7 +21852,8 @@ const MIXER_KNOBS = [
     posOf: (v) => (v + 1) / 2,
     valueAt: (p) => p * 2 - 1,
     format: (v) => mixerFmtPan(v),
-    title: 'pan — drag, double-click to center. Writes .pan(x)',
+    parse: (text) => mixerTypedPan(text),
+    title: `pan — drag, double-click to type (L30, R20, C), ${ALT_CLICK} to center. Writes .pan(x)`,
     patternedTitle: 'pan is patterned in the code - grabbing the knob writes a .pan(x) that takes over',
   },
 ];
@@ -21625,6 +21869,30 @@ function updateMixerBassBtn(strip) {
       + 'Click to switch off, drag left/right for the cutoff. Writes .bassmono(hz)'
     : 'bass mono — collapse the low end to mono, keeping the width above the cutoff. '
       + 'Click to switch on, drag left/right for the cutoff. Writes .bassmono(hz)';
+}
+
+/**
+ * A pan typed as it reads - "L30", "R20", "C" - or as a number in the same hundredths (-30 is
+ * L30), as the -1..1 the code writes; null for anything else.
+ */
+function mixerTypedPan(text) {
+  const t = String(text ?? '').trim().toUpperCase();
+  if (t === 'C') return 0;
+  const side = /^([LR])\s*(\d+(?:\.\d*)?)$/.exec(t);
+  const r = side ? { value: Number(side[2]) * (side[1] === 'L' ? -1 : 1) } : unitsMod?.typedValue?.(t, { min: -100, max: 100 });
+  return r && Number.isFinite(r.value) ? Math.min(100, Math.max(-100, r.value)) / 100 : null;
+}
+
+/**
+ * A channel level typed in dB ("-6", "-6db", "+3"), or "-∞" / "-inf" for silence, as the gain
+ * the fader writes - up to the top of the fader's travel; null for anything else.
+ */
+function mixerTypedGain(text) {
+  const t = String(text ?? '').replace(/\s*db$/i, '').trim().toLowerCase();
+  if (t === '-∞' || t === '-inf' || t === '-infinity') return 0;
+  const top = 20 * Math.log10(mixerFaderToGain(1));
+  const r = unitsMod?.typedValue?.(text, { unit: 'dB', min: -Infinity, max: top }) ?? null;
+  return r && Number.isFinite(r.value) ? Math.pow(10, r.value / 20) : null;
 }
 
 function mixerFmtPan(pan) {
@@ -22073,13 +22341,28 @@ function buildMixerStrip(label, desk = mixerState) {
   fader.addEventListener('blur', () => {
     if (!mixerFocusFromPointer && mixerFocus === label) mixerFocus = null;
   });
-  // Double-click back to unity, matching the pan knob's reset gesture.
+  // Double-click types a level in dB over the readout; alt-click goes back to unity, as the
+  // knobs under it go back to theirs.
+  const setGain = (gain) => {
+    strip.gain = gain;
+    fader.value = Math.round(mixerGainToFader(gain) * 1000);
+    dbLabel.textContent = mixerFmtDb(gain);
+    queueMixerWrite(strip, 'postgain', gain);
+  };
+  // A range input jumps to where it is pressed, so the first press of a double-click may have moved
+  // the level: it goes back to where it was before the field opens on it.
+  const gainBefore = valueBeforeDouble(fader, () => strip.gain);
   fader.addEventListener('dblclick', () => {
-    strip.gain = 1;
-    fader.value = Math.round(mixerGainToFader(1) * 1000);
-    dbLabel.textContent = mixerFmtDb(1);
-    queueMixerWrite(strip, 'postgain', 1);
+    if (strip.gone) return;
+    const was = gainBefore();
+    if (was != null && was !== strip.gain) setGain(was);
+    typeValue(dbLabel, {
+      text: typedStart(dbLabel.textContent),
+      parse: mixerTypedGain,
+      commit: setGain,
+    });
   });
+  onAltClick(fader, () => { if (!strip.gone) setGain(1); });
 
   // Bass mono: click toggles it, drag left/right sets the cutoff (and switches it on if it was
   // off, since dragging a frequency you can't hear yet is never what you meant). One control
@@ -22144,9 +22427,16 @@ function buildMixerStrip(label, desk = mixerState) {
     const end = () => { knob.drag = null; };
     canvas.addEventListener('pointerup', end);
     canvas.addEventListener('pointercancel', end);
+    // Double-click types the value over its readout, as it reads; alt-click puts it back.
     canvas.addEventListener('dblclick', () => {
-      if (!strip.gone) set(spec.def);
+      if (strip.gone) return;
+      typeValue(valueEl, {
+        text: typedStart(valueEl.textContent),
+        parse: spec.parse,
+        commit: (v) => { if (!strip.gone) { knob.value = v; set(v); } },
+      });
     });
+    onAltClick(canvas, () => { if (!strip.gone) set(spec.def); });
   }
 
   return strip;
@@ -22211,7 +22501,7 @@ function mixerHoldable(label, name, deck = 'a') {
 }
 
 // Arms a hold for the control a pointer just grabbed. Nothing is posted yet: a click that never
-// moves (and the two of a double-click reset) should write no code and evaluate nothing, so the
+// moves (and the two of a double-click) should write no code and evaluate nothing, so the
 // hold only goes live on the first value the drag produces.
 function armMixerHold(strip, name) {
   // A second pointer arriving mid-drag (touch, mostly): finish the first gesture properly rather
@@ -23731,7 +24021,8 @@ async function initMacros() {
   for (const m of macros) macroBank.appendChild(macroKnob(m));
 }
 
-// One knob: vertical drag turns it (shift = fine), scroll nudges it, double-click resets to 0.
+// One knob: vertical drag turns it (shift = fine), scroll nudges it, double-click types a value
+// (0 to 1), alt-click resets to 0.
 // Double-clicking the name opens an inline rename (empty = back to "Macro N").
 function macroKnob(m) {
   const root = document.createElement('div');
@@ -23754,7 +24045,7 @@ function macroKnob(m) {
 
   const paint = () => {
     knob.style.setProperty('--v', value);
-    knob.title = `${name} = ${value.toFixed(2)}  ·  macro${m.index} in code  ·  double-click resets`;
+    knob.title = `${name} = ${value.toFixed(2)}  ·  macro${m.index} in code  ·  double-click to type, ${ALT_CLICK} resets`;
     nameEl.textContent = name;
   };
   paint();
@@ -23806,7 +24097,18 @@ function macroKnob(m) {
     knob.addEventListener('pointercancel', onUp);
   });
 
-  knob.addEventListener('dblclick', () => setValue(0));
+  knob.addEventListener('dblclick', () => {
+    typeValue(knob, {
+      text: value.toFixed(2),
+      font: nameEl,
+      parse: (text) => {
+        const r = unitsMod?.typedValue?.(text, { min: 0, max: 1 }) ?? null;
+        return r && Number.isFinite(r.value) ? r.value : null;
+      },
+      commit: setValue,
+    });
+  });
+  onAltClick(knob, () => setValue(0));
 
   knob.addEventListener(
     'wheel',
@@ -30341,12 +30643,30 @@ function characterKnobCell(knob) {
   } else {
     const show = (v) => { readout.textContent = readoutPad(characterText(knob, v), widest); };
     show(value);
+    let moveKnob = () => {};
     control = deviceKnob({ position: characterPosition(knob, value), defaultPosition: off }, {
       onDrag: (pos) => { const v = characterValueAt(knob, pos); show(v); characterPreview({ [knob.key]: v }); },
       onCommit: (pos) => { const v = characterValueAt(knob, pos); show(v); characterCommit({ [knob.key]: v }); },
       register: (fn) => {
+        moveKnob = fn;
         st.setters[knob.key] = (v) => { fn(characterPosition(knob, v)); show(v); };
       },
+      // Typed in its own units ("off" is the value that does nothing, as the readout says it).
+      onType: () => typeValue(readout, {
+        text: typedStart(readout.textContent),
+        parse: (text) => {
+          if (text.trim().toLowerCase() === 'off') return knob.off;
+          const r = unitsMod?.typedValue?.(text, knob) ?? null;
+          return r && Number.isFinite(r.value) ? r.value : null;
+        },
+        commit: (v) => {
+          const k = Math.pow(10, knob.decimals);
+          const set = Math.round(v * k) / k;
+          moveKnob(characterPosition(knob, set));
+          show(set);
+          characterCommit({ [knob.key]: set });
+        },
+      }),
     });
   }
   cell.append(name, control, readout);
@@ -30927,7 +31247,7 @@ function initColorPanel() {
 // fades whatever audio follows.
 //
 // Everything is read off the code and written back to it as plain numeric controls (samplerctl.mjs):
-// a drag writes when you let go, a double-click resets a handle to its default, and ⌘Z is the
+// a drag writes when you let go, an alt-click resets a handle to its default, and ⌘Z is the
 // buffer's undo. A control the chain sets with a pattern is drawn hollow and does not move - the
 // panel would be writing a number nothing plays.
 //
@@ -31614,8 +31934,8 @@ function initEnvelopePanel() {
   envCanvas.addEventListener('pointerup', endDrag);
   envCanvas.addEventListener('pointercancel', endDrag);
 
-  // Double-click a handle to put its controls back to what an unset chain plays.
-  envCanvas.addEventListener('dblclick', (e) => {
+  // Alt-click a handle to put its controls back to what an unset chain plays.
+  onAltClick(envCanvas, (e) => {
     if (!envState?.peaks) return;
     const { x, y } = local(e);
     const handle = envHandleAt(x, y);
@@ -31623,6 +31943,32 @@ function initEnvelopePanel() {
     const values = {};
     for (const name of handle.keys) values[name] = samplerctlMod.SAMPLER_CTL_DEFAULTS[name];
     envWrite(values);
+  });
+
+  // Double-click a handle to type its value over the readout: a time as the readout says it (a
+  // bare number in the unit it is printed in now, or "250ms", "1.5s"), a level or a place in the
+  // file as a number from 0 to 1. The decay point types its decay; the sustain has its own line.
+  envCanvas.addEventListener('dblclick', (e) => {
+    if (!envState?.peaks) return;
+    const { x, y } = local(e);
+    const handle = envHandleAt(x, y);
+    const key = handle?.keys.find((name) => !envState.ctl[name]?.patterned);
+    if (!key) return;
+    const v = envValues();
+    const time = key === 'attack' || key === 'decay' || key === 'release';
+    const text = time ? envTimeText(v[key]) : Number(v[key]).toFixed(key === 'sustain' ? 2 : 3);
+    const lo = key === 'end' ? v.begin + 1e-4 : 0;
+    const hi = key === 'begin' ? v.end - 1e-4 : time ? Infinity : 1;
+    typeValue(envReadout, {
+      text: typedStart(text),
+      parse: (typed) => {
+        const unit = time ? (v[key] < 1 ? 'ms' : 's') : null;
+        const r = unitsMod?.typedValue?.(typed, { unit, min: time ? lo / (unit === 'ms' ? 0.001 : 1) : lo, max: hi }) ?? null;
+        if (!r || !Number.isFinite(r.value)) return null;
+        return unit === 'ms' ? r.value / 1000 : r.value;
+      },
+      commit: (value) => envWrite({ [key]: Math.min(hi, Math.max(lo, value)) }),
+    });
   });
 
   envCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -34591,7 +34937,7 @@ function deckHeadRender(state) {
       fader.classList.toggle('locked', !!dt.locked);
       fader.title = dt.locked
         ? `deck ${U} is following - the other deck leads the tempo; this fader takes over when that deck stops`
-        : `deck ${U} tempo - down speeds it up, up slows it down, over the range below; double-click resets`;
+        : `deck ${U} tempo - down speeds it up, up slows it down, over the range below; double-click to type a percentage, ${ALT_CLICK} resets`;
       document.getElementById(`mixTempoRange${U}`).textContent = dt.range === 100 ? 'wide' : `±${dt.range}`;
       // The tempo it works out to. A song deck's is its own playing tempo; a livecode deck's IS
       // the shared clock, which is what its patterns run at - so a pattern deck finally has a
@@ -36358,14 +36704,14 @@ const mixDeckCtl = (deck, ctl) => document.getElementById(
 // Real rotary knobs (drag up/down), stacked vertically like a mixer's channel strip, one column
 // per deck mirrored around the center. Each knob element carries a `value` property and fires
 // 'input', exactly like the range inputs it replaced - so the post throttle, the refresh sync,
-// dblclick-reset and MIDI-learn all keep working against the same ids (mixTrimA, mixDjfB, ...).
+// typing, the alt-click reset and MIDI-learn all keep working against the same ids (mixTrimA, mixDjfB, ...).
 const MIX_KNOB_DEFS = [
   // Hardware-desk order, top to bottom: trim, then the EQ high-first, then the filter.
-  ['trim', 'trim', 0, 2, 'trim (deck-wide input gain) - drag up/down; double-click resets'],
-  ['eqhi', 'high', 0, 2, 'high (0 is a true kill) - drag up/down; double-click resets'],
-  ['eqmid', 'mid', 0, 2, 'mid (0 is a true kill) - drag up/down; double-click resets'],
-  ['eqlo', 'low', 0, 2, 'low (0 is a true kill) - drag up/down; double-click resets'],
-  ['djf', 'filter', -1, 1, 'one-knob filter: left sweeps a low-pass down, right a high-pass up; double-click resets'],
+  ['trim', 'trim', 0, 2, `trim (deck-wide input gain) - drag up/down; double-click to type, ${ALT_CLICK} resets`],
+  ['eqhi', 'high', 0, 2, `high (0 is a true kill) - drag up/down; double-click to type, ${ALT_CLICK} resets`],
+  ['eqmid', 'mid', 0, 2, `mid (0 is a true kill) - drag up/down; double-click to type, ${ALT_CLICK} resets`],
+  ['eqlo', 'low', 0, 2, `low (0 is a true kill) - drag up/down; double-click to type, ${ALT_CLICK} resets`],
+  ['djf', 'filter', -1, 1, `one-knob filter: left sweeps a low-pass down, right a high-pass up; double-click to type, ${ALT_CLICK} resets`],
   // Resonance is the filter's own control, not a function of how far the filter is swept: how
   // deep the sweep goes and how much it whistles are separate decisions, and the loudest peak
   // should not be forced on you at the end of the throw. Bottom of the range is a plain sweep.
@@ -36373,8 +36719,34 @@ const MIX_KNOB_DEFS = [
   // It rides BESIDE the filter rather than under it (the trailing flag): they are one filter,
   // and the knob column is already what sets the whole strip's height - a sixth row would take
   // that out of the editor for every DJ session, where the row has width to spare.
-  ['djres', 'res', 0, 1, "the filter's resonance - up for the whistle, off for a plain sweep; double-click resets", true],
+  ['djres', 'res', 0, 1, `the filter's resonance - up for the whistle, off for a plain sweep; double-click to type, ${ALT_CLICK} resets`, true],
 ];
+
+/**
+ * The desk's double-click: a value typed over control `el` (it has no readout of its own), as the
+ * control's own number from `min` to `max`; `set(v)` sets it. Not while MIDI learn has the clicks.
+ */
+function mixTypeIn(el, min, max, set) {
+  const before = valueBeforeDouble(el, () => Number(el.value));
+  el.addEventListener('dblclick', () => {
+    if (mixLearnArmed) return;
+    const was = before();
+    if (was != null && was !== Number(el.value)) set(was); // the first press's jump, undone
+    typeValue(el, {
+      text: Number(el.value).toFixed(2),
+      parse: (text) => {
+        const r = unitsMod?.typedValue?.(text, { min, max }) ?? null;
+        return r && Number.isFinite(r.value) ? r.value : null;
+      },
+      commit: set,
+    });
+  });
+}
+
+/** The desk's alt-click: control `el` back to where it rests. Not while MIDI learn has the clicks. */
+function mixAltReset(el, reset) {
+  onAltClick(el, reset, () => !mixLearnArmed);
+}
 
 function mixMakeKnob(id, min, max, neutral, title) {
   const knob = document.createElement('div');
@@ -36539,7 +36911,7 @@ const mixMeterDraw = {
 for (const deck of ['a', 'b']) {
   const faderCol = document.getElementById(deck === 'a' ? 'mixDfaderColA' : 'mixDfaderColB');
   const fader = mixMakeFader(`mixFader${deck.toUpperCase()}`,
-    `deck ${deck.toUpperCase()} channel fader (with the crossfader on top) - double-click resets`);
+    `deck ${deck.toUpperCase()} channel fader (with the crossfader on top) - double-click to type, ${ALT_CLICK} resets`);
   const flab = document.createElement('span');
   flab.textContent = 'fader';
   faderCol.append(fader, flab);
@@ -36855,7 +37227,7 @@ for (const deck of ['a', 'b']) {
   const U = deck.toUpperCase();
   const col = document.getElementById(`mixTempoCol${U}`);
   const fader = mixMakeFader(`mixTempo${U}`,
-    `deck ${U} tempo - down speeds it up, up slows it down, over the range below; double-click resets`,
+    `deck ${U} tempo - down speeds it up, up slows it down, over the range below; double-click to type a percentage, ${ALT_CLICK} resets`,
     0.5, 'mix-tempo-fader');
   const rangeBtn = document.createElement('button');
   rangeBtn.className = 'small mix-tempo-range';
@@ -36884,7 +37256,29 @@ for (const deck of ['a', 'b']) {
     }, 50);
   };
   fader.addEventListener('input', () => postFrac(tempoFracOf(fader.value)));
+  // Typed as the readout under it says it: a percentage (+ faster), within the range it is on.
+  const tempoBefore = valueBeforeDouble(fader, () => Number(fader.value));
   fader.addEventListener('dblclick', () => {
+    if (mixLearnArmed) return;
+    const was = tempoBefore();
+    if (was != null && was !== Number(fader.value)) {
+      fader.value = was; // the first press's jump, undone
+      postFrac(tempoFracOf(was));
+    }
+    const range = deckTempoNow[deck].range;
+    typeValue(pct, {
+      text: typedStart(pct.textContent),
+      parse: (text) => {
+        const r = unitsMod?.typedValue?.(text, { unit: '%', min: -range, max: range }) ?? null;
+        return r && Number.isFinite(r.value) ? r.value / range : null;
+      },
+      commit: (frac) => {
+        fader.value = tempoValOf(frac);
+        postFrac(frac);
+      },
+    });
+  });
+  mixAltReset(fader, () => {
     fader.value = 0.5;
     postFrac(0);
   });
@@ -37099,7 +37493,7 @@ const MIX_FX_NEW = '\u0000new'; // the picker's "write a new one" row - can't co
 let mixFxNow = { chain: null, on: false, held: false, knob: 0, assign: 'ab', chains: [] };
 
 const mixFxKnob = mixMakeKnob('mixFxKnob', 0, 1, 0,
-  'the FX knob - the chain\'s fx1: its dry/wet, and whatever else the chain aims it at; drag up/down, double-click closes it');
+  `the FX knob - the chain's fx1: its dry/wet, and whatever else the chain aims it at; drag up/down, double-click to type, ${ALT_CLICK} closes it`);
 document.getElementById('mixFxKnobWrap').appendChild(mixFxKnob);
 
 function mixFxPost(body, said) {
@@ -37116,7 +37510,11 @@ mixFxKnob.addEventListener('input', () => {
     mixFxPost({ knob: Number(mixFxKnob.value) });
   }, 50);
 });
-mixFxKnob.addEventListener('dblclick', () => {
+mixTypeIn(mixFxKnob, 0, 1, (v) => {
+  mixFxKnob.value = v;
+  mixFxPost({ knob: Number(mixFxKnob.value) });
+});
+mixAltReset(mixFxKnob, () => {
   mixFxKnob.value = 0; // closed: with the default dry/wet, the deck untouched
   mixFxPost({ knob: 0 });
 });
@@ -37184,9 +37582,9 @@ mixLearnAttach(mixFxKnob, 'fxknob');
 // they are not shown.
 const phonesKnobs = {
   level: mixMakeKnob('phonesLevel', 0, 1, 1,
-    'headphone level - drag up/down, double-click for full'),
+    `headphone level - drag up/down, double-click to type, ${ALT_CLICK} for full`),
   mix: mixMakeKnob('phonesMix', 0, 1, 0,
-    'headphone mix - left hears only what is cued, right only the main mix, both in between; double-click for cue only'),
+    `headphone mix - left hears only what is cued, right only the main mix, both in between; double-click to type, ${ALT_CLICK} for cue only`),
 };
 function phonesPost(body) {
   api('POST', '/api/mix/headphones', body).then(phonesRender).catch((e) => logLine(e.message ?? String(e), true));
@@ -37207,7 +37605,11 @@ for (const [key, label] of [['level', 'phones'], ['mix', 'cue / main']]) {
       phonesPost({ [key]: Number(knob.value) });
     }, 50);
   });
-  knob.addEventListener('dblclick', () => {
+  mixTypeIn(knob, 0, 1, (v) => {
+    knob.value = v;
+    phonesPost({ [key]: Number(knob.value) });
+  });
+  mixAltReset(knob, () => {
     knob.value = key === 'level' ? 1 : 0;
     phonesPost({ [key]: Number(knob.value) });
   });
@@ -37559,12 +37961,14 @@ function mixTrackRow(t, soloed, { depth = 0, group = false, carets = false } = {
     input.step = 0.01;
     input.value = t.controls[ctl] ?? MIX_NEUTRAL[ctl];
     input.className = `dj-fader mix-ctl mix-${ctl}`;
-    input.title = `${title} - double-click resets`;
+    input.title = `${title} - double-click to type, ${ALT_CLICK} resets`;
     input.addEventListener('input', () => mixPost(`${t.key}|${ctl}`, { key: t.key, name: ctl, value: Number(input.value) }));
-    input.addEventListener('dblclick', () => {
-      input.value = MIX_NEUTRAL[ctl];
-      mixPost(`${t.key}|${ctl}`, { key: t.key, name: ctl, value: MIX_NEUTRAL[ctl] });
-    });
+    const setTo = (v) => {
+      input.value = v;
+      mixPost(`${t.key}|${ctl}`, { key: t.key, name: ctl, value: Number(input.value) });
+    };
+    mixTypeIn(input, min, max, setTo);
+    mixAltReset(input, () => setTo(MIX_NEUTRAL[ctl]));
     row.appendChild(input);
   }
   return row;
@@ -37780,8 +38184,12 @@ for (const deck of ['a', 'b']) {
 }
 
 document.getElementById('crossfader').addEventListener('input', sendCrossfader);
-document.getElementById('crossfader').addEventListener('dblclick', (e) => {
-  e.target.value = 0; // home: the center detent, where the desk also opens
+mixTypeIn(document.getElementById('crossfader'), -1, 1, (v) => {
+  document.getElementById('crossfader').value = v;
+  sendCrossfader();
+});
+mixAltReset(document.getElementById('crossfader'), () => {
+  document.getElementById('crossfader').value = 0; // home: the center detent, where the desk also opens
   sendCrossfader();
 });
 document.getElementById('mixSwap').addEventListener('change', (e) => {
@@ -37791,10 +38199,13 @@ for (const deck of ['a', 'b']) {
   for (const ctl of MIX_DECK_CONTROLS) {
     const el = mixDeckCtl(deck, ctl);
     el.addEventListener('input', () => mixPost(`${ctl}-${deck}`, { deck, name: ctl, value: Number(el.value) }));
-    el.addEventListener('dblclick', () => {
-      el.value = MIX_NEUTRAL[ctl];
-      mixPost(`${ctl}-${deck}`, { deck, name: ctl, value: MIX_NEUTRAL[ctl] });
-    });
+    const [lo, hi] = MIX_KNOB_DEFS.find((d) => d[0] === ctl)?.slice(2, 4) ?? [0, 1];
+    const setTo = (v) => {
+      el.value = v;
+      mixPost(`${ctl}-${deck}`, { deck, name: ctl, value: Number(el.value) });
+    };
+    mixTypeIn(el, lo, hi, setTo);
+    mixAltReset(el, () => setTo(MIX_NEUTRAL[ctl]));
   }
 }
 document.getElementById('deckBSong').addEventListener('click', () => openOrganize('b'));
