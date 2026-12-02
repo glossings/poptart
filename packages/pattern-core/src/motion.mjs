@@ -55,14 +55,23 @@ const CURVE_EPS = 0.002;
 // ---------------------------------------------------------------------------------------------
 
 let liveReads = 0;
+let exactReads = false;
 
-/** Runs `fn` as a poll of the controls the scheduler applies - reads that record as they happen. */
-export function withLiveReads(fn) {
+/**
+ * Runs `fn` as a poll of the controls the scheduler applies - reads that record as they happen.
+ * `exact`: what is read is applied at exactly the position it is read at, as a step's is (see
+ * withStepReads), rather than somewhere within a poll of it - a patterned LFO rate, read once for
+ * each stretch of the grid it holds over.
+ */
+export function withLiveReads(fn, { exact = false } = {}) {
+  const was = exactReads;
   liveReads++;
+  exactReads = exact;
   try {
     return fn();
   } finally {
     liveReads--;
+    exactReads = was;
   }
 }
 
@@ -85,7 +94,7 @@ function hearing() {
 // recorder) while the scheduler reads its steps; `fn(true)` says it was held. Anything else reads
 // without keeping.
 function heard(who, pos, fn) {
-  if (liveReads > 0) fn(false);
+  if (liveReads > 0) fn(exactReads);
   else if (stepReads && Number.isFinite(pos)) stepReads.reads.push({ who, pos, fn });
 }
 

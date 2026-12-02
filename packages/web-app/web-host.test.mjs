@@ -1294,6 +1294,59 @@ test('capture: a stepped knob read as a pattern argument comes back as a take th
   shutdown(rig);
 });
 
+test('capture: a knob inside env() comes back as a take that sends the envelope settings it sent', async () => {
+  patternCore.clearCaptureHistory();
+  const rig = makeHost();
+  const code = 'pad: note("c3*4").synth("Analog").param("Cutoff", env({ attack: knob(0), decay: knob(0.16), sustain: 0.42, max: knob(0.76) }))';
+  await rig.host.call('POST', '/api/evaluate', { code, start: true });
+  const at = code.indexOf('knob(0.16)');
+  const sends = [];
+  const { setParamEnv } = rig.engine;
+  rig.engine.setParamEnv = (tid, slot, name, ir, ...rest) => {
+    sends.push([rig.transport.cycleAt(rig.engine.getTime()), ir.decay]);
+    return setParamEnv.call(rig.engine, tid, slot, name, ir, ...rest);
+  };
+  const tick = (sec) => {
+    rig.ctx.advance(sec);
+    for (const s of rig.evaluator.schedulers.values()) s._tick();
+  };
+  const cycle = () => rig.transport.cycleAt(rig.engine.getTime());
+  const until = async (c, turn) => {
+    while (cycle() < c) {
+      if (turn) assert.equal((await rig.host.call('POST', '/api/widgets/set', { deck: 'a', at, value: turn(cycle()) })).ok, true);
+      tick(0.03);
+    }
+  };
+  // The decay turned up from 0.16 to 0.76 through a cycle and a half, then left.
+  const start = Math.ceil(cycle()) + 2;
+  await until(start);
+  await until(start + 1.5, (c) => 0.16 + (c - start) * 0.4);
+  await until(start + 6);
+  const { takes } = await rig.host.call('POST', '/api/captureMotion', {});
+  assert.deepEqual(takes.map((t) => [t.at, t.kind]), [[at, 'knob']], 'the decay knob inside env() is captured');
+  const [t] = takes;
+  assert.equal(t.cycles, 2);
+  const decayAt = (c) => {
+    let v;
+    for (const [p, d] of sends) if (p <= c + 1e-9) v = d;
+    return v;
+  };
+  const heard = [];
+  for (let p = 0.05; p < t.cycles; p += 0.1) heard.push(decayAt(start + p));
+  assert.ok(Math.abs(heard[heard.length - 1] - 0.76) < 0.02 && heard[0] < 0.2, `the decay moved: ${heard}`);
+  // The code the editor writes: the take on the knob, its shape defined below. It loops in step
+  // with the transport from where it was turned, re-sending the decays as they were sent.
+  const written = `${code.replace('knob(0.16)', `knob(0.76).record({ cycles: ${t.cycles}, take: "pad-take" })`)}\n\n_shape("pad-take", "${t.shapes[0]}", { cycles: ${t.cycles} })`;
+  await rig.host.call('POST', '/api/evaluate', { code: written, start: true });
+  sends.length = 0;
+  const from = Math.ceil(cycle() / t.cycles) * t.cycles + start % t.cycles + t.cycles;
+  await until(from + t.cycles + 0.5);
+  const replayed = [];
+  for (let p = 0.05; p < t.cycles; p += 0.1) replayed.push(decayAt(from + p));
+  replayed.forEach((d, i) => assert.ok(Math.abs(d - heard[i]) < 0.02, `${(0.05 + i * 0.1).toFixed(2)} cycles in: sent ${d}, heard ${heard[i]}`));
+  shutdown(rig);
+});
+
 test('capture: a hardware knob\'s moves are kept as they arrive and come back as a take on the cc() that reads it', async () => {
   patternCore.clearCaptureHistory();
   const rig = makeHost();

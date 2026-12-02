@@ -10,7 +10,7 @@ const {
   Sig, note, synth, midicc, macro, setMacro, feedMidiCC, _input, _shape, beginWidgets, takeWidgets, setWidgetValue,
   createMotionRecorder, motionWindow, takePoints, takeMotionTakes, releaseWidget, withLiveReads,
   parseShapePoints, sampleShape, lookupShape, clearRolls, injectLocations, findRecordCalls, recordCallEdits,
-  recordTakeName, recordTakeEdit, setPatternWarn, Scheduler,
+  recordTakeName, recordTakeEdit, setPatternWarn, Scheduler, s, env, lfo,
 } = core;
 
 const CPS = 0.5;
@@ -824,4 +824,138 @@ test('a stepped knob\'s take plays whole steps even where its shape glides', () 
   assert.deepEqual([0, 0.2, 0.5, 0.64, 0.99].map((p) => at(sig, p)), [0, 1, 4, 4, 7]);
   // ...and read with no position, as a pattern reading its argument at a moment does: t * cps.
   assert.equal(sig.sample(0.5, 1), 4);
+});
+
+// ------------------------------------------------------------------------------- read by a modulator
+
+// A control inside a modulator's arguments - env({ decay: knob() }), lfo(shape, { rate: knob() }),
+// a bound of .range() - is read where the scheduler sends the modulator, and again whenever it
+// moves (the engine runs the modulator from the numbers it is sent). That is where it is heard, so
+// that is where it is captured, and a take of it re-sends the same numbers at the same places.
+
+// Plays `pattern` like playTrack, keeping every call to the engine's `method` as
+// `[cycle, ...args]`, at the cycle it was sent.
+function playSends(pattern, at, toCycle, method, turn = () => undefined) {
+  const { Transport } = core;
+  let now = 100;
+  const sent = [];
+  const engine = new Proxy({ getTime: () => now }, {
+    get: (t, p) => (p in t ? t[p] : p === method ? (...args) => sent.push([(now - 100) * CPS, ...args]) : () => {}),
+  });
+  const transport = new Transport(() => now, { cps: CPS, paused: true });
+  transport.stop();
+  transport.start();
+  const sched = new Scheduler(engine, { transport, trackId: 't' });
+  sched.setPattern(pattern);
+  sched.start(0);
+  clearInterval(sched._timer);
+  for (; now < 100 + toCycle / CPS; now += 0.03) {
+    const v = turn(transport.cycleAt(now));
+    if (v !== undefined) setWidgetValue('a', at, v);
+    sched._tick();
+  }
+  sched.stop();
+  transport.dispose();
+  return sent;
+}
+
+// The value the last send at or before `pos` carried (`pick` reads it out of the send's args).
+const sentAt = (sends, pos, pick) => {
+  let v;
+  for (const s of sends) if (s[0] <= pos + 1e-9) v = pick(s);
+  return v;
+};
+
+// Captures a knob (`knobArgs` as _input takes them after the kind) turned while `build(knob)`
+// plays, then plays the take back from the code the editor would write. Returns the take and, for
+// `method`, the sends heard and the sends replayed.
+function captureModulated(build, method, { at, knobArgs, turn, toCycle = 12 }) {
+  clearCaptureHistory();
+  clearRolls();
+  beginWidgets('a');
+  const knob = _input([at, -1], 'knob', ...knobArgs);
+  takeWidgets();
+  const heard = playSends(build(knob), at, toCycle, method, turn);
+  const takes = captureMotion();
+  assert.equal(takes.length, 1, 'the knob inside the modulator is captured');
+  const [t] = takes;
+  assert.equal(t.at, at);
+  beginWidgets('a');
+  _shape(`mod-take-${at}`, t.shapes[0], { cycles: t.cycles });
+  const recorded = _input([at, -1], 'knob', ...knobArgs)._record(at + 40, { cycles: t.cycles, take: `mod-take-${at}` });
+  takeWidgets();
+  const replay = playSends(build(recorded), at, toCycle, method);
+  return { t, heard, replay };
+}
+
+// Every pass of the take, from `start`, re-sends what was heard over its window.
+function assertReplays({ t, heard, replay }, start, pick, eps = 0.01) {
+  for (let k = 1; k <= 2; k++) {
+    for (let p = 0.02; p < t.cycles; p += 0.05) {
+      const want = sentAt(heard, start + p, pick);
+      const got = sentAt(replay, start + k * t.cycles + p, pick);
+      assert.ok(Math.abs(got - want) <= eps, `pass ${k}, ${p.toFixed(2)} cycles in: sent ${got}, heard ${want}`);
+    }
+  }
+}
+
+test('capture: a knob on an env() decay is captured where it is sent, and its take re-sends the decays heard', () => {
+  const r = captureModulated((k) => s(core.mini('bd*4', 0)).fx('Q').param('Cutoff', env({ attack: 0, decay: k, sustain: 0.42 })), 'setParamEnv', {
+    at: 4500, knobArgs: [0.16],
+    turn: (c) => (c >= 2 && c < 3.5 ? 0.16 + (c - 2) * 0.4 : undefined),
+  });
+  assert.equal(r.t.cycles, 2, 'the two cycles it was turned through');
+  const decay = (send) => send[4].decay;
+  assert.ok(Math.abs(sentAt(r.heard, 3.4, decay) - 0.72) < 0.01, 'the decay moved as heard');
+  assertReplays(r, 2, decay);
+  // ...and the replay moves the decay through the take, not just its ends.
+  const passed = new Set(r.replay.filter(([c]) => c >= 4 && c < 6).map(decay).map((v) => v.toFixed(2)));
+  assert.ok(passed.size > 20, `the decay sweeps on replay (${passed.size} values)`);
+});
+
+test('capture: a stepped knob on an env() time replays whole steps', () => {
+  const r = captureModulated((k) => s(core.mini('bd*4', 0)).fx('Q').param('Cutoff', env({ attack: k, decay: 0.2 })), 'setParamEnv', {
+    at: 4550, knobArgs: [0, 0, 4, 1],
+    turn: (c) => (c < 2 ? undefined : c < 2.4 ? 1 : c < 3.2 ? 3 : c < 4 ? 2 : undefined),
+  });
+  const attack = (send) => send[4].attack;
+  assertReplays(r, 2, attack, 1e-9);
+  assert.ok(r.replay.every((send) => Number.isInteger(attack(send))), 'whole steps only');
+});
+
+test('capture: a knob on a modulator\'s bound - env() max, lfo() .range(), a midicc() range - is captured and replayed', () => {
+  const turn = (c) => (c >= 2 && c < 3 ? 0.5 + (c - 2) * 0.4 : undefined);
+  const base = s(core.mini('bd*4', 0)).fx('Q');
+  const max = (send) => send[4].max;
+  const min = (send) => send[4].min;
+  assertReplays(captureModulated((k) => base.param('Cutoff', env({ decay: 0.2, max: k })), 'setParamEnv', { at: 4600, knobArgs: [0.5], turn }), 2, max);
+  assertReplays(captureModulated((k) => base.param('Cutoff', lfo('0,0 1,1').range(0, k)), 'setParamLFO', { at: 4650, knobArgs: [0.5], turn }), 2, max);
+  assertReplays(captureModulated((k) => base.param('Cutoff', midicc('ctl')(74).range(k, 1)), 'setParamCC', { at: 4700, knobArgs: [0.5], turn }), 2, min);
+});
+
+test('capture: a knob on an lfo() rate is captured as the rates sent, and its take sends them again', () => {
+  // A rate is read once per stretch of the grid, as the clock comes up to it: what is heard is the
+  // rate each stretch was sent with - cycle 2 at 2, cycle 3 at 4 - which is what the take keeps.
+  const r = captureModulated((k) => s(core.mini('bd*4', 0)).fx('Q').param('Cutoff', lfo('0,0 1,1', { rate: k })), 'anchorParamLFO', {
+    at: 4750, knobArgs: [1, 1, 4, 1],
+    turn: (c) => (c < 1.5 ? undefined : c < 2.5 ? 2 : c < 3.5 ? 4 : undefined),
+  });
+  // Each anchor lands at the time it carries, a lookahead after it is sent.
+  const landed = (sends) => sends.map((x) => [(x[5] - 100) * CPS, ...x.slice(1)]);
+  const [heard, replay] = [landed(r.heard), landed(r.replay)];
+  const rate = (send) => send[6] / CPS; // sent in Hz
+  assert.deepEqual([1.5, 2.5, 3.5].map((c) => sentAt(heard, c, rate)), [1, 2, 4], 'the rate moved as heard');
+  assert.equal(r.t.cycles, 2);
+  assertReplays({ ...r, heard, replay }, 2, rate, 1e-6);
+});
+
+test('capture: a knob on .smooth()\'s fall time is captured, read where its control is polled', () => {
+  clearCaptureHistory();
+  beginWidgets('a');
+  const level = _input([4800, -1], 'knob', 0.5);
+  const fall = _input([4810, -1], 'knob', 0.3);
+  takeWidgets();
+  playSends(s(core.mini('bd*4', 0)).fx('Q').param('Cutoff', level.smooth(0.1, fall)), 4810, 6, 'setParam', (c) => (c >= 2 && c < 3 ? 0.3 + (c - 2) : undefined));
+  const takes = captureMotion();
+  assert.deepEqual(takes.map((t) => t.at), [4810]);
 });

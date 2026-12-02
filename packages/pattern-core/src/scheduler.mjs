@@ -800,6 +800,9 @@ function* unheardSteps(steps) {
   }
 }
 
+// How the scheduler reads a patterned LFO rate (see _scheduleRateChanges).
+const RATE_READS = { exact: true };
+
 export class Scheduler {
   constructor(engine, { cps = 0.5, trackId = 'default', label = null, transport = null, deck = 'a' } = {}) {
     this.engine = engine;
@@ -1787,7 +1790,7 @@ export class Scheduler {
     // send only seeds a new modulator: `rateFromAnchors` tells the engine to leave a running one's
     // rate alone, since a re-send lands at once and a change is due at its step edge.
     const nowCycle = this.transport.cycleAt(nowSec);
-    const rateHz = m.sig.lfoIR ? (grainRand ? GRAIN_RAND_HZ : lfoRateHz(ir, cps, nowCycle)) : null;
+    const rateHz = m.sig.lfoIR ? (grainRand ? GRAIN_RAND_HZ : withLiveReads(() => lfoRateHz(ir, cps, nowCycle), RATE_READS)) : null;
     const rateFromAnchors = ir.rateSig != null && lfoAnchored(ir) && typeof this.engine.anchorParamLFO === 'function';
     const synced = m.sig.lfoIR != null && ir.rateHz == null;
     // An env()'s times, sustain and curve take signals too (a knob on the decay): the engine is
@@ -1797,12 +1800,14 @@ export class Scheduler {
     m.dynamic = typeof ir.min !== 'number' || typeof ir.max !== 'number' || synced || grainRand || envSettings;
     // A resting signal bound (a mini-string bound mid-`~`) holds the last sent value; on the
     // very first send there's nothing to hold, so fall back to the unipolar default.
-    const [lo, hi, settings] = this._readAt(nowCycle, (pos) => [
+    // What is read here is what the engine plays from now on, so a control in a bound or a
+    // setting is heard here - and recorded, like a polled one (see motion.mjs's withLiveReads).
+    const [lo, hi, settings] = withLiveReads(() => this._readAt(nowCycle, (pos) => [
       sampleBound(ir.min, nowSec, cps, pos) ?? (initial ? 0 : null),
       sampleBound(ir.max, nowSec, cps, pos) ?? (initial ? 1 : null),
       // A resting setting holds what was sent last, as a bound does.
       envSettings ? envSettingsAt(ir, nowSec, cps, pos, (key) => m.lastSettings?.[key] ?? ENV_DEFAULTS[key]) : null,
-    ]);
+    ]));
     if (lo == null || hi == null) return;
     const rateKey = rateFromAnchors ? null : rateHz;
     const settingsKey = settings ? ENV_SETTING_KEYS.map((key) => settings[key]).join(',') : null;
@@ -2377,7 +2382,7 @@ export class Scheduler {
         if (ir.rateSig) {
           // The new shape starts at the rate in force at the swap. The engine's own idea of the
           // rate is whatever was last scheduled, which may be a change further on in the window.
-          const rateHz = lfoRateHz(ir, this.transport.cps, at);
+          const rateHz = withLiveReads(() => lfoRateHz(ir, this.transport.cps, at), RATE_READS);
           this.engine.setParamShape(this.trackId, m.slot, m.name, index, atSec, rateHz);
         } else {
           this.engine.setParamShape(this.trackId, m.slot, m.name, index, atSec);
@@ -2728,10 +2733,10 @@ export class Scheduler {
     const ir = m.sig.lfoIR;
     const cps = this.transport.cps;
     const from = m.phaseOriginSec == null ? null : { sec: m.phaseOriginSec, cycle: m.phaseOriginCycle };
-    const total = lfoPhaseCount(ir, atSec, cps, atCycle, from);
+    const total = withLiveReads(() => lfoPhaseCount(ir, atSec, cps, atCycle, from), RATE_READS);
     const phase01 = ((total % 1) + 1) % 1;
     if (ir.rateSig) {
-      this.engine.anchorParamLFO(this.trackId, m.slot, m.name, phase01, atSec, lfoRateHz(ir, cps, atCycle));
+      this.engine.anchorParamLFO(this.trackId, m.slot, m.name, phase01, atSec, withLiveReads(() => lfoRateHz(ir, cps, atCycle), RATE_READS));
       m.anchoredCps = cps;
     } else {
       this.engine.anchorParamLFO(this.trackId, m.slot, m.name, phase01, atSec);
@@ -2744,13 +2749,19 @@ export class Scheduler {
   // JS count says, rather than on whichever poll noticed. A change that coincides with a shape
   // swap is the swap's: that restarts the shape at the rate in force (see _scheduleShapeSwaps).
   // Unanchored LFOs (noise, note-gated shapes) take their rate from _sendModulator's re-sends.
+  //
+  // A rate is read once per stretch of the grid and kept (see lfo-rate.mjs's rateLedger): a
+  // control in it - `lfo(shape, { rate: knob(1) })` - plays the value it had when the stretch was
+  // first read, and the scheduler, reading ahead of the clock, is what reads it first. So every
+  // read of a rate here is heard, and a control in it is recorded (see motion.mjs's withLiveReads),
+  // at exactly the stretch it was read for (RATE_READS).
   _scheduleRateChanges(fromCycle, toCycle) {
     if (typeof this.engine.anchorParamLFO !== 'function') return;
     const cps = this.transport.cps;
     for (const m of this._activeModulators.values()) {
       const ir = m.sig.lfoIR;
       if (!ir?.rateSig || !lfoAnchored(ir)) continue;
-      for (const { at } of lfoRateChanges(ir, fromCycle, toCycle, cps)) {
+      for (const { at } of withLiveReads(() => lfoRateChanges(ir, fromCycle, toCycle, cps), RATE_READS)) {
         if (m.phaseOriginCycle != null && at <= m.phaseOriginCycle + 1e-9) continue;
         this._anchorAt(m, this.transport.secAt(at), at);
       }
