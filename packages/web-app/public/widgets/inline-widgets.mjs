@@ -809,6 +809,14 @@ export function createInlineWidgets({
   const posOf = (s) => (s.curve && calls.positionOnCurve ? calls.positionOnCurve({ min: s.min, max: s.max, ...s.curve }, s.value) : M.positionOf(s.value, s.min, s.max));
   const valAt = (s, t) => (s.curve && calls.valueOnCurve ? calls.valueOnCurve({ min: s.min, max: s.max, ...s.curve }, Math.min(1, Math.max(0, t))) : M.valueAt(t, s.min, s.max));
 
+  // The option a value is on, for a knob or slider written straight into a control that picks from
+  // a list (its index rounded, as the engines read it) - or null on any other control.
+  function optionAt(w, v) {
+    const options = w.entry?.options;
+    if (!Array.isArray(options) || !options.length) return null;
+    return options[Math.min(options.length - 1, Math.max(0, Math.round(Number(v))))];
+  }
+
   function numArg(at, i, fallback) {
     const a = at?.pos[i];
     if (!a) return fallback;
@@ -906,7 +914,12 @@ export function createInlineWidgets({
         // Fixed decimals, padded to the wider end of the range, so the number holds still in its
         // box while it is dragged or played (the code keeps its own short spelling).
         const fixed = (v) => Number(v).toFixed(decimals);
-        val.textContent = fixed(shown.value).padStart(Math.max(fixed(s.min).length, fixed(s.max).length), ' ');
+        // On a list control, the option's name, padded to the longest the box can land on.
+        const option = optionAt(w, shown.value);
+        if (option != null) {
+          const reach = w.entry.options.filter((o, i) => i >= Math.round(s.min) && i <= Math.round(s.max));
+          val.textContent = option.padEnd(Math.max(option.length, ...reach.map((o) => o.length)), ' ');
+        } else val.textContent = fixed(shown.value).padStart(Math.max(fixed(s.min).length, fixed(s.max).length), ' ');
         root.title = `${s.min} - ${s.max}`;
       };
       return root;
@@ -954,7 +967,7 @@ export function createInlineWidgets({
         root.style.width = root.style.height = `${n}px`;
         root.classList.toggle('iw-played', !!played);
         root.style.setProperty('--ang', `${-135 + t * 270}deg`);
-        root.title = `${calls.formatNumber(shown.value, M.decimalsFor(s.min, s.max, s.step))}  (${s.min} - ${s.max})`;
+        root.title = `${optionAt(w, shown.value) ?? calls.formatNumber(shown.value, M.decimalsFor(s.min, s.max, s.step))}  (${s.min} - ${s.max})`;
       };
       return root;
     },

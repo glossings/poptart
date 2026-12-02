@@ -215,13 +215,12 @@ test('a plugin\'s parameter gets the number as written, for its mapping file to 
   assert.equal(sends(synth('Serum 2').param('Filter 1 Freq', '800hz'), 'Filter 1 Freq').values.at(-1), 800);
 });
 
-test('an option name with a space, written bare, is said once', () => {
+test('an option name with a space, written bare, is that option', () => {
   registerDeviceParams([{ id: 'Filter', name: 'Filter', params: [{ id: 'mode', name: 'Mode', min: 0, max: 1, options: ['lowpass', 'lowpass 24'] }] }]);
   const lines = warnings(() => {
-    sends(synth('X').fx('Filter').param('Mode', mini('lowpass 24', 9)), 'Mode');
-    sends(synth('X').fx('Filter').param('Mode', mini("'lowpass 24'", 9)), 'Mode');
-    sends(synth('X').fx('Filter').param('Mode', mini('lowpass', 9)), 'Mode');
+    assert.deepEqual(sends(synth('X').fx('Filter').param('Mode', mini('lowpass 24', 9)), 'Mode').values.at(-1), 'lowpass 24');
+    assert.deepEqual(sends(synth('X').fx('Filter').param('Mode', 'LOWPASS 24'), 'Mode').values.at(-1), 'lowpass 24');
+    assert.deepEqual(sends(synth('X').fx('Filter').param('Mode', mini("'lowpass 24'", 9)), 'Mode').values.at(-1), 'lowpass 24');
   });
-  assert.equal(lines.length, 1);
-  assert.match(lines[0], /"lowpass 24" on Filter's Mode plays as separate steps\. For the option, quote it inside: "'lowpass 24'"/);
+  assert.deepEqual(lines, []);
 });

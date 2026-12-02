@@ -161,21 +161,6 @@ function writeSegment(param, points, from, to, t0, dur, curve) {
   return t0 + span;
 }
 
-/** The value a list of linear breakpoints has reached at a time: held before the first and after the last. */
-function valueOnLine(points, time, fallback) {
-  if (!points.length) return fallback;
-  if (time <= points[0].time) return points[0].value;
-  for (let i = 1; i < points.length; i++) {
-    const b = points[i];
-    if (time <= b.time) {
-      const a = points[i - 1];
-      const span = b.time - a.time;
-      return span > 0 ? a.value + ((b.value - a.value) * (time - a.time)) / span : b.value;
-    }
-  }
-  return points[points.length - 1].value;
-}
-
 /** The lfo() modes that are played by the track's notes rather than by their own clock. */
 const NOTE_GATED = new Set(['retrigger', 'envelope']);
 
@@ -606,15 +591,22 @@ export class LfoConnection {
  * held note and closes it when the last one ends, so a chord does not release on its first note
  * off. A re-opened gate attacks from wherever the envelope is, never from the floor, which is what
  * keeps a note landing mid-release from clicking - unless it retriggers, when every note starts
- * from the floor. The breakpoints written are remembered, since a
- * parameter cannot be asked where a ramp has got to ahead of time.
+ * from the floor.
+ *
+ * Kept as segments of a 0..1 envelope, as the desktop's EnvGen is, so new settings land the way
+ * they land there. EnvGen reads a segment's time, target and curve as the segment STARTS, so a
+ * re-sent envelope (a knob on its decay) leaves the segment under way alone and reshapes every one
+ * after it - the rest of the sounding note included - and the range is applied to the envelope's
+ * output as it runs, so a new min or max moves it at once. The segments still ahead of the clock
+ * are written again from the gate edges they came from.
  */
 export class EnvConnection {
   constructor(ctx, target, ir) {
     this.ctx = ctx;
     this.target = target;
     this.ir = ir;
-    this.points = [];
+    this.segs = []; // { t0, t1, from, to, curve, kind, cut? } in 0..1, in time order
+    this.edges = []; // { t, on } - the gate edges written, so later segments can be written again
     // The desktop's envelope rests at its floor until a gate opens it.
     const now = ctx.currentTime;
     const min = ir?.min ?? 0;
@@ -624,74 +616,188 @@ export class EnvConnection {
     } catch {
       try { target.value = min; } catch { /* a param that refuses a direct set */ }
     }
-    this.points.push({ time: now, value: min });
   }
 
-  update(ir) {
-    this.ir = { ...this.ir, ...ir };
+  _scale(u) {
+    const { min = 0, max = 1 } = this.ir ?? {};
+    return min + (max - min) * u;
+  }
+
+  // A segment's breakpoints in 0..1, as they are written: a curve as CURVE_STEPS straight pieces.
+  _points(seg) {
+    const span = seg.t1 - seg.t0;
+    if (!(span > 0)) return [{ time: seg.t0, value: seg.to }];
+    const steps = Math.abs(Number(seg.curve) || 0) < 1e-3 ? 1 : CURVE_STEPS;
+    const out = [];
+    for (let k = 1; k <= steps; k++) {
+      out.push({ time: seg.t0 + (span * k) / steps, value: k === steps ? seg.to : seg.from + (seg.to - seg.from) * curveAt(seg.curve, k / steps) });
+    }
+    return out;
+  }
+
+  // Where the envelope is at `time`, 0..1.
+  _unitAt(time) {
+    let level = 0;
+    for (const seg of this.segs) {
+      if (seg.t0 > time) break;
+      const end = seg.cut ?? seg.t1;
+      let prev = { time: seg.t0, value: seg.from };
+      level = seg.from;
+      for (const pt of this._points(seg)) {
+        if (pt.time > time || pt.time > end) {
+          const at = Math.min(time, end);
+          const span = pt.time - prev.time;
+          level = span > 0 ? prev.value + ((pt.value - prev.value) * (at - prev.time)) / span : pt.value;
+          break;
+        }
+        level = pt.value;
+        prev = pt;
+      }
+      if (time < end) break;
+    }
+    return level;
   }
 
   /** The value the envelope has reached, or will have, at a time. */
   valueAt(time) {
-    return valueOnLine(this.points, time, this.ir?.min ?? 0);
+    return this._scale(this._unitAt(time));
   }
 
-  /**
-   * Holds the parameter where the envelope is at `t` and drops everything scheduled after it, so
-   * a new segment starts from there. Returns that value.
-   */
-  _holdAt(t) {
-    const value = this.valueAt(t);
+  // The segment under way at `time`, or null while it holds.
+  _runningAt(time) {
+    return this.segs.find((seg) => seg.t0 <= time && time < (seg.cut ?? seg.t1)) ?? null;
+  }
+
+  // Ends whatever is under way at `t` there, and drops everything after it. Returns the level.
+  _cutAt(t) {
+    const level = this._unitAt(t);
+    this.segs = this.segs.filter((seg) => seg.t0 < t);
+    for (const seg of this.segs) if ((seg.cut ?? seg.t1) > t) seg.cut = t;
+    return level;
+  }
+
+  // The segments a gate edge at `t` starts, from the level `from`, with the settings in force.
+  _edgeSegs(t, on, from) {
+    const { attack = 0.01, decay = 0.1, sustain = 0.7, release = 0.2, curve = -4 } = this.ir;
+    const span = (d) => Math.max(0.001, d);
+    if (!on) return [{ t0: t, t1: t + span(release), from, to: 0, curve, kind: 'release' }];
+    const out = [];
+    // One that retriggers starts every note from the floor, as the desktop's does.
+    if (this.ir.retrigger) {
+      out.push({ t0: t, t1: t, from: 0, to: 0, curve, kind: 'floor' });
+      from = 0;
+    }
+    const peakAt = t + span(attack);
+    out.push({ t0: t, t1: peakAt, from, to: 1, curve, kind: 'attack' });
+    out.push(...this._afterAttack(peakAt));
+    return out;
+  }
+
+  _afterAttack(peakAt) {
+    const { decay = 0.1, sustain = 0.7, curve = -4 } = this.ir;
+    return [{ t0: peakAt, t1: peakAt + Math.max(0.001, decay), from: 1, to: Math.min(1, Math.max(0, sustain)), curve, kind: 'decay' }];
+  }
+
+  // Writes the segments from `t` on onto the parameter, held where it is at `t`.
+  _write(t, setLevel = false) {
     const p = this.target;
-    if (typeof p.cancelAndHoldAtTime === 'function') {
-      p.cancelAndHoldAtTime(t);
-    } else {
+    const value = this.valueAt(t);
+    if (typeof p.cancelAndHoldAtTime === 'function') p.cancelAndHoldAtTime(t);
+    else {
       // Without a hold, cancelling falls back to the last value SET, so the value the envelope
       // has reached is written back explicitly.
       p.cancelScheduledValues(t);
       p.setValueAtTime(value, t);
     }
-    // Breakpoints already behind the clock are only needed for the one the line comes from.
-    const now = this.ctx.currentTime;
-    const kept = this.points.filter((pt) => pt.time < t);
-    let first = 0;
-    for (let i = 0; i < kept.length; i++) if (kept[i].time <= now) first = i;
-    this.points = kept.slice(first);
-    this.points.push({ time: t, value });
-    return value;
-  }
-
-  gateOn(atTime) {
-    const { attack = 0.01, decay = 0.1, sustain = 0.7, min = 0, max = 1, curve = -4 } = this.ir;
-    const t = Math.max(this.ctx.currentTime, atTime ?? this.ctx.currentTime);
-    const held = min + (max - min) * Math.min(1, Math.max(0, sustain));
-    try {
-      // One that retriggers starts every note from the floor, as the desktop's does.
-      let from = this._holdAt(t);
-      if (this.ir.retrigger) {
-        this.target.setValueAtTime(min, t);
-        this.points.push({ time: t, value: min });
-        from = min;
+    if (setLevel) p.setValueAtTime(value, t);
+    for (const seg of this.segs) {
+      const end = seg.cut ?? seg.t1;
+      if (end < t || (end === t && seg.t1 !== seg.t0)) continue;
+      if (seg.t1 === seg.t0) {
+        if (seg.t0 >= t) p.setValueAtTime(this._scale(seg.to), seg.t0);
+        continue;
       }
-      const peakAt = writeSegment(this.target, this.points, from, max, t, attack, curve);
-      writeSegment(this.target, this.points, max, held, peakAt, decay, curve);
-    } catch { /* a parameter already scheduled past this point */ }
+      let prev = { time: seg.t0, value: seg.from };
+      for (const pt of this._points(seg)) {
+        if (pt.time <= t) { prev = pt; continue; }
+        if (pt.time > end) {
+          const span = pt.time - prev.time;
+          p.linearRampToValueAtTime(this._scale(prev.value + ((pt.value - prev.value) * (end - prev.time)) / span), end);
+          break;
+        }
+        p.linearRampToValueAtTime(this._scale(pt.value), pt.time);
+        prev = pt;
+      }
+    }
   }
 
-  gateOff(atTime) {
-    const { release = 0.2, min = 0, curve = -4 } = this.ir;
+  // A gate edge at `atTime`, written onto what is there.
+  _edge(atTime, on) {
     const t = Math.max(this.ctx.currentTime, atTime ?? this.ctx.currentTime);
-    try {
-      const from = this._holdAt(t);
-      writeSegment(this.target, this.points, from, min, t, release, curve);
-    } catch { /* as above */ }
+    const from = this._cutAt(t);
+    this.edges = this.edges.filter((e) => e.t < t);
+    this.edges.push({ t, on });
+    this.segs.push(...this._edgeSegs(t, on, from));
+    this._forget();
+    try { this._write(t); } catch { /* a parameter already scheduled past this point */ }
+  }
+
+  // What is behind the clock is only needed back to the segment under way.
+  _forget() {
+    const now = this.ctx.currentTime;
+    const keep = this.segs.findIndex((seg) => (seg.cut ?? seg.t1) >= now);
+    if (keep > 0) this.segs = this.segs.slice(keep - 1);
+    this.edges = this.edges.filter((e) => e.t >= now);
+  }
+
+  gateOn(atTime) { this._edge(atTime, true); }
+
+  gateOff(atTime) { this._edge(atTime, false); }
+
+  /**
+   * New settings, as the desktop's synth.set takes them: the segment under way finishes as it
+   * started, every segment after it - this note's own and those of the notes already sent - is
+   * written again with them, and a new range applies from now.
+   */
+  update(ir) {
+    const was = this.ir;
+    this.ir = { ...this.ir, ...ir };
+    const keys = ['attack', 'decay', 'sustain', 'release', 'curve', 'retrigger'];
+    const shaped = keys.some((k) => this.ir[k] !== was?.[k]);
+    const ranged = this.ir.min !== was?.min || this.ir.max !== was?.max;
+    if (!shaped && !ranged) return;
+    const now = this.ctx.currentTime;
+    if (shaped) {
+      const running = this._runningAt(now);
+      // Where the segment under way ends, and what follows it of itself (an attack runs on into its
+      // decay; a decay into the hold, a release into the floor, a cut segment into its edge).
+      const end = running ? (running.cut ?? running.t1) : now;
+      this.segs = this.segs.filter((seg) => seg.t0 < end || seg === running);
+      if (running && running.kind === 'attack' && running.cut == null) this.segs.push(...this._afterAttack(running.t1));
+      // The gate edges still to come, again, with the new settings.
+      const ahead = this.edges.filter((e) => e.t >= end && e.t > now);
+      for (const e of ahead) {
+        const from = this._cutAt(e.t);
+        this.segs.push(...this._edgeSegs(e.t, e.on, from));
+      }
+    }
+    try { this._write(now, ranged); } catch { /* as above */ }
   }
 
   /** Stops the envelope where it is: the parameter keeps the value it had reached, as on the desktop. */
   stop() {
     const now = this.ctx.currentTime;
-    let value = this.valueAt(now);
-    try { value = this._holdAt(now); } catch { /* nothing scheduled */ }
+    const value = this.valueAt(now);
+    try {
+      const p = this.target;
+      if (typeof p.cancelAndHoldAtTime === 'function') p.cancelAndHoldAtTime(now);
+      else {
+        p.cancelScheduledValues(now);
+        p.setValueAtTime(value, now);
+      }
+    } catch { /* nothing scheduled */ }
+    this.segs = [];
+    this.edges = [];
     return value;
   }
 }

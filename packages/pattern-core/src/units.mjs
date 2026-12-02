@@ -65,6 +65,11 @@ export function registerDeviceParams(list) {
   }
 }
 
+/** Whether `device` is one of poptart's own devices (the catalog holds it), by name or id, ignoring case. */
+export function isCatalogDevice(device) {
+  return typeof device === 'string' && devices.has(device.trim().toLowerCase());
+}
+
 /** A device's control by name or id, ignoring case, or null where the catalog has neither. */
 export function deviceParamSpec(device, name) {
   if (typeof device !== 'string' || typeof name !== 'string') return null;

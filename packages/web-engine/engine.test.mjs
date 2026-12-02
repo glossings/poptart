@@ -498,6 +498,23 @@ test('an envelope is gated by the notes, not by the clock', () => {
   assert.ok(cutoff.calls.some((c) => c.kind === 'ramp' && c.value === 200), 'and release to its floor');
 });
 
+test('an envelope re-sent with new times plays its next note with them, on the same connection', () => {
+  // What a knob on env()'s decay sends: the same envelope, its times moved.
+  const { engine } = makeEngine();
+  engine.createTrack('t1');
+  engine.loadInstrument('t1', 'Wavetable');
+  engine.loadEffect('t1', 'Filter', 1);
+  engine.setParamEnv('t1', 1, 'Cutoff', { attack: 0, decay: 0.1, sustain: 0, release: 0.2, curve: 0, min: 0, max: 1 });
+  const conn = engine.modulators.get('t1').get('1:Cutoff');
+  engine.noteOn('t1', 60, 1, 0);
+  engine.noteOff('t1', 60, 1);
+  assert.equal(conn.valueAt(0.2), 0, 'a 0.1 s decay is over at 0.2 s');
+  engine.setParamEnv('t1', 1, 'Cutoff', { attack: 0, decay: 1, sustain: 0, release: 0.2, curve: 0, min: 0, max: 1 });
+  assert.equal(engine.modulators.get('t1').get('1:Cutoff'), conn, 'the envelope is updated in place');
+  engine.noteOn('t1', 60, 1, 2);
+  assert.ok(Math.abs(conn.valueAt(2.5) - 0.5) < 0.01, `halfway down a 1 s decay: ${conn.valueAt(2.5)}`);
+});
+
 test('an envelope that retriggers starts again on a note that overlaps the last, and one that does not, does not', () => {
   const peaks = (retrigger) => {
     const { engine } = makeEngine();

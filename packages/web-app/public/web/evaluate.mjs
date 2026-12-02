@@ -46,7 +46,8 @@ export function patternSigs(sig) {
     .flatMap((s) => {
       const ir = s?.lfoIR ?? s?.envIR ?? s?.ccIR;
       if (!ir) return [s];
-      const bounds = [ir.min, ir.max].filter((b) => b && typeof b === 'object');
+      // An env()'s settings take signals as its bounds do (a knob on the decay).
+      const bounds = [ir.min, ir.max, ir.attack, ir.decay, ir.sustain, ir.release, ir.curve].filter((b) => b && typeof b === 'object');
       return [s, ...(ir.shapePattern ? [ir.shapePattern] : []), ...(ir.rateSig ? [ir.rateSig] : []), ...bounds];
     })
     .filter(Boolean);

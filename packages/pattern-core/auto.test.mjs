@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { _auto, liveAuto, auto, setPatternWarn } from './src/signal.mjs';
+import { _auto, liveAuto, auto, s, setPatternWarn } from './src/signal.mjs';
 import { parseAutoPoints, serializeAutoPoints, sampleAutoPoints } from './src/shape.mjs';
 import { clearRolls, setRollLayer, lookupAuto, autoIds } from './src/rolls.mjs';
 
@@ -108,13 +108,38 @@ test('resolution is lazy - a lane defined after the auto() call is still found',
   assert.equal(sig.sample(0, 1, 4), 1);
 });
 
-test('an unknown lane warns once and reads as null', () => {
+test('an unknown lane warns once and reads as null', async () => {
   fresh();
   const sig = auto('nothere');
-  const { value, lines } = capture(() => [sig.sample(0, 1, 0), sig.sample(0, 1, 1)]);
-  assert.deepEqual(value, [null, null]);
+  const lines = [];
+  setPatternWarn((m) => lines.push(m));
+  try {
+    assert.deepEqual([sig.sample(0, 1, 0), sig.sample(0, 1, 1)], [null, null]);
+    await Promise.resolve(); // said once the evaluation that read it is over
+    sig.sample(0, 1, 2);
+    await Promise.resolve();
+  } finally {
+    setPatternWarn(null);
+  }
   assert.equal(lines.length, 1);
   assert.match(lines[0], /no automation called "nothere"/);
+});
+
+test('a lane defined at the foot of the buffer is not reported missing by what reads it while it is built', async () => {
+  // The editor writes _auto() lines at the foot. auto("x").range(...) and .mul(...) look at their
+  // operand as they are built, which used to say "no automation called" on every evaluation.
+  fresh();
+  const lines = [];
+  setPatternWarn((m) => lines.push(m));
+  try {
+    const built = [auto('density').range(0.2, 0.8), auto('density').mul(0.8), s('bd*8').gain(auto('density').mul(0.8))];
+    _auto('density', '0,0 4,1');
+    await Promise.resolve();
+    assert.equal(built[0].sample(4, 1, 4), 0.8);
+  } finally {
+    setPatternWarn(null);
+  }
+  assert.deepEqual(lines.filter((l) => /no automation/.test(l)), []);
 });
 
 test('liveAuto re-registers silently mid-drag; _auto warns on a real double definition', () => {

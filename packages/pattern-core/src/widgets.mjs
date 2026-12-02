@@ -559,10 +559,14 @@ function rangedWidget(kind, where, [value, min, max, step]) {
   }
   const curve = opts.curve && opts.curve !== 'lin' ? { curve: opts.curve, curveExp: opts.curveExp ?? 2 } : null;
   const key = seed(where.at, v);
-  register({ input: true, kind, at: where.at, value: v, min: lo, max: hi, step: st, opts });
+  const entry = { input: true, kind, at: where.at, value: v, min: lo, max: hi, step: st, opts };
+  register(entry);
   const sig = liveSig(() => values.get(key) ?? v, controlOf(key, where.at, kind, [[lo, hi]], () => [Number(values.get(key) ?? v)], [curve]));
   sig.motionSource = { key, range: [lo, hi], curve }; // what .record() records (see motion.mjs)
   sig.widgetAt = where.at; // which call it is, for an option that reads it (see rowOption)
+  // Handed straight to a control that picks from a list, its value is an option's index: the
+  // control's options travel with it, so the editor can say "ladder" rather than "10" (Sig#param).
+  sig.widgetOptions = (options) => { entry.options = options.map(String); };
   return sig;
 }
 

@@ -13,6 +13,7 @@ import { s, note, synth, pianoroll, _roll, lfo, sine, CHANNEL_DEFAULTS, DEFAULT_
 import { parseBendPoints, serializeBendPoints, sampleBendPoints, bendIsFlat } from './src/shape.mjs';
 import { clearRolls, setRollLayer } from './src/rolls.mjs';
 import { Scheduler } from './src/scheduler.mjs';
+import { registerDeviceParams } from './src/units.mjs';
 
 const fresh = () => {
   clearRolls('buffer');
@@ -265,4 +266,37 @@ test('a sampler sweeping past two semitones is never warned about', () => {
     for (let i = 0; i < 20; i++) sch._pollGenericParams(i * 0.03);
   });
   assert.deepEqual(lines.filter((l) => /MIDI bend range/.test(l)), []);
+});
+
+test('poptart\'s own instruments take semitones, so a bend past two is never warned about', () => {
+  // A native synth reads the bend directly, in semitones; only MIDI pitch bend has a range to run
+  // out of. Before, a Wavetable bent by an octave said its "plugin can only bend 2".
+  registerDeviceParams([{ id: 'wavetable', name: 'Wavetable', params: [] }]);
+  try {
+    const { engine } = mockEngine();
+    const sch = new Scheduler(engine, { trackId: 'lead' });
+    const { lines } = capture(() => {
+      note('c3').synth('Wavetable').bend(7);
+      sch.setPattern(note('c3').synth('wavetable').bend(lfo('saw').range(0, 12)));
+      sch.setPattern(note('c3').synth('Wavetable').bend(sine(1).range(-1, 1).mul(12)));
+      for (let i = 0; i < 20; i++) sch._pollGenericParams(i * 0.03);
+    });
+    assert.deepEqual(lines.filter((l) => /MIDI bend range/.test(l)), []);
+    // A plugin beside it still is.
+    assert.equal(capture(() => note('c3').synth('Serum 2').bend(7)).lines.length, 1);
+  } finally {
+    registerDeviceParams([]);
+  }
+});
+
+test('a constant bend written before its plugin is still caught, at the poll', () => {
+  const { engine } = mockEngine();
+  const sch = new Scheduler(engine, { trackId: 'lead' });
+  const { lines } = capture(() => {
+    sch.setPattern(note('c3').bend(7).synth('Serum 2'));
+    for (let i = 0; i < 5; i++) sch._pollGenericParams(i * 0.03);
+  });
+  const said = lines.filter((l) => /MIDI bend range/.test(l));
+  assert.equal(said.length, 1);
+  assert.match(said[0], /reaches 7 semitones/);
 });

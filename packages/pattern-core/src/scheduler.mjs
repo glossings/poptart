@@ -26,7 +26,7 @@
 //    own note grid (withNoteGate), which is what the engine gates the native one from too.
 
 import { defScopeOf, withDefDeck } from './rolls.mjs';
-import { steadyValue, sampleBound, CHANNEL_DEFAULTS, channelDefault, GRAIN_CHANNELS, DEFAULT_BEND_RANGE, bendRangeWarning, LOOP_MODES, loopModeAt, channelAt, soundingEnd, timeShift, grooveVelScale, endEdgeStep, warnPattern, lfoRateHz, lfoPhaseCount, lfoShapes, resolvePreset, paramExpr, lfoRateChanges, withNoteGate, withEventSpan, noteGateFromGrid, withSampleLength, currentEventSpan, setTrackGate } from './signal.mjs';
+import { steadyValue, sampleBound, CHANNEL_DEFAULTS, channelDefault, GRAIN_CHANNELS, DEFAULT_BEND_RANGE, bendRangeWarning, bendIsMidi, LOOP_MODES, loopModeAt, channelAt, soundingEnd, timeShift, grooveVelScale, endEdgeStep, warnPattern, lfoRateHz, lfoPhaseCount, lfoShapes, resolvePreset, paramExpr, lfoRateChanges, envSettingsAt, ENV_SETTING_KEYS, withNoteGate, withEventSpan, noteGateFromGrid, withSampleLength, currentEventSpan, setTrackGate } from './signal.mjs';
 import { scalePitchClasses, parseScaleName, degreeToMidi, quantizeToScale, globalScale } from './notes.mjs';
 import { songSteps, stepsUnderShift, withClipShift } from './arrange.mjs';
 import { sliceSetIsEmpty } from './slices.mjs';
@@ -39,6 +39,7 @@ import { stepLocs } from './mini.mjs';
 import { routePlan, routeLatencies, routeControlDefault, routeItems } from './route.mjs';
 import { deviceParamSpec, unitConversion, unitPosition, unitTree, noteHz, midiHz, midiHzTree, takesHz } from './units.mjs';
 import { plainText } from './eval-errors.mjs';
+import { ENV_DEFAULTS } from './envctl.mjs';
 
 // Resolves an input()'s channel request against the booted device's live layout (see
 // audio-inputs.mjs). Done here, per eval, rather than when input() is called: the layout changes
@@ -1129,32 +1130,12 @@ export class Scheduler {
     return false;
   }
 
-  /**
-   * Says so when an option's name with a space in it was written bare: `.param("Mode", "lowpass
-   * 24")` is two steps, `lowpass` then `24`. Quoted inside, `"'lowpass 24'"`, it is the option.
-   */
-  _warnSplitOption(sig, c) {
-    const text = c.sig?.miniText;
-    if (c.slot === CHANNEL_SLOT || typeof text !== 'string' || !/\s/.test(text.trim())) return;
-    const device = c.slot === 0 ? sig.instrument : sig.fxChain?.[c.slot - 1];
-    const spec = deviceParamSpec(typeof device === 'string' ? device : null, c.name);
-    const want = text.trim().toLowerCase();
-    const option = spec?.options?.find((o) => String(o).trim().toLowerCase() === want);
-    if (!option) return;
-    const key = `${c.slot}:${c.name}:${want}`;
-    if (!this._warnedOptions) this._warnedOptions = new Set();
-    if (this._warnedOptions.has(key)) return;
-    this._warnedOptions.add(key);
-    warnPattern(`[scheduler] "${text.trim()}" on ${device}'s ${c.name} plays as separate steps. For the option, quote it inside: "'${option}'".`);
-  }
-
   _expanded(sig) {
     if (this._expandedFor === sig && this._expandedCache) return this._expandedCache;
     const entries = [];
     const exprs = new Map();
     const canEval = typeof this.engine.setParamExpr === 'function';
     for (const raw of this._controlEntries(sig)) {
-      this._warnSplitOption(sig, raw);
       // A value in units ("3x", sine.range("1x", "8x")) reaches the control as its position: a
       // plain value converted as it is sent, anything the engine runs - a modulator, an expression
       // - as an expression with the conversion at its root (see units.mjs).
@@ -1772,20 +1753,29 @@ export class Scheduler {
     const rateHz = m.sig.lfoIR ? (grainRand ? GRAIN_RAND_HZ : lfoRateHz(ir, cps, nowCycle)) : null;
     const rateFromAnchors = ir.rateSig != null && lfoAnchored(ir) && typeof this.engine.anchorParamLFO === 'function';
     const synced = m.sig.lfoIR != null && ir.rateHz == null;
-    m.dynamic = typeof ir.min !== 'number' || typeof ir.max !== 'number' || synced || grainRand;
+    // An env()'s times, sustain and curve take signals too (a knob on the decay): the engine is
+    // sent the numbers they stand at, and again whenever one moves - an in-place update, as for
+    // a bound, which the notes after it play with.
+    const envSettings = m.kind === 'env' && ENV_SETTING_KEYS.some((key) => ir[key] != null && typeof ir[key] !== 'number');
+    m.dynamic = typeof ir.min !== 'number' || typeof ir.max !== 'number' || synced || grainRand || envSettings;
     // A resting signal bound (a mini-string bound mid-`~`) holds the last sent value; on the
     // very first send there's nothing to hold, so fall back to the unipolar default.
-    const [lo, hi] = this._readAt(nowCycle, (pos) => [
+    const [lo, hi, settings] = this._readAt(nowCycle, (pos) => [
       sampleBound(ir.min, nowSec, cps, pos) ?? (initial ? 0 : null),
       sampleBound(ir.max, nowSec, cps, pos) ?? (initial ? 1 : null),
+      // A resting setting holds what was sent last, as a bound does.
+      envSettings ? envSettingsAt(ir, nowSec, cps, pos, (key) => m.lastSettings?.[key] ?? ENV_DEFAULTS[key]) : null,
     ]);
     if (lo == null || hi == null) return;
     const rateKey = rateFromAnchors ? null : rateHz;
-    if (!initial && lo === m.lastLo && hi === m.lastHi && rateKey === m.lastRateHz) return;
+    const settingsKey = settings ? ENV_SETTING_KEYS.map((key) => settings[key]).join(',') : null;
+    if (!initial && lo === m.lastLo && hi === m.lastHi && rateKey === m.lastRateHz && settingsKey === m.lastSettingsKey) return;
     m.lastLo = lo;
     m.lastHi = hi;
     m.lastRateHz = rateKey;
-    let resolved = m.dynamic ? { ...ir, min: lo, max: hi, ...(rateHz == null ? {} : { rateHz }) } : ir;
+    m.lastSettings = settings;
+    m.lastSettingsKey = settingsKey;
+    let resolved = m.dynamic ? { ...(settings ?? ir), min: lo, max: hi, ...(rateHz == null ? {} : { rateHz }) } : ir;
     if (ir.rateSig) {
       // The engine is handed numbers: the pattern stays here, where its changes are scheduled.
       resolved = { ...resolved, ...(rateFromAnchors ? { rateFromAnchors: true } : {}) };
@@ -2786,7 +2776,7 @@ export class Scheduler {
   // sampling anything, though, which makes this the better place to notice it anyway: the line
   // arrives when the pattern is evaluated rather than when the sweep first goes too far.
   _checkBendModulator(sig) {
-    if (sig.sampler) return;
+    if (!bendIsMidi(sig)) return;
     const bend = sig.channel.bend;
     const ir = bend?.lfoIR ?? bend?.envIR ?? bend?.ccIR;
     if (!ir) return;
@@ -2803,11 +2793,12 @@ export class Scheduler {
 
   // A bend the plugin can't reach (Sig#bend): MIDI pitch bend is 14 bits against a range the
   // PLUGIN sets, so a curve drawn past it is heard flattened off at the edge rather than as drawn.
-  // Only a signal needs checking here - a constant says so when it is written - and only on a
-  // synth track, since a sampler repitches and bends however far it is asked to. Once per eval:
+  // A constant is checked here too where it was written before the instrument was. Only where the
+  // bend goes out as MIDI (bendIsMidi): a sampler repitches and poptart's own instruments take
+  // semitones, so both bend however far they are asked to. Once per eval:
   // the poll runs 33 times a second, and a swept bend would otherwise fill the console.
   _checkBendRange(value, applySec, applyCycle) {
-    if (this._bendWarned || this.pattern.sampler) return;
+    if (this._bendWarned || !bendIsMidi(this.pattern)) return;
     const range = this.pattern.channel.bendrange?.sample(applySec, this.transport.cps, applyCycle) ?? DEFAULT_BEND_RANGE;
     if (!(Math.abs(value) > range)) return;
     this._bendWarned = true;

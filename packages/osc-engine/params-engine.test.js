@@ -89,6 +89,10 @@ test('params and modulators drive their buses on a real server and come off clea
     await wait(0.05);
     assert.strictEqual(env.audio, true);
     assert.strictEqual(track.chanAr?.get('width'), env.bus.index);
+    // Re-sent with other times (a knob on its decay): the same synth takes them in place.
+    E.dispatch('/poptart/setParamEnv', ['t', -1, 'width', 0.01, 0.6, 0.2, 0.2, -4, 0, 1]);
+    await wait(0.05);
+    assert.strictEqual(track.envs.get('slot-1_width').synth, env.synth, 'new times update the running envelope');
 
     // An expression on postgain: its def is built and loaded on the fly, its output is the constant.
     E.dispatch('/poptart/setParamExpr', ['t', -1, 'postgain', JSON.stringify({ k: 'op', op: 'add', a: [{ k: 'const', v: 0.25 }, { k: 'const', v: 0.5 }] })]);

@@ -27,7 +27,7 @@ import { fxKnobValue, assertFxKnobIndex } from './fxknobs.mjs';
 import { Frac } from './frac.mjs';
 import { chordIntervals, chordExtension, invertVoices, spreadVoices, voicingVoices, leadVoices, VOICING_NAMES, justVoices, JI_LIMITS } from './harmony.mjs';
 import { rateLedger } from './lfo-rate.mjs';
-import { parseUnitValue } from './units.mjs';
+import { parseUnitValue, isCatalogDevice, deviceParamSpec } from './units.mjs';
 import { triggerGrid, sampledEdges, edgeSteps, pressSteps, placedPresses, createTriggerCounter, miniSameEveryCycle, noteButtonGrid, schedulingWindow } from './triggers.mjs';
 import { ENV_DEFAULTS, ENV_FLAGS } from './envctl.mjs';
 
@@ -1219,9 +1219,11 @@ export class Sig {
     // Only a constant can be checked here; a signal's travel isn't known until it is sampled (the
     // scheduler checks it there - see _warnBendRange) and a drawn curve is checked where it is
     // drawn. Warned, never thrown: a bend past the range still plays, it just stops climbing.
+    // Only where the instrument is already known to read MIDI bend: one written after this (or
+    // none yet) is the scheduler's to check, since it polls the constant as well.
     const extent = channel.bend.constVal;
     const limit = channel.bendrange?.constVal ?? DEFAULT_BEND_RANGE;
-    if (!this.sampler && extent != null && Math.abs(extent) > limit) warnUser(bendRangeWarning(extent, limit));
+    if (this.instrument != null && bendIsMidi(this) && extent != null && Math.abs(extent) > limit) warnUser(bendRangeWarning(extent, limit));
     return this._clone({ channel });
   }
 
@@ -1694,9 +1696,20 @@ export class Sig {
     // slowed by 8 (option 1, a 1/32) and "1 bar" two steps. A pattern of them quotes each one:
     // "<'1/8.' '1/4'>".
     const text = typeof value === 'string' ? value : value instanceof Sig ? value.miniText : null;
-    if (typeof text === 'string' && DIVISION_LABEL.test(text)) {
-      const label = text.trim();
-      value = new Sig(() => label, { stepsForCycle: () => [{ start: 0, end: 1, value: label }] });
+    // The same goes for any option written whole on one of poptart's own controls: "fm osc",
+    // "lowpass 24", a scale "D hirajoshi" (see wholeOptionValue).
+    const whole = typeof text === 'string'
+      ? (DIVISION_LABEL.test(text) ? text.trim() : wholeOptionValue(slot === 0 ? this.instrument : this.fxChain[slot - 1], name, text))
+      : null;
+    if (whole != null) {
+      value = new Sig(() => whole, { stepsForCycle: () => [{ start: 0, end: 1, value: whole }] });
+    }
+    // A knob or slider written straight into a list control names an option by its index; it is
+    // told the options so it can show the name it is on (see widgets.mjs's rangedWidget).
+    if (value instanceof Sig && typeof value.widgetOptions === 'function') {
+      const device = slot === 0 ? this.instrument : this.fxChain[slot - 1];
+      const spec = deviceParamSpec(typeof device === 'string' ? device : null, name);
+      if (Array.isArray(spec?.options)) value.widgetOptions(spec.options);
     }
     // Any signal is the value, audio and expressions included: `.param("Osc 1 Phase",
     // audio("mod"))` is phase modulation, and `audio("a").mul(0.2).add(0.4)` moves the control
@@ -2548,7 +2561,7 @@ export class Sig {
 
   /** Envelope curve (see env()): negative = exponential-ish scoop, 0 = linear, positive = bulge. */
   curve(c) {
-    if (this.envIR) return withEnvIR({ ...this.envIR, curve: c });
+    if (this.envIR) return withEnvIR({ ...this.envIR, curve: toBound(c) });
     throw new Error('[signal] .curve() only applies to env() signals');
   }
 
@@ -6499,6 +6512,59 @@ function condSwitchMap(before, after, condAt, truthy, skip = new Set()) {
 // music - .bend() is written in semitones and encoded against this on the way out (see Sig#bend).
 export const DEFAULT_BEND_RANGE = 2;
 
+// A word of mini notation that is only a word: no operator, rest, group or quote in it.
+const PLAIN_WORD = /^[A-Za-z0-9_#-]+$/;
+
+/**
+ * The one value a string with a space in it stands for on a control of poptart's own `device`
+ * that picks from a list - or null, where it is a pattern after all (or not such a control).
+ *
+ * Read as mini notation, "fm osc" is two steps, "fm" and then "osc", neither of them an option,
+ * and "lowpass 24" is "lowpass" and then option 24. So, on a control with options:
+ *
+ *   - the whole string naming an option (any case, as every option is matched) is that option;
+ *   - plain words that are each an option or an index are the pattern they spell: "clean bbd";
+ *   - any other plain words are one value as written, which the engine then says it cannot take,
+ *     rather than a step of it slipping through as something else.
+ *
+ * And on a control that takes a scale, a string that names one ("D hirajoshi") is that scale.
+ * Anything with mini notation's own syntax in it ("<bbd lofi>", "'fm osc' ~") is a pattern.
+ */
+export function wholeOptionValue(device, name, text) {
+  const literal = text.trim();
+  if (!/\s/.test(literal)) return null;
+  const spec = deviceParamSpec(typeof device === 'string' ? device : null, name);
+  if (!spec) return null;
+  const words = literal.split(/\s+/);
+  const plain = words.every((w) => PLAIN_WORD.test(w));
+  if (spec.takes === 'scale') {
+    // One that names none is still one name, so the line about it names what was written.
+    try {
+      parseScaleName(literal);
+      return literal;
+    } catch {
+      return plain ? literal : null;
+    }
+  }
+  if (!Array.isArray(spec.options)) return null;
+  const norm = (v) => String(v).trim().toLowerCase();
+  const option = spec.options.find((o) => norm(o) === norm(literal));
+  if (option != null) return String(option);
+  if (!plain) return null;
+  const isOption = (w) => /^\d+$/.test(w) || spec.options.some((o) => norm(o) === norm(w));
+  return words.every(isOption) ? null : literal;
+}
+
+/**
+ * Whether a track's bend goes out as MIDI pitch bend, and so has a range to run out of: a plugin
+ * or anything else that reads MIDI. A sampler repitches, and poptart's own instruments (the
+ * device catalog) take the bend in semitones directly, so neither has a ceiling.
+ */
+export function bendIsMidi(sig) {
+  if (sig.sampler) return false;
+  return !(typeof sig.instrument === 'string' && isCatalogDevice(sig.instrument));
+}
+
 /**
  * The one line a bend past its range gets, wherever it is noticed - the chain, the poll or the
  * piano roll's overlay. Says the number that was asked for and the number that will be heard, so
@@ -8621,13 +8687,24 @@ function defineAuto(id, str, quiet) {
 export function auto(id) {
   const key = String(id).trim();
   let warned = false; // one line per unknown name, not one per poll tick
+  let asking = false;
   const scope = defScope();
   return new Sig((t, cps, pos) => {
     const points = lookupAuto(key, null, scope);
     if (!points) {
-      if (!warned) {
-        warned = true;
-        warnUser(`[signal] auto(): no automation called ${JSON.stringify(key)} - it holds nothing until an _auto(${JSON.stringify(id)}, ...) defines it.`);
+      // Read while the buffer is still being evaluated - `auto("x").range(...)` and the like look
+      // at their operand as they are built - a lane the editor wrote at the foot of the buffer is
+      // not defined YET. So whether it is missing is asked once the evaluation is over (it runs in
+      // one go), and only a lane missing then is said, at the code that read it.
+      if (!warned && !asking) {
+        asking = true;
+        const at = new Error();
+        queueMicrotask(() => {
+          asking = false;
+          if (warned || lookupAuto(key, null, scope)) return;
+          warned = true;
+          warnUser(`[signal] auto(): no automation called ${JSON.stringify(key)} - it holds nothing until an _auto(${JSON.stringify(id)}, ...) defines it.`, at);
+        });
       }
       return null;
     }
@@ -9407,8 +9484,28 @@ function withEnvIR(ir) {
     const lo = sampleBound(ir.min, t, cps, pos) ?? 0;
     const hi = sampleBound(ir.max, t, cps, pos) ?? 1;
     const at = pos ?? t * cps;
-    return lo + (ir.latch === 'vel' ? latchedVel(at) : sampleEnvIR(ir, at, cps)) * (hi - lo);
+    return lo + (ir.latch === 'vel' ? latchedVel(at) : sampleEnvIR(envSettingsAt(ir, t, cps, at), at, cps)) * (hi - lo);
   }, { envIR: ir });
+}
+
+/** The settings of an env() that take a signal like any other argument: its times, sustain and curve. */
+export const ENV_SETTING_KEYS = Object.freeze(['attack', 'decay', 'sustain', 'release', 'curve']);
+
+/**
+ * `ir` with every signal-valued setting (a knob, a pattern, a midicc()) read at a point in time,
+ * so its times are numbers. A setting resting at that point reads as `rest(key)` - the default
+ * unless the caller has something better to hold (see Scheduler#_sendModulator). Returns `ir`
+ * itself when every setting is already a number.
+ */
+export function envSettingsAt(ir, t, cps, pos, rest = (key) => ENV_DEFAULTS[key]) {
+  let out = ir;
+  for (const key of ENV_SETTING_KEYS) {
+    const v = ir[key];
+    if (v == null || typeof v === 'number') continue;
+    if (out === ir) out = { ...ir };
+    out[key] = sampleBound(v, t, cps, pos) ?? rest(key);
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -9625,6 +9722,7 @@ function gateSegments(intervals) {
  */
 export function sampleEnvIR(ir, pos, cps = 1) {
   if (!noteGate) return 0;
+  ir = envSettingsAt(ir, pos / cps, cps, pos);
   const intervals = noteGate.intervalsUpTo(pos);
   const segs = gateSegments(intervals);
   if (!segs.length) return 0;
@@ -9686,7 +9784,9 @@ export function env(opts = {}, followOpts) {
   const { attack = d.attack, decay = d.decay, sustain = d.sustain, release = d.release, curve = d.curve, retrigger = ENV_FLAGS.retrigger } = opts;
   const min = opts.min ?? d.min;
   const max = opts.max ?? d.max;
-  return withEnvIR({ attack, decay, sustain, release, curve, retrigger: retrigger !== false, min: typeof min === 'number' ? min : toBound(min), max: typeof max === 'number' ? max : toBound(max) });
+  // Every setting takes a signal or a pattern (a knob, "<0.1 0.4>", a midicc()) as well as a number:
+  // the engine is sent the numbers they stand at, again whenever one moves (Scheduler#_sendModulator).
+  return withEnvIR({ attack: toBound(attack), decay: toBound(decay), sustain: toBound(sustain), release: toBound(release), curve: toBound(curve), retrigger: retrigger !== false, min: toBound(min), max: toBound(max) });
 }
 
 // ---------------------------------------------------------------------------------------------
