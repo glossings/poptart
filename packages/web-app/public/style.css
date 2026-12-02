@@ -60,6 +60,57 @@ aside {
   grid-row: 6;
 }
 
+/* ------------------------------------------------------------------ the code view's mixer drawer
+
+   The mix strip's row, outside DJ mode: folded to the same rail the desk folds to, or open with
+   the full mixer's own channel strips in it (.mixer-strips, built by the same code) - only the
+   fader and meter are shorter, so the drawer takes less of the editor. */
+#codeMixer,
+#codeMixerRail {
+  grid-column: 1;
+  grid-row: 5;
+}
+body:not(.mix-on):not(.code-mixer-open) #codeMixerRail {
+  display: flex;
+}
+#codeMixer.hidden,
+body.mix-on #codeMixer {
+  display: none;
+}
+#codeMixer {
+  background: var(--bg-panel);
+  user-select: none;
+  -webkit-user-select: none;
+}
+/* Its top edge is DJ mode's seam (.dj-resize), in the row DJ mode's own takes: dragged, the faders
+   and meters grow or shrink (see client.js's drawer). */
+#codeMixerResize {
+  grid-column: 1;
+  grid-row: 4;
+}
+body.code-mixer-open:not(.mix-on) #codeMixerResize {
+  display: block;
+}
+#codeMixer .mixer-strips {
+  padding: 6px 12px;
+}
+#codeMixer .mixer-strip {
+  padding: 5px 6px;
+}
+#codeMixer .mixer-strip-body,
+#codeMixer .mixer-meter,
+#codeMixer .mixer-fader {
+  height: var(--code-mixer-meter-h); /* codeMixerDesk.meterH in client.js, which draws the meter */
+}
+#codeMixer {
+  --code-mixer-meter-h: 64px;
+}
+html[data-embed] #codeMixer,
+html[data-embed] #codeMixerResize,
+html[data-embed] #codeMixerRail {
+  display: none !important;
+}
+
 /* ------------------------------------------------------------------ header */
 
 header {
@@ -3949,6 +4000,14 @@ body.mix-on #phraseViz {
   letter-spacing: 0.08em;
   color: var(--text-dim);
   border-bottom: 1px solid var(--border);
+}
+
+/* In DJ mode the mixer's title names the deck it shows, and a click on it arms the other one. */
+.mixer-deck-switch {
+  cursor: pointer;
+}
+.mixer-deck-switch:hover {
+  color: var(--accent);
 }
 
 .mixer-view-btn {

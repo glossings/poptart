@@ -18522,7 +18522,7 @@ async function prQuantize() {
     confirm: 'quantize',
   });
   prRefocus(); // the dialog took the keyboard - the grid gets it back either way
-  if (picked == null || !prState) return; // cancelled, or the panel closed while the dialog was up
+  if (picked == null || !prState) return; // canceled, or the panel closed while the dialog was up
   const { value: div, checked: ends } = picked;
   const { notes, dropped, snipped } = pianorollMod.quantizePianoRoll(prState.notes, {
     grid,
@@ -21433,6 +21433,7 @@ const mixerSpatialCanvas = document.getElementById('mixerSpatial');
 const mixerViewBtn = document.getElementById('mixerViewBtn');
 
 const MIXER_POLL_MS = 100;
+const MIXER_METER_PX = 140; // a strip's meter and fader (.mixer-meter's height in the css)
 // The plots are redrawn at ~30fps, not at the display's rate: the analyzer sends 20 frames a
 // second, so painting 60 (or 120, on a fast panel) is the same picture drawn twice for nothing -
 // and this loop walks every band of every track through two canvases.
@@ -21483,6 +21484,23 @@ let mixerViewMode = localStorage.getItem('poptart-mixer-view') === 'overall' ? '
 // Labels the last eval built as tracks, muted ones included (renderTracks records it). What
 // qualifies a silenced block for a strip - see the section comment.
 let mixerKnownTracks = [];
+// ...and deck B's, from its own evaluations: in DJ mode the mixer shows the armed deck's tracks.
+let mixerKnownTracksB = [];
+// The editor holding a deck's code, and the engine key of one of its tracks ("b:kick" on deck B).
+const mixerEdOf = (deck) => (deck === 'b' && deckBCM ? deckBCM : cm);
+const mixerKeyOf = (deck, label) => (deck === 'b' ? `b:${label}` : label);
+// The engine's playing keys as one deck's labels: deck A's are bare, deck B's carry "b:", and a
+// deck's song file ("#song") is no track of its code.
+function mixerDeckTracks(keys, deck) {
+  const out = [];
+  for (const k of keys ?? []) {
+    const b = k.startsWith('b:');
+    if (b !== (deck === 'b')) continue;
+    const label = b ? k.slice(2) : k;
+    if (!label.startsWith('#')) out.push(label);
+  }
+  return out;
+}
 // The strip whose fader or pan knob is being held right now. While one is, the plots draw that
 // track at full strength and everything else faded back, so you can see what you are moving in
 // among the rest - the reason to have the plots and the controls on one panel at all.
@@ -21514,8 +21532,8 @@ const mixerFaderToGain = (v) => (v <= 0 ? 0 : (v / MIXER_FADER_UNITY) ** MIXER_F
 const mixerGainToFader = (g) => (g <= 0 ? 0 : mixerClamp(MIXER_FADER_UNITY * g ** (1 / MIXER_FADER_EXP), 0, 1));
 
 // The mixer is deck A's: its strips wear the track's one color (see trackColor).
-function mixerColorFor(label) {
-  return trackColor('a', label);
+function mixerColorFor(label, deck = 'a') {
+  return trackColor(deck, label);
 }
 
 // Padded to one width, with a sign on every reading but zero (a figure space there), so the
@@ -21587,16 +21605,11 @@ function toggleMixer() {
 
 async function openMixer() {
   if (mixerState) return;
-  // Not during DJ mode: the mixer arms a meter tap + band analyzer for EVERY playing track,
-  // and with two full songs up that spike is an audible glitch on the very set being performed
-  // (reported 2026-08-24). The desk strip is the performance surface; this modal is for
-  // composing. Refused with a line rather than silently - warn, don't block sound.
-  if (mixModeOn) {
-    logLine('the mixer stays closed during DJ mode (its per-track meters across two songs glitch the audio) - use the desk strip', true);
-    return;
-  }
   mixerBackdrop.classList.remove('hidden');
   mixerState = {
+    // Whose tracks: deck A's, or in DJ mode the armed deck's - followed as the arming moves (see
+    // mixerFollowDeck), and only that deck's playing tracks are analyzed.
+    deck: mixModeOn ? djActiveDeck : 'a',
     strips: new Map(),
     order: [], // strip labels in code order - the palette walk and the draw order
     aside: new Set(), // ...of those, the groups standing aside for their own members' analyzers
@@ -21618,6 +21631,7 @@ async function openMixer() {
   };
   updateMixerViewBtn();
   updateMixerFreezeBtn();
+  updateMixerDeckLabel();
   sizeMixerCanvases();
   try {
     await api('POST', '/api/mixer/monitor', { on: true });
@@ -21649,7 +21663,45 @@ function closeMixer() {
   mixerUnfolded.clear(); // a group is one channel again next time the desk opens
   mixerState = null;
   mixerBackdrop.classList.add('hidden');
-  api('POST', '/api/mixer/monitor', { on: false }).catch(() => {}); // server auto-offs anyway
+  // The drawer's meters read the same monitor: it stays on while the drawer is open.
+  if (!drawerMetering()) api('POST', '/api/mixer/monitor', { on: false }).catch(() => {}); // server auto-offs anyway
+}
+
+// In DJ mode the mixer is one deck's: its title says which.
+function updateMixerDeckLabel() {
+  const title = document.getElementById('mixerTitle');
+  const deck = mixModeOn && mixerState ? mixerState.deck : null;
+  title.textContent = deck ? `mixer · deck ${deck.toUpperCase()}` : 'mixer';
+  title.classList.toggle('mixer-deck-switch', !!deck);
+  title.title = deck ? `deck ${deck === 'a' ? 'B' : 'A'}'s tracks - arms that deck` : '';
+}
+// The dialog covers both decks' panes, so the click that would arm the other deck lands here.
+document.getElementById('mixerTitle').addEventListener('click', () => {
+  if (mixModeOn && mixerState) djSetActiveDeck(mixerState.deck === 'a' ? 'b' : 'a');
+});
+
+/**
+ * The armed deck moved (see djSetActiveDeck): an open mixer in DJ mode shows that deck's tracks
+ * now - its strips, its plots, and its tracks alone analyzed (the next poll says which).
+ */
+function mixerFollowDeck() {
+  if (!mixerState) return;
+  const deck = mixModeOn ? djActiveDeck : 'a';
+  if (deck === mixerState.deck) return;
+  mixerState.deck = deck;
+  mixerState.strips = new Map();
+  mixerState.order = [];
+  mixerState.aside = new Set();
+  mixerState.serverTracks = [];
+  mixerState.renamedAway.clear();
+  mixerState.freezeMax.clear();
+  mixerState.masterTarget = null;
+  mixerState.codeGen = null;
+  mixerStripsEl.innerHTML = '';
+  mixerUnfolded.clear();
+  mixerFocus = null;
+  updateMixerDeckLabel();
+  mixerPoll().catch(() => {});
 }
 
 function updateMixerViewBtn() {
@@ -21680,7 +21732,9 @@ async function mixerPoll() {
   // mixTapIds): unfold a group and its members take the analyzers instead of the group; fold one
   // and its hidden members stop spending the per-track budget. Empty on the very first poll
   // (before the strips are built), which the server reads as "everything playing".
-  const s = await api('GET', `/api/mixer/status?strips=${encodeURIComponent(mixerAnalyzedLabels().join(','))}`);
+  const deck = mixerState.deck;
+  const s = await api('GET', `/api/mixer/status?strips=${encodeURIComponent(mixerAnalyzedLabels().map((l) => mixerKeyOf(deck, l)).join(','))}`);
+  if (!mixerState || mixerState.deck !== deck) return; // the armed deck moved while this was out
   if (!mixerState) return;
   // The server flags off when the engine restarted under it (or our first arm failed) - re-arm,
   // gently. While the engine is down this fails and the note below says so.
@@ -21694,7 +21748,7 @@ async function mixerPoll() {
   }
   if (s.bandFreqs?.length) mixerState.bandFreqs = s.bandFreqs;
 
-  const tracks = s.tracks ?? [];
+  const tracks = mixerDeckTracks(s.tracks, deck);
   // A renamed-away label is forgotten the moment the engine stops reporting it - i.e. as soon as
   // the eval that carried the new name landed.
   for (const l of mixerState.renamedAway) if (!tracks.includes(l)) mixerState.renamedAway.delete(l);
@@ -21704,14 +21758,14 @@ async function mixerPoll() {
   refreshMixerStrips();
 
   for (const strip of mixerState.strips.values()) {
-    const batch = s.levels?.[strip.label] ?? [];
+    const batch = s.levels?.[mixerKeyOf(deck, strip.label)] ?? [];
     const m = strip.meter;
     m.tPeakL = 0; m.tRmsL = 0; m.tPeakR = 0; m.tRmsR = 0;
     for (const r of batch) {
       m.tPeakL = Math.max(m.tPeakL, r.peakL); m.tRmsL = Math.max(m.tRmsL, r.rmsL);
       m.tPeakR = Math.max(m.tPeakR, r.peakR); m.tRmsR = Math.max(m.tRmsR, r.rmsR);
     }
-    strip.bandTarget = s.spec?.[strip.label] ?? null;
+    strip.bandTarget = s.spec?.[mixerKeyOf(deck, strip.label)] ?? null;
     if (mixerState.freeze) accumMixerFreeze(strip.label, strip.bandTarget);
   }
   mixerState.masterTarget = s.spec?.['*'] ?? null;
@@ -21749,9 +21803,19 @@ function accumMixerFreeze(key, frame) {
 // track until the re-eval landed and every other strip blinked out and back. Membership tracks
 // the CODE, which changes the instant you click; only the dimming below reads the engine.
 function mixerStripLabels() {
-  const playing = mixerState.serverTracks;
-  const blocks = labelsMod ? labelsMod.splitLabeledBlocks(cm.getValue()) : [];
-  const known = new Set([...mixerKnownTracks, ...playing]);
+  return mixerState.deck === 'b'
+    ? stripLabelsOf(mixerState.serverTracks, mixerUnfolded, mixerEdOf('b'), mixerKnownTracksB)
+    : stripLabelsOf(mixerState.serverTracks, mixerUnfolded);
+}
+
+/**
+ * The strips a desk of the code's tracks shows - the full mixer's, and the code view's drawer's:
+ * `playing` the labels the engine reports, `unfolded` the groups opened onto their members. See
+ * mixerStripLabels for the rule.
+ */
+function stripLabelsOf(playing, unfolded, ed = cm, knownTracks = mixerKnownTracks) {
+  const blocks = labelsMod ? labelsMod.splitLabeledBlocks(ed.getValue()) : [];
+  const known = new Set([...knownTracks, ...playing]);
   const inStrip = new Set(playing);
   for (const b of blocks) if (known.has(b.label)) inStrip.add(b.label);
   const codeOrder = blocks.map((b) => b.label);
@@ -21770,7 +21834,7 @@ function mixerStripLabels() {
   // Hidden while any group above it is still folded. The root is not a fold - everything is under
   // it - so it never hides anything.
   const hidden = (l) => groupsMod && groupsMod.ancestorsOf(l, parents)
-    .some((a) => groups.has(a) && a !== groupsMod.GROUP_ROOT && !mixerUnfolded.has(a));
+    .some((a) => groups.has(a) && a !== groupsMod.GROUP_ROOT && !unfolded.has(a));
   const order = groupsMod ? groupsMod.groupOrder(codeOrder, tree).map((o) => o.label) : codeOrder;
   const treePos = (l) => { const i = order.indexOf(l); return i < 0 ? order.length + pos(l) : i; };
   const shown = [...inStrip].filter((l) => !hidden(l)).sort((a, b) => treePos(a) - treePos(b));
@@ -21781,7 +21845,7 @@ function mixerStripLabels() {
   //
   // Only while its members are actually on the desk: an unfolded group with nothing showing has
   // nobody standing in for it, and going dark there would be a strip that just stops working.
-  const aside = new Set(shown.filter((l) => groups.has(l) && mixerUnfolded.has(l)
+  const aside = new Set(shown.filter((l) => groups.has(l) && unfolded.has(l)
     && shown.some((m) => (parents.get(m) ?? null) === l)));
   return { order: shown, aside };
 }
@@ -21806,37 +21870,43 @@ function mixerAnalyzedLabels() {
 // code's values into the controls. Called from every poll and (debounced) from every buffer
 // edit - but the code-derived work re-runs only when the buffer or the server's track list
 // moved, keyed on CodeMirror's change generation, so an idle open mixer costs the polls alone.
-function refreshMixerStrips() {
-  const gen = cm.changeGeneration();
-  const tracksKey = mixerState.serverTracks.join('\n');
-  if (gen === mixerState.codeGen && tracksKey === mixerState.tracksKey) return;
-  mixerState.codeGen = gen;
-  mixerState.tracksKey = tracksKey;
-  const { order: labels, aside } = mixerStripLabels();
-  mixerState.aside = aside;
+// `desk` is the full mixer's state, or the code view drawer's (see codeMixerDesk): the same strips.
+function refreshMixerStrips(desk = mixerState) {
+  const ed = mixerEdOf(desk.deck);
+  const gen = ed.changeGeneration();
+  const tracksKey = desk.serverTracks.join('\n');
+  if (gen === desk.codeGen && tracksKey === desk.tracksKey) return;
+  desk.codeGen = gen;
+  desk.tracksKey = tracksKey;
+  const { order: labels, aside } = stripLabelsOf(desk.serverTracks, desk.unfolded ?? mixerUnfolded, ed, desk.deck === 'b' ? mixerKnownTracksB : mixerKnownTracks);
+  desk.aside = aside;
   // A strip that stops being analyzed must not leave its last curve frozen on the plot.
-  for (const l of aside) mixerState.freezeMax.delete(l);
-  if (labels.join('\n') !== mixerState.order.join('\n')) {
-    const kept = mixerState.strips;
-    mixerState.strips = new Map();
-    mixerState.order = labels;
-    mixerStripsEl.innerHTML = '';
+  for (const l of aside) desk.freezeMax?.delete(l);
+  if (labels.join('\n') !== desk.order.join('\n')) {
+    const kept = desk.strips;
+    desk.strips = new Map();
+    desk.order = labels;
+    const host = desk.stripsEl ?? mixerStripsEl;
+    host.innerHTML = '';
     for (const label of labels) {
-      const strip = kept.get(label) ?? buildMixerStrip(label);
-      mixerState.strips.set(label, strip);
-      mixerStripsEl.appendChild(strip.el);
+      const strip = kept.get(label) ?? buildMixerStrip(label, desk);
+      desk.strips.set(label, strip);
+      host.appendChild(strip.el);
     }
   }
-  syncMixerFromCode();
+  syncMixerFromCode(desk);
 }
 
-function buildMixerStrip(label) {
+function buildMixerStrip(label, desk = mixerState) {
   const dpr = window.devicePixelRatio || 1;
-  const color = mixerColorFor(label);
+  const unfolded = desk.unfolded ?? mixerUnfolded;
+  const meterH = desk.meterH ?? MIXER_METER_PX;
+  const deck = desk.deck ?? 'a';
+  const color = mixerColorFor(label, deck);
   const el = document.createElement('div');
   // A strip inside an unfolded group is drawn pulled in against the group's, which is the only
   // thing that says the two belong together once the desk is a flat row of channels.
-  const stripBlocks = labelsMod ? labelsMod.splitLabeledBlocks(cm.getValue()) : [];
+  const stripBlocks = labelsMod ? labelsMod.splitLabeledBlocks(mixerEdOf(deck).getValue()) : [];
   const inGroup = stripBlocks.some((b) => b.label === label && b.parent != null);
   const isGroup = stripBlocks.some((b) => b.label === label && b.group && b.bodyStart != null);
   el.className = `mixer-strip${inGroup ? ' mixer-strip-variant' : ''}`;
@@ -21861,16 +21931,16 @@ function buildMixerStrip(label) {
     const caret = document.createElement('button');
     caret.className = 'small mixer-ms-btn'; // the M/S buttons' size and weight - it is the same kind of control
     const sync = () => {
-      const open = mixerUnfolded.has(label);
+      const open = unfolded.has(label);
       caret.textContent = open ? '▾' : '▸';
       caret.title = open ? `fold ${label}'s channels away` : `show the channels inside ${label}`;
     };
     caret.addEventListener('click', () => {
-      if (mixerUnfolded.has(label)) mixerUnfolded.delete(label);
-      else mixerUnfolded.add(label);
+      if (unfolded.has(label)) unfolded.delete(label);
+      else unfolded.add(label);
       sync();
-      mixerState.codeGen = null; // the strip list is keyed on the buffer; this changed neither
-      refreshMixerStrips();
+      desk.codeGen = null; // the strip list is keyed on the buffer; this changed neither
+      refreshMixerStrips(desk);
     });
     sync();
     name.append(caret);
@@ -21895,7 +21965,7 @@ function buildMixerStrip(label) {
   fader.title = 'output level — writes .postgain(x) onto this block';
   const meterCanvas = document.createElement('canvas');
   meterCanvas.className = 'mixer-meter';
-  meterCanvas.width = 26 * dpr; meterCanvas.height = 140 * dpr;
+  meterCanvas.width = 26 * dpr; meterCanvas.height = meterH * dpr;
   meterCanvas.getContext('2d').setTransform(dpr, 0, 0, dpr, 0, 0);
   body.append(fader, meterCanvas);
 
@@ -21926,7 +21996,7 @@ function buildMixerStrip(label) {
   el.append(name, msRow, body, dbLabel, knobRow, knobLabelRow, bassBtn);
 
   const strip = {
-    label, color, el, fader, meterCanvas, dbLabel, knobs, muteBtn, soloBtn, bassBtn, nameText,
+    label, deck, color, el, fader, meterCanvas, meterH, dbLabel, knobs, muteBtn, soloBtn, bassBtn, nameText,
     gain: 1, gone: false, muted: false, soloed: false,
     renaming: false, // the name is swapped for its edit box (see startMixerRename)
     bassmono: 0, // Hz, 0 = off
@@ -22059,13 +22129,14 @@ function queueMixerWrite(strip, name, value) {
     strip.writeTimer[name] = null;
     const v = strip.pendingWrite[name];
     strip.pendingWrite[name] = null;
-    if (v != null) applyMixerTrim(strip.label, name, v);
+    if (v != null) applyMixerTrim(strip.label, name, v, strip.deck);
   }, MIXER_WRITE_THROTTLE_MS);
 }
 
-function applyMixerTrim(label, name, value) {
+function applyMixerTrim(label, name, value, deck = 'a') {
   if (!mixctlMod) return false;
-  const code = cm.getValue();
+  const ed = mixerEdOf(deck);
+  const code = ed.getValue();
   const edit = mixctlMod.trimEdit(code, label, name, mixctlMod.formatTrim(value));
   if (!edit) {
     logLine(`mixer: couldn't find a block "${label}" to write .${name}() into - re-evaluate and try again`, true);
@@ -22073,11 +22144,11 @@ function applyMixerTrim(label, name, value) {
   }
   mixerSuppressSync = true;
   try {
-    cm.replaceRange(edit.text, cm.posFromIndex(edit.from), cm.posFromIndex(edit.to));
+    ed.replaceRange(edit.text, ed.posFromIndex(edit.from), ed.posFromIndex(edit.to));
   } finally {
     mixerSuppressSync = false;
   }
-  mixerScheduleEval();
+  mixerScheduleEval(deck);
   return true;
 }
 
@@ -22099,9 +22170,9 @@ let mixerHold = null; // { label, name, value, postedAt } while a control is hel
 const MIXER_HOLD_POST_MS = 30; // the scheduler's own poll interval - posting faster is wasted
 
 /** Can this control be auditioned live, or does the code modulate it natively? */
-function mixerHoldable(label, name) {
+function mixerHoldable(label, name, deck = 'a') {
   if (!mixctlMod) return false;
-  const trim = mixctlMod.readTrim(cm.getValue(), label, name); // null when the block isn't in the buffer
+  const trim = mixctlMod.readTrim(mixerEdOf(deck).getValue(), label, name); // null when the block isn't in the buffer
   return !!trim && !trim.patterned;
 }
 
@@ -22113,7 +22184,8 @@ function armMixerHold(strip, name) {
   // than dropping the value it was holding. Safe to leave running - it takes the old hold and
   // clears `mixerHold` before its first await, so what we assign below is untouched by it.
   if (mixerHold?.value != null) releaseMixerHold().catch(() => {});
-  mixerHold = strip.gone || !mixerHoldable(strip.label, name) ? null : { label: strip.label, name, value: null, postedAt: 0 };
+  const deck = strip.deck ?? 'a';
+  mixerHold = strip.gone || !mixerHoldable(strip.label, name, deck) ? null : { label: strip.label, deck, name, value: null, postedAt: 0 };
 }
 
 // One new value from a drag: into the engine if this control holds, into the code if it doesn't.
@@ -22129,7 +22201,7 @@ function mixerDragValue(strip, name, value) {
   if (!first && now - mixerHold.postedAt < MIXER_HOLD_POST_MS) return;
   mixerHold.postedAt = now;
   const held = mixerHold;
-  api('POST', '/api/channelHold', { trackId: held.label, name, value }).then((r) => {
+  api('POST', '/api/channelHold', { trackId: mixerKeyOf(held.deck, held.label), name, value }).then((r) => {
     // Refused - the control became natively modulated between the grab and now. Drop the hold so
     // the rest of the drag writes code instead, which is the path that can express a modulator.
     if (r?.why && mixerHold === held) {
@@ -22148,15 +22220,15 @@ async function releaseMixerHold() {
   mixerHold = null; // before any await, so a drag starting now gets a hold of its own
   if (!held || held.value == null) return; // never moved: nothing was posted, nothing to write
   try {
-    if (applyMixerTrim(held.label, held.name, held.value)) {
+    if (applyMixerTrim(held.label, held.name, held.value, held.deck)) {
       clearTimeout(mixerEvalTimer);
       mixerEvalTimer = null;
-      await evaluate(false);
+      await evalDeckOf(mixerEdOf(held.deck), false);
     }
   } finally {
     // Handed back even if the write or the eval threw. A hold nobody releases is a track stuck at
     // the level your hand was at until the lease times out - a worse failure than the one above.
-    api('POST', '/api/channelHold', { trackId: held.label, name: held.name, value: null }).catch(() => {});
+    api('POST', '/api/channelHold', { trackId: mixerKeyOf(held.deck, held.label), name: held.name, value: null }).catch(() => {});
   }
 }
 
@@ -22200,7 +22272,9 @@ function startMixerRename(strip) {
 function applyMixerRename(strip, to) {
   if (!mixctlMod) return;
   const from = strip.label;
-  const res = mixctlMod.renameEdits(cm.getValue(), from, to);
+  const deck = strip.deck ?? 'a';
+  const ed = mixerEdOf(deck);
+  const res = mixctlMod.renameEdits(ed.getValue(), from, to);
   if (res.error) {
     logLine(`mixer: ${res.error}`, true);
     return;
@@ -22209,14 +22283,14 @@ function applyMixerRename(strip, to) {
   try {
     // Back to front, so an earlier edit never shifts a later one's offsets.
     for (const edit of [...res.edits].reverse()) {
-      cm.replaceRange(edit.text, cm.posFromIndex(edit.from), cm.posFromIndex(edit.to));
+      ed.replaceRange(edit.text, ed.posFromIndex(edit.from), ed.posFromIndex(edit.to));
     }
   } finally {
     mixerSuppressSync = false;
   }
   // The painter, if it is up, has its own copy of the clips those edits just renamed in the
   // buffer: bring it into step. One track, one row, so a rename moves exactly one thing.
-  if (arState && arrangeMod) {
+  if (arState && arrangeMod && arDeck === deck) {
     arApplyRename(new Map([[from, to]]));
     arRefreshRows();
     drawArrange();
@@ -22224,10 +22298,11 @@ function applyMixerRename(strip, to) {
   // Both lists that decide who gets a strip, moved over now rather than an eval and a poll from
   // now: otherwise the track you just named loses its strip until the engine reports it back,
   // and the old name keeps one until the engine drops it.
-  mixerKnownTracks = mixerKnownTracks.map((l) => (l === from ? to : l));
+  if (deck === 'b') mixerKnownTracksB = mixerKnownTracksB.map((l) => (l === from ? to : l));
+  else mixerKnownTracks = mixerKnownTracks.map((l) => (l === from ? to : l));
   // Closing the panel blurs the box, which commits: the code edit above still stands, there is
   // just no strip left to keep in step with it.
-  if (mixerState) {
+  if (mixerState && mixerState.deck === deck) {
     mixerState.serverTracks = mixerState.serverTracks.filter((l) => l !== from);
     mixerState.renamedAway.add(from);
     mixerState.renamedAway.delete(to); // renamed back before the engine caught up - `to` is live again
@@ -22235,46 +22310,57 @@ function applyMixerRename(strip, to) {
     refreshMixerStrips();
   }
   logLine(`mixer: renamed "${from}" to "${to}"${res.refs ? ` (${res.refs} source reference(s) updated)` : ''}`, 'ok');
-  mixerScheduleEval();
+  mixerScheduleEval(deck);
 }
 
 // Mute/solo rewrite the block's label marker (`_bass:` / `Sbass:`) - the same switch you'd type.
 function applyMixerFlags(strip, flags) {
   if (!mixctlMod || strip.gone) return;
-  const edit = mixctlMod.flagEdit(cm.getValue(), strip.label, flags);
+  const deck = strip.deck ?? 'a';
+  const ed = mixerEdOf(deck);
+  const edit = mixctlMod.flagEdit(ed.getValue(), strip.label, flags);
   if (!edit) {
     logLine(`mixer: "${strip.label}" has no label to mark - name the block to mute/solo it here`, true);
     return;
   }
   mixerSuppressSync = true;
   try {
-    cm.replaceRange(edit.text, cm.posFromIndex(edit.from), cm.posFromIndex(edit.to));
+    ed.replaceRange(edit.text, ed.posFromIndex(edit.from), ed.posFromIndex(edit.to));
   } finally {
     mixerSuppressSync = false;
   }
-  refreshMixerStrips(); // the buttons (and possibly the strip list) change right away
-  mixerScheduleEval();
+  // The buttons (and possibly the strip list) change right away, on whichever desk is up.
+  if (mixerState && mixerState.deck === deck) refreshMixerStrips();
+  if (deck === 'a') codeMixerRefresh(true);
+  mixerScheduleEval(deck);
 }
 
 // A trim isn't set until it *sounds*: same debounced evaluate(false) the LFO editor uses - a
 // stopped clock stays stopped, a running one picks the new level up.
-function mixerScheduleEval() {
+// `deck`'s code: deck B's evaluates through its own path.
+function mixerScheduleEval(deck = 'a') {
+  if (deck === 'b') {
+    clearTimeout(mixerEvalTimerB);
+    mixerEvalTimerB = setTimeout(() => { mixerEvalTimerB = null; evalDeckOf(mixerEdOf('b'), false); }, MIXER_EVAL_DEBOUNCE_MS);
+    return;
+  }
   clearTimeout(mixerEvalTimer);
   mixerEvalTimer = setTimeout(() => { mixerEvalTimer = null; evaluate(false); }, MIXER_EVAL_DEBOUNCE_MS);
 }
+let mixerEvalTimerB = null;
 
 // The reverse direction: hand edits to the buffer move the faders and the mute/solo lights, so
 // the mixer never reverts a value someone typed. Controls mid-drag are left alone.
-function syncMixerFromCode() {
-  if (!mixerState || !mixctlMod) return;
-  const code = cm.getValue();
+function syncMixerFromCode(desk = mixerState) {
+  if (!desk || !mixctlMod) return;
+  const code = mixerEdOf(desk.deck).getValue();
   const ctx = mixctlMod.analyze(code); // one lex serves every strip's reads below
   // "Silenced" is read off the CODE, not off the engine's playing set: the code is what the
   // buttons just changed, and the engine is a debounce and a poll behind it. Reading the engine
   // here dimmed every name for half a second after each mute, and all of them whenever the
   // engine was between evals.
   const anySolo = ctx.blocks.some((b) => b.soloed && !b.muted);
-  for (const strip of mixerState.strips.values()) {
+  for (const strip of desk.strips.values()) {
     const gain = mixctlMod.readTrim(code, strip.label, 'postgain', undefined, ctx);
     const block = ctx.blocks.find((b) => b.label === strip.label);
     strip.gone = !gain;
@@ -22305,7 +22391,7 @@ function syncMixerFromCode() {
     }
     // Unfolded, a group hands its analyzer to its members (see mixerStripLabels) - so its meter
     // and its curve are theirs now, and the strip says which rather than reading as a dead one.
-    const aside = mixerState.aside?.has(strip.label) ?? false;
+    const aside = desk.aside?.has(strip.label) ?? false;
     strip.el.classList.toggle('mixer-strip-aside', aside);
     strip.el.title = aside ? `${strip.label}'s channels are showing, so they carry the meters - fold it to meter the group itself` : '';
     if (!strip.dragGain && !strip.writeTimer.postgain) {
@@ -22425,7 +22511,7 @@ function stepBandFrame(disp, target, dt) {
 
 function drawStripMeter(strip, colors) {
   const ctx = strip.meterCanvas.getContext('2d');
-  const w = 26, h = 140;
+  const w = 26, h = strip.meterH ?? MIXER_METER_PX;
   ctx.clearRect(0, 0, w, h);
   const m = strip.meter;
   const barW = 10, gap = 2;
@@ -22770,7 +22856,18 @@ document.getElementById('mixerOpenBtn').addEventListener('click', openMixer);
 // in space the deck chrome wanted).
 document.getElementById('viewDjBtn').addEventListener('click', () => toggleMixMode());
 mixerBackdrop.addEventListener('mousedown', (e) => {
-  if (e.target === mixerBackdrop) closeMixer();
+  if (e.target !== mixerBackdrop) return;
+  // In DJ mode a click over a deck's pane arms that deck, as it would with the mixer closed, and
+  // the mixer moves to its tracks (see mixerFollowDeck); anywhere else closes it.
+  if (mixModeOn) {
+    const under = document.elementsFromPoint(e.clientX, e.clientY);
+    const pane = under.find((el) => el.id === 'editorPane' || el.id === 'deckBPane');
+    if (pane) {
+      djSetActiveDeck(pane.id === 'deckBPane' ? 'b' : 'a');
+      return;
+    }
+  }
+  closeMixer();
 });
 document.addEventListener('keydown', (e) => {
   if (!mixerState || e.key !== 'Escape') return;
@@ -22816,7 +22913,7 @@ for (const ev of ['pointerup', 'pointercancel']) {
     }
   });
 }
-cm.on('change', scheduleMixerSync);
+onEveryDeck((ed) => ed.on('change', scheduleMixerSync));
 
 // ---------------------------------------------------------------------------------------------
 // Transport
@@ -22990,6 +23087,7 @@ function renderTracks(result) {
   // The mixer's memory of which labels are TRACKS (muted ones included) - what lets a strip
   // outlive its own mute button. See the mixer section.
   mixerKnownTracks = result.tracks.map((t) => t.label);
+  if (result.deck !== 'b') queueMicrotask(() => codeMixerRefresh(true));
   trackInfo.innerHTML = '';
   for (const t of result.tracks) {
     const head = document.createElement('div');
@@ -33090,7 +33188,10 @@ addBuiltinHotkey('rollKeys', () => { if (prState) prSetKeyboard(!prKbOn); else l
 // browser quitting, and no page gets to intercept it.
 addBuiltinHotkey('quantize', () => (prState ? prQuantize() : logLine(`open a piano roll first - ${hotkeyLabel('quantize')} quantizes the roll on screen`, true)));
 
-// app+g - open/close the mixer (mirrors settings → open mixer…).
+// app+g - open/fold the mixer drawer under the code. In DJ mode the desk owns the drawer's row,
+// and the key opens and closes the full mixer instead, on the armed deck's tracks.
+addBuiltinHotkey('mixDrawer', () => (mixModeOn ? toggleMixer() : toggleCodeMixer()));
+// The full mixer: no chord by default (settings → open mixer…), one can be learned for it.
 addBuiltinHotkey('mixer', () => toggleMixer());
 
 // ---------------------------------------------------------------------------------------------
@@ -33673,7 +33774,6 @@ async function openMixMode() {
     logLine(e.message ?? String(e), true);
   }
   preMix = { code: cm.getValue(), savedName: currentSavedName, wipSession: wipSessionId };
-  if (mixerState) closeMixer(); // the modal's meter load is the audio glitch openMixer refuses
   // The page has to be put away and re-opened rather than left standing: it was drawn against one
   // full-width pane and the layout is about to become two columns, and where it sits is decided
   // when it opens (the .arrange-deck-* rules). Deck A's arrange switch reopens it in its new half.
@@ -33682,6 +33782,8 @@ async function openMixMode() {
   djTellServer(true); // from here the clock is the desk's, and setbpm() is metadata
   syncPreviewRouting(); // auditions move to the headphone cue, or stop being allowed at all
   document.body.classList.add('mix-on');
+  codeMixerApply(); // the desk owns the drawer's row now: the drawer's polling stops
+  updateMixerDeckLabel(); // an open mixer is the armed deck's from here
   arReflectView();
   deckBPaneEl.classList.remove('hidden');
   mixStripEl.classList.remove('hidden');
@@ -33873,6 +33975,9 @@ function closeMixMode() {
   syncPreviewRouting(); // back to the default output - off the desk there is nothing to protect
   mixPushStop();
   document.body.classList.remove('mix-on');
+  codeMixerApply(); // back in the code view: the drawer as it was left
+  mixerFollowDeck(); // an open mixer is deck A's again
+  updateMixerDeckLabel();
   arReflectView();
   deckBPaneEl.classList.add('hidden');
   mixStripEl.classList.add('hidden');
@@ -35572,8 +35677,10 @@ function djSetActiveDeck(deck) {
     document.getElementById(d === 'a' ? 'editorPane' : 'deckBPane')
       .classList.toggle('deck-active', mixModeOn && d === djActiveDeck);
   }
+  mixerFollowDeck();
 }
 document.getElementById('editorPane').addEventListener('pointerdown', () => djSetActiveDeck('a'), true);
+// (djSetActiveDeck's last word: an open mixer follows the armed deck - see mixerFollowDeck.)
 document.getElementById('deckBPane').addEventListener('pointerdown', () => djSetActiveDeck('b'), true);
 
 function djSetZoom(deck) {
@@ -35813,6 +35920,7 @@ async function evalDeckB(start, how) {
     setPatchGroove(result.groove ?? null, 'b');
     if (arDeck === 'b') arSetClock(result.arrange ?? null); // deck B's own song clock, for the playhead
     noteCodeTrackColors('b', result.tracks);
+    mixerKnownTracksB = result.tracks.map((t) => t.label); // what the mixer lists for deck B (see mixerKnownTracks)
     recolorTracks();
     songEndSetClock('b', result.arrange ?? null);
     refreshDevicePanel(); // ...the open device window may be one of deck B's
@@ -39937,7 +40045,7 @@ function orgPlaylistMenu(p, x, y) {
 /**
  * A new, empty set. Asked for through the app's own dialog rather than native prompt(), which is
  * unstyled where every other question poptart asks is not - and which the desktop shell does not
- * implement at all. Resolves the playlist, or null if the dialog was cancelled.
+ * implement at all. Resolves the playlist, or null if the dialog was canceled.
  */
 async function orgNewPlaylist() {
   const name = await askText('A new playlist.', {
@@ -41493,6 +41601,14 @@ function openEditorMenu(ed, e) {
         ? 'trace it on the controller: its first item, the last of the first row, the far corner'
       : `the next ${learnable.kind === 'toggle' || learnable.kind === 'button' ? 'key, pad or button' : 'knob or fader'} you move drives this ${learnable.kind}()`]);
   }
+  // A track's label: its mute, the way a click on the label presses it, learned on a controller.
+  // Out of DJ mode, where deck A's buffer is the only one up.
+  const labelHit = !selected && e && !mixModeOn
+    ? labelTokenTrackAt(ed, ed.indexFromPos(ed.coordsChar({ left: e.clientX, top: e.clientY }, 'window')))
+    : null;
+  if (labelHit) {
+    items.unshift(['learn from a controller', () => learnTrackControl(labelHit, 'mute'), `the next key, pad or button you press mutes and unmutes ${labelHit} on the bar`]);
+  }
   // A number under the caret, drawn as a control: inside a `.param()` it takes the device
   // control's range and curve, elsewhere a range the number fits in.
   const lit = selected ? null : numberLiteralAt(ed);
@@ -42124,7 +42240,7 @@ async function openReplay(id) {
     if (!entries?.length) return;
     if (replayView) closeReplay();
     // A night that used both decks needs both decks. Opening DJ mode asks about the current song
-    // first, and can be cancelled - in which case there is nowhere to put deck B's half.
+    // first, and can be canceled - in which case there is nowhere to put deck B's half.
     if (entries.some((e) => e.deck === 'b') && !mixModeOn) {
       await openMixMode();
       if (!mixModeOn) return;
@@ -42471,6 +42587,395 @@ replayRetentionSelect.addEventListener('change', async () => {
     refreshReplayRetention();
   }
 });
+
+// ---------------------------------------------------------------------------------------------
+// The code view's mixer drawer: the full mixer's channel strips (settings → open mixer…), docked under the
+// code where DJ mode keeps its desk and folded to the same rail - app+G opens and folds it. They are
+// the same strips, built and kept in step by the same code (buildMixerStrip, refreshMixerStrips,
+// syncMixerFromCode, drawStripMeter) over a desk of their own, with a shorter fader and meter. So
+// they do what the full mixer's do: the fader writes .postgain(), M and S rewrite the label and
+// evaluate, the knobs write width and pan, the name renames.
+//
+// Right-click on a strip's M, S or fader, or on a track's label (its mute), learns a controller for
+// it - kept by the host beside the desk's own mappings (see /api/mixer/midi) and lit on the
+// controller while the track is muted or soloed.
+// ---------------------------------------------------------------------------------------------
+
+const CODE_MIXER_KEY = 'poptartCodeMixer'; // open or folded: desk furniture, kept per browser
+const CODE_MIXER_HEIGHT_KEY = 'poptartCodeMixerMeter'; // how tall its faders and meters were dragged
+// The faders' and meters' height (--code-mixer-meter-h in the css): the drawer's top edge drags it
+// between these, the default the shortest; the rest of a strip keeps its size.
+const CODE_MIXER_METER_PX = 64;
+const CODE_MIXER_METER_MAX_PX = 400;
+const CODE_MIXER_EDITOR_MIN_PX = 160; // what a drag leaves the editor at least
+const codeMixerEl = document.getElementById('codeMixer');
+const codeMixerRail = document.getElementById('codeMixerRail');
+// The drawer's desk: what refreshMixerStrips and syncMixerFromCode take in place of mixerState.
+const codeMixerDesk = {
+  deck: 'a', // the code view's: deck A, the only one outside DJ mode
+  strips: new Map(),
+  order: [],
+  aside: new Set(),
+  serverTracks: [],
+  unfolded: new Set(), // its own: a group opened here is not opened in the full mixer
+  stripsEl: document.getElementById('codeMixerStrips'),
+  meterH: CODE_MIXER_METER_PX,
+  codeGen: null,
+  tracksKey: null,
+};
+const codeMixer = { open: false, pollTimer: 0, raf: 0, lastDrawAt: 0, syncTimer: 0 };
+// The track controls learned on a controller, as the host keeps them: [{ deck, label, ctl, bind, device }].
+let trackMidiBinds = [];
+let trackMidiUnlisten = null;
+let trackLearnStop = null;
+
+try {
+  codeMixer.open = localStorage.getItem(CODE_MIXER_KEY) === '1';
+  const h = Number(localStorage.getItem(CODE_MIXER_HEIGHT_KEY));
+  if (Number.isFinite(h) && h > 0) codeMixerDesk.meterH = Math.round(Math.min(CODE_MIXER_METER_MAX_PX, Math.max(CODE_MIXER_METER_PX, h)));
+} catch {
+  /* no storage: folded, at the default height */
+}
+
+/**
+ * The faders and meters `px` tall: the css, and each meter's bitmap, which is drawn at that height.
+ * Resizing a canvas clears it, so the meters are drawn again at once, in the same frame - left to
+ * the next tick of the drawing loop, every step of a drag showed them blank.
+ */
+function codeMixerSetMeterH(px) {
+  const h = Math.round(px);
+  if (h === codeMixerDesk.meterH && codeMixerEl.style.getPropertyValue('--code-mixer-meter-h')) return;
+  codeMixerDesk.meterH = h;
+  codeMixerEl.style.setProperty('--code-mixer-meter-h', `${h}px`);
+  const dpr = window.devicePixelRatio || 1;
+  let resized = false;
+  for (const strip of codeMixerDesk.strips.values()) {
+    if (strip.meterH === h) continue;
+    strip.meterH = h;
+    strip.meterCanvas.height = h * dpr;
+    strip.meterCanvas.getContext('2d').setTransform(dpr, 0, 0, dpr, 0, 0);
+    resized = true;
+  }
+  if (resized) codeMixerDraw(0);
+}
+codeMixerSetMeterH(codeMixerDesk.meterH);
+
+// The top edge, DJ mode's seam: dragged, the faders and meters follow the pointer and the editor
+// gives up or takes back the height - nothing else moves. Kept in this browser; a double-click
+// puts the default back.
+{
+  const edge = document.getElementById('codeMixerResize');
+  let drag = null;
+  let frame = 0;
+  const apply = () => {
+    frame = 0;
+    if (!drag) return;
+    codeMixerSetMeterH(drag.want);
+    cm.refresh();
+  };
+  edge.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    edge.setPointerCapture(e.pointerId);
+    const editor = cm.getWrapperElement().getBoundingClientRect().height;
+    drag = {
+      y: e.clientY,
+      from: codeMixerDesk.meterH,
+      max: Math.min(CODE_MIXER_METER_MAX_PX, codeMixerDesk.meterH + Math.max(0, editor - CODE_MIXER_EDITOR_MIN_PX)),
+      want: codeMixerDesk.meterH,
+    };
+    edge.classList.add('dragging');
+  });
+  edge.addEventListener('pointermove', (e) => {
+    if (!drag) return;
+    drag.want = Math.min(drag.max, Math.max(CODE_MIXER_METER_PX, drag.from + (drag.y - e.clientY)));
+    if (!frame) frame = requestAnimationFrame(apply);
+  });
+  const end = (e) => {
+    if (!drag) return;
+    if (edge.hasPointerCapture?.(e.pointerId)) edge.releasePointerCapture(e.pointerId);
+    apply();
+    drag = null;
+    edge.classList.remove('dragging');
+    try { localStorage.setItem(CODE_MIXER_HEIGHT_KEY, String(codeMixerDesk.meterH)); } catch { /* kept for this page only */ }
+  };
+  edge.addEventListener('pointerup', end);
+  edge.addEventListener('pointercancel', end);
+  edge.addEventListener('dblclick', () => {
+    codeMixerSetMeterH(CODE_MIXER_METER_PX);
+    try { localStorage.removeItem(CODE_MIXER_HEIGHT_KEY); } catch { /* kept for this page only */ }
+    cm.refresh();
+  });
+}
+
+/** Whether the drawer is showing its meters - what keeps the mixer's monitor on when the full mixer closes. */
+function drawerMetering() {
+  return codeMixer.open && !mixModeOn;
+}
+
+function toggleCodeMixer() {
+  setCodeMixerOpen(!codeMixer.open);
+}
+
+function setCodeMixerOpen(open) {
+  codeMixer.open = !!open;
+  try { localStorage.setItem(CODE_MIXER_KEY, codeMixer.open ? '1' : '0'); } catch { /* kept for this page only */ }
+  codeMixerApply();
+}
+
+// Shown or folded, and polling only while it is shown and the code view is up.
+function codeMixerApply() {
+  const shown = drawerMetering();
+  document.body.classList.toggle('code-mixer-open', codeMixer.open);
+  codeMixerEl.classList.toggle('hidden', !codeMixer.open);
+  if (shown && !codeMixer.pollTimer) {
+    api('POST', '/api/mixer/monitor', { on: true }).catch(() => {});
+    codeMixerRefresh(true);
+    codeMixerPoll();
+    codeMixer.pollTimer = setInterval(codeMixerPoll, MIXER_POLL_MS);
+    const loop = () => {
+      if (!codeMixer.pollTimer) return;
+      codeMixer.raf = requestAnimationFrame(loop);
+      const now = performance.now();
+      const since = now - codeMixer.lastDrawAt;
+      if (since < MIXER_FRAME_MS) return;
+      codeMixer.lastDrawAt = now;
+      codeMixerDraw(Math.min(since / 1000, 0.25));
+    };
+    codeMixer.raf = requestAnimationFrame(loop);
+  } else if (!shown && codeMixer.pollTimer) {
+    clearInterval(codeMixer.pollTimer);
+    cancelAnimationFrame(codeMixer.raf);
+    codeMixer.pollTimer = 0;
+    if (!mixerState) api('POST', '/api/mixer/monitor', { on: false }).catch(() => {});
+  }
+  // The editor gives the drawer its height, or takes it back.
+  cm.refresh();
+}
+codeMixerRail.addEventListener('click', () => setCodeMixerOpen(true));
+
+// The full mixer's poll, for the strips' meters alone: the drawer has no plots.
+async function codeMixerPoll() {
+  if (!drawerMetering()) return;
+  let s;
+  try {
+    // While the full mixer is open it says which strips the engine analyzes; the drawer only reads.
+    const q = mixerState ? '' : `?strips=${encodeURIComponent(codeMixerDesk.order.filter((l) => !codeMixerDesk.aside.has(l)).join(','))}`;
+    s = await api('GET', `/api/mixer/status${q}`);
+  } catch {
+    return;
+  }
+  if (!s.on) api('POST', '/api/mixer/monitor', { on: true }).catch(() => {});
+  codeMixerDesk.serverTracks = mixerDeckTracks(s.tracks, 'a');
+  codeMixerRefresh();
+  for (const strip of codeMixerDesk.strips.values()) {
+    const m = strip.meter;
+    m.tPeakL = 0; m.tRmsL = 0; m.tPeakR = 0; m.tRmsR = 0;
+    for (const r of s.levels?.[strip.label] ?? []) {
+      m.tPeakL = Math.max(m.tPeakL, r.peakL); m.tRmsL = Math.max(m.tRmsL, r.rmsL);
+      m.tPeakR = Math.max(m.tPeakR, r.peakR); m.tRmsR = Math.max(m.tRmsR, r.rmsR);
+    }
+  }
+}
+
+// The full mixer's drawing, for the strips: their meters and knobs.
+function codeMixerDraw(dt) {
+  const css = getComputedStyle(document.documentElement);
+  const colors = {
+    text: css.getPropertyValue('--text').trim() || '#ccc',
+    dim: css.getPropertyValue('--text-dim').trim() || '#888',
+    grid: css.getPropertyValue('--border').trim() || '#333',
+    accent: css.getPropertyValue('--accent').trim() || '#6cf',
+    err: css.getPropertyValue('--err').trim() || '#f66',
+  };
+  for (const strip of codeMixerDesk.strips.values()) {
+    stepStripMeter(strip, dt);
+    drawStripMeter(strip, colors);
+    for (const knob of strip.knobs.values()) drawMixerKnob(strip, knob, colors);
+  }
+}
+
+/** The strip list and the controls as the code has them now (`force`: whatever the generation says). */
+function codeMixerRefresh(force = false) {
+  if (!codeMixer.open || mixModeOn || !labelsMod) {
+    trackMidiFlags();
+    return;
+  }
+  if (force) codeMixerDesk.codeGen = null;
+  refreshMixerStrips(codeMixerDesk);
+  for (const strip of codeMixerDesk.strips.values()) codeMixerLearnable(strip);
+  trackMidiFlags();
+}
+cm.on('change', () => {
+  if (mixerSuppressSync) return;
+  clearTimeout(codeMixer.syncTimer);
+  codeMixer.syncTimer = setTimeout(() => codeMixerRefresh(), 200);
+});
+for (const ev of ['pointerup', 'pointercancel']) {
+  window.addEventListener(ev, () => {
+    for (const strip of codeMixerDesk.strips.values()) {
+      strip.dragGain = false;
+      strip.dragBass = null;
+      for (const knob of strip.knobs.values()) knob.drag = null;
+    }
+  });
+}
+
+// A strip's M, S and fader learn a controller from a right-click - wired once per strip.
+function codeMixerLearnable(strip) {
+  if (strip.learnable) return;
+  strip.learnable = true;
+  for (const [node, ctl] of [[strip.muteBtn, 'mute'], [strip.soloBtn, 'solo'], [strip.fader, 'fader']]) {
+    node.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      openTrackLearnMenu(strip.label, ctl, e.clientX, e.clientY);
+    });
+  }
+}
+
+/** `label`'s mute (`flag` 'muted') or solo ('soloed') switched, as the full mixer's buttons switch it. */
+function toggleTrackFlag(label, flag) {
+  if (!labelsMod) return;
+  const block = labelsMod.splitLabeledBlocks(cm.getValue()).find((b) => b.label === label);
+  if (!block) return;
+  const flags = { muted: !!block.muted, soloed: !!block.soloed };
+  flags[flag] = !flags[flag];
+  applyMixerFlags({ label, gone: false }, flags);
+}
+
+// ---- a track's label
+
+/** The track whose label token is at document index `idx`, or null. */
+function labelTokenTrackAt(ed, idx) {
+  if (!labelsMod) return null;
+  const code = ed.getValue();
+  for (const b of labelsMod.splitLabeledBlocks(code)) {
+    if (b.kind !== 'labeled') continue;
+    const m = NESTED_LABEL_TOKEN_RE.exec(code.slice(b.start, b.start + 120));
+    if (!m) continue;
+    const from = b.start + m[1].length;
+    if (idx >= from && idx < from + m[2].length) return b.label;
+  }
+  return null;
+}
+
+// ---- learning a controller
+
+function openTrackLearnMenu(label, ctl, x, y) {
+  const bound = trackMidiBinds.find((t) => t.deck === 'a' && t.label === label && t.ctl === ctl);
+  const items = [['learn from a controller', () => learnTrackControl(label, ctl),
+    ctl === 'fader' ? `the next knob or fader you move drives ${label}'s fader` : `the next key, pad or button you press is ${label}'s ${ctl}`]];
+  if (bound) items.push(['forget the controller', () => forgetTrackControl(label, ctl), `${label}'s ${ctl} follows ${trackBindSay(bound.bind)} now`]);
+  openCtxMenu(editorMenu, x, y, { items });
+}
+
+const trackBindSay = (b) => (b?.note != null ? `note ${b.note}` : `cc ${b?.cc?.[0] ?? '?'}`) + (b?.channel ? ` (ch ${b.channel})` : '');
+
+/** Learn: the next control moved on a controller drives `label`'s `ctl` - 'mute', 'solo' or 'fader'. */
+function learnTrackControl(label, ctl) {
+  const calls = inlineWidgetsMod?.calls;
+  if (!calls?.learnHardware) {
+    logLine('learn is still loading - try again in a moment', true);
+    return;
+  }
+  trackLearnStop?.(false);
+  if (mixLearnArmed) setMixLearn(false);
+  inlineWidgetsMod.mod.endWidgetLearn?.(true); // one learn at a time
+  const kind = ctl === 'fader' ? 'slider' : 'toggle';
+  api('POST', '/api/widgets/learn', { on: true }).catch(() => {});
+  logLine({ text: `learn ${label}'s ${ctl} - ${ctl === 'fader' ? 'move a knob or fader' : 'press a key, pad or button'} (esc to stop)`, level: 'prompt', step: 'track-learn' });
+  const learner = calls.learnHardware(kind, {
+    done: (opts, said, device) => {
+      finish(false);
+      const bind = calls.hardwareBinding(kind, opts, {});
+      if (!bind) return;
+      api('POST', '/api/mixer/midi', { deck: 'a', label, ctl, bind, device })
+        .then((r) => trackMidiTake(r?.binds))
+        .catch((e) => logLine(e.message ?? String(e), true));
+      logLine(`${label}'s ${ctl} follows ${said}`, 'ok');
+    },
+  });
+  const unlisten = listenWidgetHardware((msg) => learner.midi(msg));
+  const esc = (e) => {
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    finish(true);
+  };
+  window.addEventListener('keydown', esc, true);
+  function finish(said) {
+    learner.stop();
+    unlisten();
+    window.removeEventListener('keydown', esc, true);
+    api('POST', '/api/widgets/learn', { on: false }).catch(() => {});
+    endPrompt('track-learn');
+    if (said) logLine('learn off', 'ok');
+    trackLearnStop = null;
+  }
+  trackLearnStop = finish;
+}
+
+function forgetTrackControl(label, ctl) {
+  api('POST', '/api/mixer/midi', { deck: 'a', label, ctl, bind: null })
+    .then((r) => {
+      trackMidiTake(r?.binds);
+      logLine(`${label}'s ${ctl} follows no controller now`, 'ok');
+    })
+    .catch((e) => logLine(e.message ?? String(e), true));
+}
+
+// The bindings as the host has them: listened to while there are any.
+function trackMidiTake(binds) {
+  trackMidiBinds = Array.isArray(binds) ? binds : [];
+  if (trackMidiBinds.length && !trackMidiUnlisten) trackMidiUnlisten = listenWidgetHardware(trackMidiMessage);
+  if (!trackMidiBinds.length && trackMidiUnlisten) {
+    trackMidiUnlisten();
+    trackMidiUnlisten = null;
+  }
+  trackMidiSent = '';
+  trackMidiFlags();
+}
+
+// A bound control moved: a press on a mute or a solo switches it; a fader writes .postgain().
+const trackFaderStrips = new Map(); // label -> a strip-shaped record, for a fader with no strip drawn
+function trackMidiMessage(msg) {
+  if (msg?.deck !== 'a') return;
+  if (msg.type === 'trackPress') toggleTrackFlag(msg.label, msg.ctl === 'mute' ? 'muted' : 'soloed');
+  else if (msg.type === 'trackFader') {
+    let strip = codeMixerDesk.strips.get(msg.label) ?? trackFaderStrips.get(msg.label);
+    if (!strip) trackFaderStrips.set(msg.label, (strip = { label: msg.label, deck: 'a', gone: false, writeTimer: {}, pendingWrite: {} }));
+    const gain = mixerFaderToGain(Math.min(1, Math.max(0, Number(msg.value) || 0)));
+    if (strip.fader) {
+      strip.gain = gain;
+      strip.fader.value = Math.round(mixerGainToFader(gain) * 1000);
+      strip.dbLabel.textContent = mixerFmtDb(gain);
+    }
+    queueMixerWrite(strip, 'postgain', gain);
+  }
+}
+
+// Each bound track's color and its `_` and `S` as its label has them: what its pads are lit in,
+// and by. Sent when they change.
+let trackMidiSent = '';
+function trackMidiFlags() {
+  if (!trackMidiBinds.length || !labelsMod) return;
+  const blocks = labelsMod.splitLabeledBlocks(cm.getValue());
+  const colors = {};
+  const flags = {};
+  for (const t of trackMidiBinds) {
+    if (t.deck !== 'a') continue;
+    colors[t.label] = cssColorHex(trackColor('a', t.label));
+    const b = blocks.find((x) => x.label === t.label);
+    flags[t.label] = { muted: !!b?.muted, soloed: !!b?.soloed };
+  }
+  const text = JSON.stringify({ colors, flags });
+  if (text === trackMidiSent) return;
+  trackMidiSent = text;
+  api('POST', '/api/mixer/midi', { deck: 'a', colors, flags }).catch(() => {});
+}
+
+api('GET', '/api/mixer/midi').then((r) => trackMidiTake(r?.binds)).catch(() => {});
+codeMixerApply();
 
 // ---------------------------------------------------------------------------------------------
 // The arrangement painter - ctrl+A.
@@ -48024,3 +48529,4 @@ projectorFeedCopyBtn.addEventListener('click', async () => {
     logLine(`the projector feed is at ${projectorFeedUrl()}`, 'ok');
   }
 });
+

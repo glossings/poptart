@@ -512,6 +512,7 @@ export async function boot({
 
   const host = createHost({
     patternCore, engine, transport, evaluator, storage, samples, outputs, midi, inputs,
+    settingsStore: isolated ? null : store,
     drainNotes: () => notes.splice(0).map((m) => (m.fix || m.where || (m.level && m.level !== 'info') ? m : m.text)),
     slicing: { detectOnsets: webEngine.detectOnsets, monoOf: webEngine.monoOf },
     prebake,

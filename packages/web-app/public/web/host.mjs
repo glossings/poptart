@@ -150,8 +150,33 @@ export function createHost({
   // The prebake and the ★ library, run in the page (see prebake.mjs). Absent, both are kept and
   // said not to run.
   prebake = null,
+  // The page's key-value store, for the settings kept here rather than in a song: the code view
+  // mixer's controller mappings. Absent in a test or an isolated window, which keeps them in memory.
+  settingsStore = null,
 }) {
   const macroNames = {};
+
+  // The code view mixer's controls learned on a controller, kept beside the desk's own mappings
+  // (desk.mjs keeps those under settings/mix-midi). Loaded once, bound at once.
+  const TRACK_MIDI_KEY = 'settings/track-midi';
+  let trackMidiHeld = null;
+  const trackMidi = {
+    async load() {
+      if (trackMidiHeld) return trackMidiHeld;
+      const held = await settingsStore?.get?.(TRACK_MIDI_KEY).catch?.(() => null);
+      trackMidiHeld = Array.isArray(held) ? held : [];
+      return trackMidiHeld;
+    },
+    async save(binds) {
+      trackMidiHeld = binds;
+      await settingsStore?.put?.(TRACK_MIDI_KEY, binds)?.catch?.(() => {});
+    },
+  };
+  trackMidi.load().then((binds) => {
+    patternCore.setTrackBindings?.(binds);
+    // Learned controls work from the start, as the desk's do: the page was let use MIDI when they were learned.
+    if (binds.length && midi?.available) midi.enable().catch(() => {});
+  }).catch(() => {});
 
   /**
    * The devices in the shape the editor's plugin browser and its `synth("`/`fx("` completion
@@ -702,6 +727,24 @@ export function createHost({
       if ((body?.on || body?.bind) && midi && !midi.enabled) engine.onMidiWanted?.();
       if (body?.on !== undefined) globalThis.__poptartControllerModes?.();
       return { ok: true };
+    },
+    // The code view mixer's controls bound to a controller (see the desktop's route): kept in this
+    // browser's store beside the desk's own mappings, as the desk keeps those.
+    'GET /api/mixer/midi': async () => ({ binds: await trackMidi.load() }),
+    'POST /api/mixer/midi': async (body) => {
+      if (body?.colors !== undefined) patternCore.setTrackColors(body?.deck === 'b' ? 'b' : 'a', body.colors);
+      if (body?.flags !== undefined) patternCore.setTrackFlags(body?.deck === 'b' ? 'b' : 'a', body.flags);
+      let binds = await trackMidi.load();
+      if (body?.label && ['mute', 'solo', 'fader'].includes(body?.ctl)) {
+        const deck = body.deck === 'b' ? 'b' : 'a';
+        const rest = binds.filter((t) => !(t.deck === deck && t.label === body.label && t.ctl === body.ctl));
+        binds = body.bind ? [...rest, { deck, label: String(body.label), ctl: body.ctl, bind: body.bind, device: body.device ?? null }] : rest;
+        await trackMidi.save(binds);
+        patternCore.setTrackBindings(binds);
+        if (midi && !midi.enabled) engine.onMidiWanted?.();
+        globalThis.__poptartControllerModes?.();
+      }
+      return { binds };
     },
     // Focus: the widget the editor is on, and each deck's tracks with such a widget (see the desktop's route).
     'POST /api/widgets/focus': async (body) => {

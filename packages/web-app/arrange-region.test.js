@@ -521,7 +521,8 @@ test('renaming from a clip or the mixer goes through one path, and the painter f
   assert.match(apply, /arState\.tracks = arState\.tracks\.map\(\(t\) => map\.get\(t\) \?\? t\);/);
   // arCM, not cm: the painter rewrites the deck it is on (see openArrangePainter)
   assert.match(grab('arRenameBlock'), /const res = mixctlMod\.renameEdits\(arCM\.getValue\(\), from, to\);[\s\S]{0,900}arApplyRename\(new Map\(\[\[from, to\]\]\)\);/);
-  assert.match(grab('applyMixerRename'), /mixctlMod\.renameEdits\(cm\.getValue\(\), from, to\);[\s\S]*arApplyRename\(new Map\(\[\[from, to\]\]\)\);/);
+  // the mixer renames in the deck it shows (deck B's code in DJ mode), and the painter follows when it is on that deck
+  assert.match(grab('applyMixerRename'), /mixctlMod\.renameEdits\(ed\.getValue\(\), from, to\);[\s\S]*arApplyRename\(new Map\(\[\[from, to\]\]\)\);/);
   // the gesture: the clip menu and cmd+R put the name box over the clip's title
   assert.match(SRC, /items\.push\(\['rename…', \(\) => arRenameClip\(targets\[0\]\)/);
   assert.match(SRC, /if \(mod && e\.key\.toLowerCase\(\) === 'r'\) \{/);

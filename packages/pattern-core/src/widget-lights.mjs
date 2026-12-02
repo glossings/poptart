@@ -6,6 +6,7 @@
 //                       traces it, every pad of its shape so far is LEARNING_COLOR
 //   toggle()            lit while on
 //   button(), pads()    lit while held, and a pad for a moment after a hit
+//   a track's M or S    lit while the track is muted or soloed (see widget-midi.mjs's setTrackFlags)
 //
 // A light is a note-on on the binding's channel, its velocity the color: on a grid controller the
 // velocity picks from a palette of 128 colors, and channel 1 is a steady one. Only what changed is
@@ -22,7 +23,7 @@
 // nothing has moved yet has nowhere to send. The host turns a device's input name into its output
 // (see the hosts' `send`); this module only says what to light.
 
-import { noteBindings, bindingsGeneration, padsHeldOn, onUnboundMessage, toEditors } from './widget-midi.mjs';
+import { noteBindings, bindingsGeneration, padsHeldOn, onUnboundMessage, toEditors, trackFlagOn } from './widget-midi.mjs';
 import {
   FOCUS_ROWS, FOCUS_LAYOUTS, freePadRows, focusCells, focusNow, focusTracks, focusScroll, scrollFocus,
   focusTrackPage, pageFocusTracks, setFocus, acidPads, acidKnobLit, ACID_PAD_KNOBS, focusStepScroll,
@@ -270,12 +271,18 @@ export function desiredLights({ playhead = () => null, nowMs = Date.now(), focus
     const p = profileOf(name);
     if (p?.grid) focusLights(name, p, playhead, (num, vel, rgb) => out.set(`${name}|1|${num}`, { vel, rgb }));
   }
-  for (const { deck, at, bind, device, tracing, color } of noteBindings()) {
+  for (const { deck, at, bind, device, tracing, color, track } of noteBindings()) {
     if (!device) continue;
     const ch = bind.channel ?? 1;
     const put = (num, vel, rgb) => {
       if (Number.isInteger(num) && num >= 0 && num <= 127) out.set(`${device}|${ch}|${num}`, { vel, rgb });
     };
+    if (track) {
+      const own = hexToRgb127(color);
+      const lit = trackFlagOn(deck, track.label, track.ctl === 'mute' ? 'muted' : 'soloed');
+      put(bind.note, lit ? ON_COLOR : 0, lit ? own ?? WHITE : own ? dim(own) : BLACK);
+      continue;
+    }
     const value = widgetValue(deck, at);
     if (value === undefined) continue;
     const key = `${deck}:${at}`;

@@ -152,7 +152,11 @@ const HOTKEY_ACTIONS = [
     tip: 'opens and closes the arrangement of the deck being worked on' },
   { id: 'dj', section: 'views', label: 'DJ mode', combos: ['app+d'],
     tip: 'switches between the code view and the two-deck DJ view' },
-  { id: 'mixer', section: 'views', label: 'mixer', combos: ['app+g'],
+  { id: 'mixDrawer', section: 'views', label: 'mixer drawer', combos: ['app+g'],
+    tip: 'opens and folds the mixer\'s channel strips in a drawer under the code. In DJ mode, opens the full mixer on the armed deck' },
+  // No chord of its own: app+G is the drawer, and settings → open mixer… is the way in. One can be
+  // learned for it here like for any other action.
+  { id: 'mixer', section: 'views', label: 'full mixer', combos: [],
     tip: 'opens and closes the level meters, spectrum and stereo field for every playing track' },
   { id: 'sidebar', section: 'views', label: 'sidebar', combos: ['app+p'],
     tip: 'hides and shows the right-hand panel, keeping whichever tab was open' },

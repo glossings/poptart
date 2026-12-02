@@ -12,7 +12,7 @@ export { steadyValue } from './signal.mjs';
 export { setPatternWarn, lfoShapes, lfoPoints, withNoteGate, withEventSpan, noteGateFromGrid, sampleEnvIR, NOTE_GATE_LOOKBACK_CYCLES } from './signal.mjs';
 export { feedMidiCC, feedMidiNote, midiInUse, midiDeviceCalls } from './midi.mjs';
 // The controls drawn in the code that a MIDI controller moves (see widget-midi.mjs).
-export { onWidgetMidi, setWidgetLearn, bindWidget, traceWidget, programmerModeWanted, setWidgetColors } from './widget-midi.mjs';
+export { onWidgetMidi, setWidgetLearn, bindWidget, traceWidget, programmerModeWanted, setWidgetColors, setTrackBindings, trackBindings, setTrackColors, setTrackFlags } from './widget-midi.mjs';
 // Grid controllers switched into their programmer mode while controls are bound to them.
 export { CONTROLLER_PROFILES, profileOf, lightingOf, createControllerModes, setControllerPlatform } from './controller-modes.mjs';
 export { hexToRgb127, shades, dim, nearestVelocity, PALETTE } from './light-colors.mjs';

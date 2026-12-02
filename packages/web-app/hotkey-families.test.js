@@ -230,26 +230,32 @@ test('the defaults are the chords the app always had', () => {
   assert.equal(pc.hotkeyMatches('organize', ev('o', ALT)), true);
   assert.equal(pc.hotkeyMatches('organize', ev('o', CTRL)), false);
   assert.equal(mac.hotkeyMatches('projector', ev('F1')), true);
-  assert.equal(mac.hotkeyLabel('mixer'), '⌃G');
+  assert.equal(mac.hotkeyLabel('mixDrawer'), '⌃G');
+  // The full mixer is listed with no chord of its own (settings → open mixer…), and grouping keeps
+  // ctrl+shift+G on every platform.
+  assert.equal(mac.hotkeyLabel('mixer'), '');
+  assert.deepEqual(mac.hotkeyCombos('mixer'), []);
+  assert.equal(pc.hotkeyMatches('group', ev('g', { ...CTRL, shiftKey: true })), true);
+  assert.equal(mac.hotkeyMatches('group', ev('g', { ...CTRL, shiftKey: true })), true);
 });
 
 test('a learned chord replaces the defaults and takes the chord from whoever held it', () => {
   const p = load('MacIntel');
-  assert.deepEqual(p.setHotkey('organize', ['app+g']), ['mixer']);
+  assert.deepEqual(p.setHotkey('organize', ['app+g']), ['mixer drawer']);
   assert.equal(p.hotkeyMatches('organize', ev('g', CTRL)), true);
   assert.equal(p.hotkeyMatches('organize', ev('o', CTRL)), false);
-  assert.equal(p.hotkeyMatches('mixer', ev('g', CTRL)), false);
-  assert.equal(p.hotkeyLabel('mixer'), '');
-  // A tooltip written as {app+o} follows the action; one written as {app+g} follows the mixer,
+  assert.equal(p.hotkeyMatches('mixDrawer', ev('g', CTRL)), false);
+  assert.equal(p.hotkeyLabel('mixDrawer'), '');
+  // A tooltip written as {app+o} follows the action; one written as {app+g} follows the drawer,
   // which has no key now and so reads as written.
   assert.equal(p.expandChords('library ({app+o})'), 'library (⌃G)');
-  assert.equal(p.expandChords('{#mixer}'), 'no key');
+  assert.equal(p.expandChords('{#mixDrawer}'), 'no key');
   // Reset puts organize back on its own chord and leaves the mixer where the take left it.
   p.setHotkey('organize', null);
   assert.equal(p.hotkeyIsDefault('organize'), true);
   assert.equal(p.hotkeyMatches('organize', ev('o', CTRL)), true);
   p.resetAllHotkeys();
-  assert.equal(p.hotkeyMatches('mixer', ev('g', CTRL)), true);
+  assert.equal(p.hotkeyMatches('mixDrawer', ev('g', CTRL)), true);
 });
 
 test('taking one of two default chords leaves the other', () => {

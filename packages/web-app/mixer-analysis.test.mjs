@@ -39,7 +39,7 @@ function grab(src, name) {
 }
 
 /**
- * mixerStripLabels + mixerAnalyzedLabels over a buffer, with `open` unfolded and `playing` the
+ * mixerStripLabels (and the stripLabelsOf it reads through) + mixerAnalyzedLabels over a buffer, with `open` unfolded and `playing` the
  * engine's track list. Returns { order, aside, analyzed }.
  */
 function desk(code, { open = [], playing = null } = {}) {
@@ -56,6 +56,7 @@ function desk(code, { open = [], playing = null } = {}) {
   // eslint-disable-next-line no-new-func
   const build = new Function(...keys, `
     ${grab(CLIENT, 'mixerStripLabels')}
+    ${grab(CLIENT, 'stripLabelsOf')}
     ${grab(CLIENT, 'mixerAnalyzedLabels')}
     return { mixerStripLabels, mixerAnalyzedLabels, mixerState };`);
   const fns = build(...keys.map((k) => env[k]));
@@ -120,7 +121,7 @@ test('a subgroup stands aside on its own terms', () => {
 });
 
 test('the group that is standing aside says so rather than reading as a dead meter', () => {
-  assert.match(CLIENT, /const aside = mixerState\.aside\?\.has\(strip\.label\) \?\? false;/);
+  assert.match(CLIENT, /const aside = desk\.aside\?\.has\(strip\.label\) \?\? false;/);
   assert.match(CLIENT, /classList\.toggle\('mixer-strip-aside', aside\)/);
   const css = fs.readFileSync(path.join(HERE, 'public', 'style.css'), 'utf8');
   assert.match(css, /\.mixer-strip-aside \.mixer-meter/, 'and its meter steps back with it');

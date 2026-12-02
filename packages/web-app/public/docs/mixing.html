@@ -112,12 +112,23 @@ pad: note("[c3,eb3,g3]").synth("Wavetable").fx("Compressor").audio("kick").postg
           you mean.
         </p>
 
+        <h2 id="drawer">The mixer drawer</h2>
+        <p>
+          <strong>{app+g}</strong> opens the mixer's channel strips in a drawer under the code, and folds
+          them away again. They work as in the mixer below.
+        </p>
+        <p>
+          Right-click a strip's M, S or fader, or a track's label (for its mute), and pick <strong>learn from a
+          controller</strong>, then press a pad or move a fader. A learned pad lights while its track is
+          muted or soloed.
+        </p>
+
         <h2 id="mixer">The mixer</h2>
         <figure class="shot">
           <img src="/docs/img/mixer.png" width="1004" height="597" alt="The mixer: a strip per track with meters, faders and pan, beside a spectrum and a stereo image." />
         </figure>
         <p>
-          <strong>{app+g}</strong> opens a strip per track (meter, fader, pan, width, mute, solo, and
+          <strong>open mixer…</strong> in the settings opens a strip per track (meter, fader, pan, width, mute, solo, and
           <strong>▽ mono</strong> for bass mono) beside a spectrum and a stereo image. Anything in the outer
           <code>ø</code> wedges is lost in mono.
         </p>

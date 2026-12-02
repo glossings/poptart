@@ -4637,7 +4637,7 @@ function wireEngine() {
     else if (kind === 'note') patternCore.feedMidiNote(device, channel, num, value);
   };
   // Learned desk knobs must work without any midicc() in the song to enable MIDI for them.
-  if (Object.keys(settings.mixMidi ?? {}).length) engine.enableMidi();
+  if (Object.keys(settings.mixMidi ?? {}).length || (settings.trackMidi ?? []).length) engine.enableMidi();
   // Live OSC messages (forwarded from sclang once the input port is open) feed pattern-core's
   // live-value store - what a Tier-1 osc() signal samples.
   const oscSeen = new Set();
@@ -4774,6 +4774,8 @@ function audioInputLayout() {
 async function init() {
   patternCore = await import('@poptart/pattern-core');
   patternCore.setControllerPlatform(process.platform); // Windows names a controller's interfaces its own way
+  // The code view mixer's controls learned on a controller (see POST /api/mixer/midi).
+  patternCore.setTrackBindings(settings.trackMidi ?? []);
   extendStringPrototype(patternCore);
   // The devices' ranges and curves, for values written in their units ("3x", "800hz").
   patternCore.registerDeviceParams(nativeDevices());
@@ -6375,8 +6377,9 @@ let mixShownLabels = null;
 // In label order, so the staggered arming lights the strips up left to right.
 function mixTapLabels() {
   const playing = [...schedulers.keys()];
-  const shown = mixShownLabels ? playing.filter((l) => mixShownLabels.has(l)) : playing;
-  return shown.length ? shown : playing;
+  // A desk that says what it shows gets exactly that: in DJ mode it shows one deck, and the other
+  // deck's tracks are not analyzed even while none of the shown deck's are playing.
+  return mixShownLabels ? playing.filter((l) => mixShownLabels.has(l)) : playing;
 }
 
 function mixTapIds() {
@@ -9046,6 +9049,27 @@ const routes = {
     }
     if (body?.on !== undefined) syncControllerModes();
     return { status: 200, body: { ok: true } };
+  },
+
+  // The code view mixer's controls bound to a controller - a track's mute, solo and fader (see
+  // pattern-core's setTrackBindings). Kept in settings.json beside the desk's own mappings
+  // (`mixMidi`), as `trackMidi`: `[{ deck, label, ctl, bind, device }]`. Body { deck, label, ctl,
+  // bind, device } binds one (a null bind unbinds it); { deck, colors } is each track's color, and
+  // { deck, flags } each track's `_` and `S` - what its pads are lit in, and by.
+  'GET /api/mixer/midi': async () => ({ status: 200, body: { binds: settings.trackMidi ?? [] } }),
+  'POST /api/mixer/midi': async (body) => {
+    if (body?.colors !== undefined) patternCore.setTrackColors(body?.deck === 'b' ? 'b' : 'a', body.colors);
+    if (body?.flags !== undefined) patternCore.setTrackFlags(body?.deck === 'b' ? 'b' : 'a', body.flags);
+    if (body?.label && ['mute', 'solo', 'fader'].includes(body?.ctl)) {
+      const deck = body.deck === 'b' ? 'b' : 'a';
+      const rest = (settings.trackMidi ?? []).filter((t) => !(t.deck === deck && t.label === body.label && t.ctl === body.ctl));
+      settings.trackMidi = body.bind ? [...rest, { deck, label: String(body.label), ctl: body.ctl, bind: body.bind, device: body.device ?? null }] : rest;
+      saveSettings();
+      patternCore.setTrackBindings(settings.trackMidi);
+      try { engine?.enableMidi(); } catch { /* no engine yet; it enables MIDI for these when it comes up */ }
+      syncControllerModes();
+    }
+    return { status: 200, body: { binds: settings.trackMidi ?? [] } };
   },
 
   // Focus (pattern-core's grid-focus.mjs): the widget the editor is on - body { deck, at, kind,

@@ -401,7 +401,7 @@
               <h2>mixer</h2>
               <div class="settings-actions">
                 <button id="mixerOpenBtn" class="small"
-                  data-chord-title="level meters, spectrum and stereo field for every playing track ({app+g})">open mixer…</button>
+                  data-chord-title="level meters, spectrum and stereo field for every playing track">open mixer…</button>
               </div>
             </section>
             <section id="projectorSection">
@@ -618,6 +618,13 @@
       <div id="djStripResize" class="dj-resize" role="separator" aria-orientation="horizontal"
            title="drag to divide the height between the decks and the mixer - push past either and it folds to a rail (double-click resets)"></div>
       <div id="djStripRail" class="dj-rail" title="the mixer - click to bring it back">mixer</div>
+
+      <!-- The code view's mixer drawer (client.js's drawer section): the full mixer's channel strips,
+           docked at the bottom, opened and folded to its rail with {app+g}. -->
+      <div id="codeMixerRail" class="dj-rail" data-chord-title="the mixer - click to open it ({app+g})">mixer</div>
+      <div id="codeMixerResize" class="dj-resize" role="separator" aria-orientation="horizontal"
+           title="drag to make the faders taller or shorter (double-click resets)"></div>
+      <div id="codeMixer" class="hidden"><div id="codeMixerStrips" class="mixer-strips"></div></div>
 
       <!-- The mix strip (mix mode): per-track DJ controls for both decks around the crossfader.
            Every control here is ephemeral performance state - nothing writes into song code. -->
@@ -1377,7 +1384,7 @@
     <div id="mixerBackdrop" class="mixer-backdrop hidden">
       <div class="mixer-dialog" role="dialog" aria-label="mixer">
         <div class="mixer-head">
-          <span>mixer</span>
+          <span id="mixerTitle">mixer</span>
           <button id="mixerViewBtn" class="small mixer-view-btn"
             title="color-coded per track, or the summed master alone">by track</button>
           <span class="spacer"></span>
