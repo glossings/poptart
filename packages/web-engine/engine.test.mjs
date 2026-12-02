@@ -155,6 +155,18 @@ test('reloading the same device in a slot leaves it alone, so a re-eval does not
   assert.equal(engine.tracks.get('t1').slots.get(1).built, first, 'the same device should not be rebuilt');
 });
 
+test('a re-evaluation keeps a looper, and with it its loops', () => {
+  const { engine } = makeEngine();
+  engine.createTrack('t1');
+  engine.loadEffect('t1', 'Looper', 1);
+  const first = engine.tracks.get('t1').slots.get(1).built;
+  // A bare number is a position, as on every control: slot 3 of 1..8.
+  engine.setParam('t1', 1, 'Slot', 2 / 7, 0);
+  engine.loadEffect('t1', 'Looper', 1);
+  assert.equal(engine.tracks.get('t1').slots.get(1).built, first, 'the same looper should not be rebuilt');
+  assert.equal(engine.tracks.get('t1').slots.get(1).values.slot, 3, 'nor its slot moved');
+});
+
 test('a different device in a slot replaces it', () => {
   const { engine } = makeEngine();
   engine.createTrack('t1');
@@ -652,7 +664,9 @@ test('a looper is never saved recording: Record and Clear stay out of its state,
   engine.loadEffect('t1', 'Looper', 1);
   engine.setParam('t1', 1, 'Record', 1, 0);
   const params = JSON.parse(Buffer.from(await engine.getPluginState('t1', 1), 'base64').toString('utf8')).params;
-  assert.ok(!('record' in params) && !('clear' in params), JSON.stringify(params));
+  assert.ok(!('record' in params) && !('clear' in params) && !('undo' in params), JSON.stringify(params));
+  assert.equal(params.slot, 1);
+  assert.equal(params.play, 1);
   engine.setParam('t1', 1, 'Record', 0, 0);
   assert.equal(await engine.setPluginState('t1', 1, JSON.stringify({ params: { record: 1, mix: 0.75 } }), 0), true);
   assert.equal(engine.tracks.get('t1').slots.get(1).values.record, 0, 'an old state naming Record does not start a take');

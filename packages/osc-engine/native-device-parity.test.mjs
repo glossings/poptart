@@ -1659,6 +1659,8 @@ test('Looper records, plays, overdubs, clears and records again the same on both
       ['faster, mostly input', { speed: 1.5, mix: 0.2 }],
       ['slower, mostly loop', { speed: 0.7, mix: 0.8 }],
       ['two-bar passes', { mix: 0.3, length: 1 }],
+      // Mix 1 hears the loop alone and still records the input at full.
+      ['the loop alone', { mix: 1 }],
       // Stopped mid-pass after the overdubs, so the pass plays out, and started again a bar on.
       ['stopped and started', {}, [[at(4.7), false], [at(5.9), true]]],
     ];
@@ -1677,6 +1679,50 @@ test('Looper records, plays, overdubs, clears and records again the same on both
         for (let i = f(2, 0.05) * 2; i < f(2.9) * 2; i++) energy += browser[i] * browser[i];
         assert.ok(Math.sqrt(energy / (f(2.9) - f(2, 0.05)) / 2) > 0.02, `Looper at ${bpm} bpm: the loop was silent`);
       }
+    }
+  }
+});
+
+test('Looper stops and starts, undoes, and switches slots the same on both engines', { skip: compiler ? false : 'no clang++' }, () => {
+  const binary = buildHarness(devices);
+  const { device } = devices.find((d) => d.id === 'Looper');
+  const index = (id) => device.params.findIndex((p) => p.id === id);
+  for (const bpm of [120, 137]) {
+    const bar = (4 * 60 / bpm) * SAMPLE_RATE;
+    const f = (bars, sec = 0) => Math.round(bars * bar + sec * SAMPLE_RATE);
+    const frames = Math.ceil(f(14) / BLOCK) * BLOCK;
+    const input = loopInput(frames);
+    const span = (pairs) => Float32Array.from({ length: frames }, (_, i) => (pairs.some(([a, b]) => i >= a && i < b) ? 1 : 0));
+    const moving = {
+      // A take in bar 1; overdubs in bar 3 and (a press 4 ms after its line) bar 5; an undo in
+      // bar 6 (its crossfade landing mid-bar, where the loop is heard) and one in the middle of
+      // an overdub in bar 8; slot 2 asked for in bar 9 with a take there in bar 11; slot 1 again
+      // just after bar 13's line.
+      record: span([[f(0.4), f(0.4, 0.03)], [f(2.6), f(2.6, 0.03)], [f(5, 0.004), f(5, 0.03)], [f(7.6), f(7.6, 0.03)], [f(10.2), f(10.2, 0.03)]]),
+      undo: span([[f(6.5) + 37, f(6.5, 0.02)], [f(8.5), f(8.5, 0.02)]]),
+      // Stopped from 3.6 bars to 4.3, so it comes back from its top on bar 5.
+      play: Float32Array.from({ length: frames }, (_, i) => (i >= f(3.6) && i < f(4.3) ? 0 : 1)),
+      slot: Float32Array.from({ length: frames }, (_, i) => (i >= f(9.3) && i < f(13, 0.01) ? 2 : 1)),
+    };
+    const files = Object.fromEntries(Object.entries(moving).map(([id, data]) => [id, writeFile(path.join(WORK, `Looper-perform-${id}-${bpm}.f32`), data)]));
+    const settings = [
+      ['at the defaults', {}],
+      ['two-bar loops, mostly loop', { mix: 0.7, length: 1 }],
+      ['faster', { speed: 1.5, mix: 0.4 }],
+      ['the loop alone', { mix: 1 }],
+    ];
+    for (const [what, pin] of settings) {
+      const values = device.params.map((p) => (p.id in pin ? pin[p.id] : p.default));
+      const native = runNative(binary, {
+        id: 'Looper', values, input, frames, bpm,
+        moving: Object.keys(moving).map((id) => ({ param: index(id), file: files[id] })),
+      });
+      const browser = runBrowserMoving(device, { values, input, frames, bpm, moving });
+      compare('Looper', `performing at ${bpm} bpm, ${what}`, native, browser);
+      // And the second slot's loop played: bar 12 is not silence.
+      let energy = 0;
+      for (let i = f(12, 0.05) * 2; i < f(12.9) * 2; i++) energy += browser[i] * browser[i];
+      assert.ok(Math.sqrt(energy / (f(12.9) - f(12, 0.05)) / 2) > 0.02, `Looper at ${bpm} bpm, ${what}: slot 2 was silent`);
     }
   }
 });
