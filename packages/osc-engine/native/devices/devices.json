@@ -6171,7 +6171,7 @@
           "id": "mode",
           "name": "Mode",
           "min": 0,
-          "max": 1,
+          "max": 2,
           "default": 0,
           "step": 1,
           "curve": "lin",
@@ -6182,7 +6182,8 @@
           "rate": "k",
           "options": [
             "scroll",
-            "ripple"
+            "ripple",
+            "random"
           ]
         },
         {
@@ -6240,6 +6241,69 @@
           "ui": "knob",
           "group": "Shape",
           "rate": "k"
+        },
+        {
+          "id": "rate",
+          "name": "Rate",
+          "min": 0.05,
+          "max": 40,
+          "default": 4,
+          "step": 0,
+          "curve": "exp",
+          "curveExp": 2,
+          "unit": "Hz",
+          "ui": "knob",
+          "group": "Shape",
+          "rate": "a"
+        },
+        {
+          "id": "sync",
+          "name": "Sync",
+          "min": 0,
+          "max": 18,
+          "default": 0,
+          "step": 1,
+          "curve": "lin",
+          "curveExp": 2,
+          "unit": "",
+          "ui": "enum",
+          "group": "Shape",
+          "rate": "k",
+          "options": [
+            "free",
+            "1/32",
+            "1/32T",
+            "1/32.",
+            "1/16",
+            "1/16T",
+            "1/16.",
+            "1/8",
+            "1/8T",
+            "1/8.",
+            "1/4",
+            "1/4T",
+            "1/4.",
+            "1/2",
+            "1/2T",
+            "1/2.",
+            "1 bar",
+            "2 bars",
+            "4 bars"
+          ]
+        },
+        {
+          "id": "depth",
+          "name": "Depth",
+          "min": 0,
+          "max": 1,
+          "default": 1,
+          "step": 0,
+          "curve": "lin",
+          "curveExp": 2,
+          "unit": "",
+          "ui": "knob",
+          "group": "Shape",
+          "rate": "a"
         },
         {
           "id": "stereo",
@@ -6394,6 +6458,16 @@
           "low": 120,
           "high": 10000,
           "width": 0.5
+        },
+        "sparkle": {
+          "mode": 2,
+          "rate": 6,
+          "depth": 1,
+          "stereo": 1,
+          "bands": 32,
+          "low": 200,
+          "high": 12000,
+          "width": 0.3
         },
         "drift": {
           "scroll": 2,
@@ -12472,7 +12546,7 @@
           "id": "mode",
           "name": "Mode",
           "min": 0,
-          "max": 1,
+          "max": 2,
           "default": 0,
           "step": 1,
           "curve": "lin",
@@ -12483,7 +12557,8 @@
           "rate": "k",
           "options": [
             "scroll",
-            "ripple"
+            "ripple",
+            "random"
           ]
         },
         {
@@ -12541,6 +12616,69 @@
           "ui": "knob",
           "group": "Shape",
           "rate": "k"
+        },
+        {
+          "id": "rate",
+          "name": "Rate",
+          "min": 0.05,
+          "max": 40,
+          "default": 4,
+          "step": 0,
+          "curve": "exp",
+          "curveExp": 2,
+          "unit": "Hz",
+          "ui": "knob",
+          "group": "Shape",
+          "rate": "a"
+        },
+        {
+          "id": "sync",
+          "name": "Sync",
+          "min": 0,
+          "max": 18,
+          "default": 0,
+          "step": 1,
+          "curve": "lin",
+          "curveExp": 2,
+          "unit": "",
+          "ui": "enum",
+          "group": "Shape",
+          "rate": "k",
+          "options": [
+            "free",
+            "1/32",
+            "1/32T",
+            "1/32.",
+            "1/16",
+            "1/16T",
+            "1/16.",
+            "1/8",
+            "1/8T",
+            "1/8.",
+            "1/4",
+            "1/4T",
+            "1/4.",
+            "1/2",
+            "1/2T",
+            "1/2.",
+            "1 bar",
+            "2 bars",
+            "4 bars"
+          ]
+        },
+        {
+          "id": "depth",
+          "name": "Depth",
+          "min": 0,
+          "max": 1,
+          "default": 1,
+          "step": 0,
+          "curve": "lin",
+          "curveExp": 2,
+          "unit": "",
+          "ui": "knob",
+          "group": "Shape",
+          "rate": "a"
         },
         {
           "id": "stereo",
@@ -12639,6 +12777,20 @@
           "rate": "k"
         },
         {
+          "id": "drift",
+          "name": "Drift",
+          "min": 0,
+          "max": 1,
+          "default": 0,
+          "step": 0,
+          "curve": "lin",
+          "curveExp": 2,
+          "unit": "",
+          "ui": "knob",
+          "group": "Tuning",
+          "rate": "k"
+        },
+        {
           "id": "decay",
           "name": "Decay",
           "min": 0.05,
@@ -12648,6 +12800,20 @@
           "curve": "pow",
           "curveExp": 2,
           "unit": "s",
+          "ui": "knob",
+          "group": "Tuning",
+          "rate": "k"
+        },
+        {
+          "id": "ringtilt",
+          "name": "Ring tilt",
+          "min": -1,
+          "max": 1,
+          "default": 0,
+          "step": 0,
+          "curve": "lin",
+          "curveExp": 2,
+          "unit": "",
           "ui": "knob",
           "group": "Tuning",
           "rate": "k"
@@ -12700,6 +12866,27 @@
         "dark": {
           "decay": 2,
           "tilt": -18
+        },
+        "glimmer": {
+          "mode": 2,
+          "rate": 3,
+          "depth": 0.9,
+          "stereo": 1,
+          "decay": 2.5,
+          "drift": 0.6,
+          "ringtilt": 0.5,
+          "mix": 0.5
+        },
+        "murmur": {
+          "mode": 2,
+          "sync": 10,
+          "depth": 0.7,
+          "stereo": 0.5,
+          "decay": 4,
+          "drift": 1,
+          "ringtilt": -0.6,
+          "tilt": -6,
+          "mix": 0.5
         }
       }
     },

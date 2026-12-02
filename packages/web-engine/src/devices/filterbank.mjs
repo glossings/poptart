@@ -5,6 +5,7 @@
 // middle of each. Width is a band's bandwidth as a share of that spacing: at 1 the bands just meet
 // and a flat bank is close to the dry tone, below 1 they narrow until each one rings, above it they
 // overlap. Shape, the modes, Stereo and Levels are the shared filter bank's (dsp/filterbank.mjs).
+// The random lines' Rate follows the tempo with Sync, as every rate does (dsp/sync.mjs).
 //
 // Translated line for line into native/devices/own/filterbank.cc for the desktop, and held to it by
 // native-device-parity.test.mjs.
@@ -12,6 +13,7 @@
 import { defineDevice } from '../descriptor.mjs';
 import { at } from '../dsp/control.mjs';
 import { BANK_MODES, BandBank, ShapeField, listLevel } from '../dsp/filterbank.mjs';
+import { SYNC_OPTIONS, syncedHz } from '../dsp/sync.mjs';
 
 /** How far the band count's number box reaches. A count past it plays: the control is open. */
 const BANDS_KNOB = 64;
@@ -25,7 +27,7 @@ export function shapeParams() {
     { id: 'shape', name: 'Shape', min: 0, max: 1, default: 1, group: 'Shape',
       description: 'The level the bands are driven by. Patch a signal onto it - an lfo, noise, a drawn curve, a MIDI control, audio - and the mode spreads it across the bands.' },
     { id: 'mode', name: 'Mode', default: 0, options: [...BANK_MODES], rate: 'k', group: 'Shape',
-      description: 'Scroll moves Shape across the bands as it changes, each band showing it a step later. Ripple strikes the band at Where with Shape and lets the ripples spread, bounce off the ends and die away.' },
+      description: 'Scroll moves Shape across the bands as it changes, each band showing it a step later. Ripple strikes the band at Where with Shape and lets the ripples spread, bounce off the ends and die away. Random moves each band on a smooth random line of its own, under Shape.' },
     { id: 'scroll', name: 'Scroll', min: -64, max: 64, default: 8, curve: 'sym', curveExp: 2, rate: 'k', group: 'Shape',
       active: { param: 'mode', is: 'scroll' },
       description: 'How fast Shape travels across the bands, in bands per second. Negative runs from the top down.' },
@@ -38,8 +40,17 @@ export function shapeParams() {
     { id: 'damping', name: 'Damping', min: 0, max: 1, default: 0.1, rate: 'k', group: 'Shape',
       active: { param: 'mode', is: 'ripple' },
       description: 'How much of a ripple is lost as it travels. At 0 ripples bounce between the ends for ever; at 1 they spread out without traveling.' },
+    { id: 'rate', name: 'Rate', min: 0.05, max: 40, default: 4, unit: 'Hz', curve: 'exp', group: 'Shape',
+      active: { param: 'sync', is: 'free' },
+      description: 'How many times a second each band\'s random line takes a new point.' },
+    { id: 'sync', name: 'Sync', default: 0, options: [...SYNC_OPTIONS], rate: 'k', group: 'Shape',
+      active: { param: 'mode', is: 'random' },
+      description: 'A division of the beat overrides the rate and follows the tempo.' },
+    { id: 'depth', name: 'Depth', min: 0, max: 1, default: 1, group: 'Shape',
+      active: { param: 'mode', is: 'random' },
+      description: 'How far each band\'s random line swings. At 0 every band sits at Shape\'s level; at 1 each moves between silence and Shape\'s level.' },
     { id: 'stereo', name: 'Stereo', min: 0, max: 1, default: 0, rate: 'k', group: 'Shape',
-      description: 'How far the right side moves towards a mirror image of the left: scrolling the other way, or struck at the mirror of Where.' },
+      description: 'How far the right side moves towards a mirror image of the left: scrolling the other way, struck at the mirror of Where, or on random lines of its own.' },
     { id: 'levels', name: 'Levels', default: 0, options: ['flat'], takes: 'list', saved: false, rate: 'k', group: 'Shape',
       description: 'A level per band, laid over Shape: one cycle of a pattern spread across the bands from low to high, a rest at 0. With none, every band is at 1.' },
   ];
@@ -66,6 +77,7 @@ export const FILTERBANK_PRESETS = Object.freeze({
   glass: { bands: 48, low: 100, high: 12000, width: 0.25 },
   darkbank: { bands: 10, low: 30, high: 700, width: 1.5 },
   ripple: { mode: 1, where: 0.2, wavespeed: 40, damping: 0.05, stereo: 0.6, bands: 24, low: 120, high: 10000, width: 0.5 },
+  sparkle: { mode: 2, rate: 6, depth: 1, stereo: 1, bands: 32, low: 200, high: 12000, width: 0.3 },
   drift: { scroll: 2, stereo: 1, bands: 32, low: 60, high: 5000, width: 0.7 },
 });
 
@@ -75,7 +87,7 @@ export const FILTERBANK = defineDevice({
   version: 1,
   license: 'AGPL-3.0-only',
   processor: 'poptart-filterbank',
-  description: 'A filter bank: band-passes spread evenly across the spectrum, each band\'s level moved every sample by Shape - scrolled across the bands, or rippling across them - and by a pattern of levels.',
+  description: 'A filter bank: band-passes spread evenly across the spectrum, each band\'s level moved every sample by Shape - scrolled across the bands, rippling across them, or under a random line of each band\'s own - and by a pattern of levels.',
   channels: { in: 2, out: 2 },
   params: [
     ...shapeParams(),
@@ -110,7 +122,10 @@ export class FilterbankProcessor {
     this.bank = new BandBank();
     this.tables = { levels: [] };
     this.out = [0, 0];
+    this.bpm = 120;
   }
+
+  setTempo(bpm) { this.bpm = bpm; }
 
   /** A list of levels, already in its option slot (see the engines' list path). */
   loadShape(paramId, index, table) {
@@ -159,9 +174,10 @@ export class FilterbankProcessor {
     const outL = outputs[0];
     const outR = outputs[1] ?? outputs[0];
     this.configure(params);
+    const sync = Math.round(at(params.sync, 0));
     const out = this.out;
     for (let i = 0; i < count; i++) {
-      this.field.tick(at(params.shape, i));
+      this.field.tick(at(params.shape, i), syncedHz(sync, this.bpm, at(params.rate, i)), at(params.depth, i));
       const xl = inL ? inL[i] : 0;
       const xr = inR ? inR[i] : 0;
       this.bank.run(this.field, xl, xr, out);

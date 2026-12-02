@@ -5,6 +5,7 @@ import { argToValue, defaultValues, defineDevice, findParam, normalize } from '.
 import { buildPanel, paramArgFor, paramCallFor, valueFromPosition, widgetFor } from './src/panel.mjs';
 import { DELAY } from './src/devices/delay.mjs';
 import { FILTER } from './src/devices/filter.mjs';
+import { FILTERBANK } from './src/devices/filterbank.mjs';
 
 const device = defineDevice({
   id: 'Distort',
@@ -210,6 +211,19 @@ test('a control switched out of the way by another is left off the panel, not dr
   assert.deepEqual(buildPanel(FILTER, {}).relayoutOn, ['mode'], 'the filter\'s drive and morph follow its mode');
   const plain = defineDevice({ id: 'T', kind: 'fx', license: 'AGPL-3.0-only', params: [{ id: 'a', name: 'A', min: 0, max: 1, default: 0 }] });
   assert.deepEqual(buildPanel(plain, {}).relayoutOn, [], 'a device with no such control says so');
+});
+
+test('a control live on another that is itself switched out of the way is left off too', () => {
+  // A random line's Rate is live on Sync being free, and Sync only in the random mode: in any
+  // other mode neither is drawn.
+  const ids = (p) => p.sections.flatMap((s) => s.widgets).map((w) => w.id);
+  const mode = findParam(FILTERBANK, 'mode');
+  const scroll = ids(buildPanel(FILTERBANK, defaultValues(FILTERBANK)));
+  for (const id of ['rate', 'sync', 'depth']) assert.ok(!scroll.includes(id), `${id} drawn in scroll mode`);
+  const random = ids(buildPanel(FILTERBANK, { ...defaultValues(FILTERBANK), mode: argToValue(mode, 'random') }));
+  for (const id of ['rate', 'sync', 'depth']) assert.ok(random.includes(id), `${id} not drawn in random mode`);
+  const synced = ids(buildPanel(FILTERBANK, { ...defaultValues(FILTERBANK), mode: argToValue(mode, 'random'), sync: argToValue(findParam(FILTERBANK, 'sync'), '1/8') }));
+  assert.ok(!synced.includes('rate') && synced.includes('sync'));
 });
 
 test('a device that names a control nobody has, or a value it cannot take, is refused', () => {

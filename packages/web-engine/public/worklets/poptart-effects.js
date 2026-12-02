@@ -7741,6 +7741,53 @@ class LpgProcessor {
   }
 }
 
+// ---- src/dsp/prng.mjs --------------------------------------------
+// A counter-based random number generator: the n-th number of a stream is a hash of its seed and
+// n, in 32-bit integer arithmetic, so the same stream comes out of every engine sample for sample
+// - nothing here reads the clock or Math.random. The hash is a two-round multiply-xorshift
+// integer mixer; the counter is spread over the seed by the golden-ratio constant first.
+//
+// Translated line for line into native/devices/own/dsp/prng.h (uint32_t arithmetic there, Math.imul
+// and >>> 0 here, which are the same thing).
+
+/** The mixer: 32 bits in, 32 well-scattered bits out. */
+function hash32(x) {
+  x = (x ^ (x >>> 16)) >>> 0;
+  x = Math.imul(x, 0x7feb352d) >>> 0;
+  x = (x ^ (x >>> 15)) >>> 0;
+  x = Math.imul(x, 0x846ca68b) >>> 0;
+  x = (x ^ (x >>> 16)) >>> 0;
+  return x;
+}
+
+class Prng {
+  constructor(seed) {
+    this.seed = seed >>> 0;
+    this.n = 0;
+  }
+
+  reset() {
+    this.n = 0;
+  }
+
+  /** The next 32 bits. */
+  nextU32() {
+    const v = hash32((this.seed + Math.imul(this.n, 0x9e3779b9)) >>> 0);
+    this.n = (this.n + 1) >>> 0;
+    return v;
+  }
+
+  /** The next number in [0, 1). */
+  next() {
+    return this.nextU32() / 4294967296;
+  }
+
+  /** The next number in [-1, 1). */
+  bipolar() {
+    return this.next() * 2 - 1;
+  }
+}
+
 // ---- src/dsp/filterbank.mjs --------------------------------------
 // The filter bank under Filterbank and Resonator: many band-passes side by side, each with its own level
 // every sample, and the moving picture those levels are read from.
@@ -7760,6 +7807,14 @@ class LpgProcessor {
 //            outwards as ripples that bounce off both ends - the ends reflect - cross and die
 //            away. `Wave speed` is cells per second, `Damping` how much of a ripple is lost as it
 //            travels. Held still, Shape settles the whole bank at its own level.
+//   random   Every cell follows a random line of its own, no two alike: a new point `Rate` times
+//            a second (or once a division of the beat, with `Sync`), and a smooth curve through
+//            the points - a four-point Hermite through the last, this and the next two - so the
+//            cells shimmer without a step. `Depth` is how far a cell swings: at 0 every cell sits
+//            at Shape's level, at 1 each one moves between silence and Shape's level. The cells
+//            take their new points at different moments (each its own offset along the line).
+//            A point is a hash of the cell, the side and the point's number (dsp/prng.mjs), so the
+//            same line comes out every time and on both engines, whatever came before.
 //
 // STABILITY. The wave is the explicit scheme u' = u + λ(u - u_prev) + C²·(left + right - 2u),
 // where λ = e^(-damping) per step and C (the Courant number) is the cells a ripple crosses in one
@@ -7769,15 +7824,18 @@ class LpgProcessor {
 //
 // STEREO. One control, Stereo, moves the right side's picture towards the left's mirror image: at
 // 0 the two sides are one picture, at 1 the right side scrolls the other way, or (ripple) is its
-// own wave, struck at the mirror of Where. Between, the right side reads the past from part way
-// between the two, or is struck part way between the two points.
+// own wave, struck at the mirror of Where, or (random) follows random lines of its own. Between,
+// the right side reads the past from part way between the two, is struck part way between the
+// two points, or follows a line part way between the left's and its own.
 //
 // THE BANDS. A band is a two-pole band-pass (the trapezoidal state-variable filter, so its tuning
 // can be anything up to Nyquist) whose INPUT is scaled by its level: a band turned down mid-ring
 // rings out rather than clicking off, and a stepped level needs no smoothing. Each band is scaled
 // so that a bank of them, every level at 1, passes pink noise at about the level it came in: a
 // band given a share `dln` of the spectrum (in natural-log units) and a damping k = 1/Q passes
-// pink power in proportion to k·(its peak gain)², so it is scaled by sqrt(2/π · dln · k).
+// pink power in proportion to k·(its peak gain)², so it is scaled by sqrt(2/π · dln · k). A band
+// can be tuned a little differently on each side (the Resonator's Drift): each side is its own
+// band-pass then, scaled by its own damping.
 //
 // LEVELS. On top of Shape, a band's level is multiplied by a list of levels a pattern hands in:
 // one cycle of the pattern, laid across the bank low to high - band k of n reads the step under
@@ -7788,8 +7846,9 @@ class LpgProcessor {
 // Translated line for line into osc-engine/native/devices/own/dsp/filterbank.h, and held to it
 // by native-device-parity.test.mjs through devices/filterbank.mjs and devices/resonator.mjs.
 
+
 /** The modes, as the controls name them. */
-const BANK_MODES = Object.freeze(['scroll', 'ripple']);
+const BANK_MODES = Object.freeze(['scroll', 'ripple', 'random']);
 
 /** The ends of the audible range, which a scale is laid across. */
 const AUDIBLE_LOW = 20;
@@ -7798,6 +7857,27 @@ const AUDIBLE_HIGH = 20000;
 const TWO_OVER_PI = 2 / Math.PI;
 
 const clamp01 = (x) => (x < 0 ? 0 : (x > 1 ? 1 : x));
+const PHI_INV = (Math.sqrt(5) - 1) / 2;
+
+/** The smooth curve through four points, at `t` (0..1) between the middle two. */
+function bankHermite(a, b, c, d, t) {
+  const c1 = 0.5 * (c - a);
+  const c2 = a - 2.5 * b + 2 * c - 0.5 * d;
+  const c3 = 0.5 * (d - a) + 1.5 * (b - c);
+  return ((c3 * t + c2) * t + c1) * t + b;
+}
+
+/** Point number `j` of the random line `seed`, 0..1: the same number every time. */
+function linePoint(seed, j) {
+  return hash32((seed + Math.imul(j, 0x9e3779b9)) >>> 0) / 4294967296;
+}
+
+/** The random line a cell's side follows, and where along it the cell takes its new points. */
+const cellSeed = (k, side) => hash32((0x68e31da4 + Math.imul(2 * k + side, 0x85ebca6b)) >>> 0);
+const cellOffset = (k, side) => {
+  const v = (2 * k + side + 1) * PHI_INV;
+  return v - Math.floor(v);
+};
 
 /**
  * Arrays of doubles that grow and keep what they held. The native side grows its arrays off the
@@ -7844,7 +7924,10 @@ class ShapeField {
   constructor() {
     // hist holds n + 1 snapshots (scroll); u/p/x the wave now, a step ago and the next step,
     // per side (ripple); lvL/lvR what each cell reads this sample.
-    this.cells = new Store(['hist', 'uL', 'pL', 'xL', 'uR', 'pR', 'xR', 'lvL', 'lvR']);
+    // rk/ra..rd are each cell's random line (random): which point it is past, plus one (0 for
+    // none yet), and the four points the curve is drawn through.
+    this.cells = new Store(['hist', 'uL', 'pL', 'xL', 'uR', 'pR', 'xR', 'lvL', 'lvR',
+      'rkL', 'raL', 'rbL', 'rcL', 'rdL', 'rkR', 'raR', 'rbR', 'rcR', 'rdR']);
     this.n = 0;
     this.phase = 0;
     this.mode = 0;
@@ -7859,6 +7942,9 @@ class ShapeField {
     this.primed = false;
     // How many cells hold the picture: past them, a bank that has just grown.
     this.filled = 0;
+    // How far along the random lines are, in points; and the share of a second one sample is.
+    this.line = 0;
+    this.perSample = 0;
   }
 
   reset() {
@@ -7867,6 +7953,7 @@ class ShapeField {
     this.phase = 0;
     this.primed = false;
     this.filled = 0;
+    this.line = 0;
   }
 
   /** Room for n cells (and the n + 1 snapshots a scroll keeps). */
@@ -7879,6 +7966,7 @@ class ShapeField {
   setup(n, sampleRate, mode, scroll, where, speed, damping, stereo) {
     this.n = n;
     this.mode = mode;
+    this.perSample = 1 / sampleRate;
     this.adv = Math.abs(scroll) / sampleRate;
     this.reverse = scroll < 0;
     this.stereo = clamp01(stereo);
@@ -7892,8 +7980,11 @@ class ShapeField {
     this.lambda = Math.pow(1 - clamp01(damping), 2 * c);
   }
 
-  /** One sample: Shape's value now in, every cell's level out (cells.lvL / cells.lvR). */
-  tick(shape) {
+  /**
+   * One sample: Shape's value now in, every cell's level out (cells.lvL / cells.lvR). `rate` is
+   * how many new points a second the random lines take and `depth` how far they swing, 0..1.
+   */
+  tick(shape, rate, depth) {
     const n = this.n;
     if (n <= 0) return;
     const c = this.cells;
@@ -7936,6 +8027,22 @@ class ShapeField {
       }
       return;
     }
+    if (this.mode === 2) {
+      this.line += Math.max(0, rate) * this.perSample;
+      const dp = clamp01(depth);
+      const stereo = this.stereo;
+      for (let k = 0; k < n; k++) {
+        let u = this.lineAt(k, 0, c.rkL, c.raL, c.rbL, c.rcL, c.rdL);
+        c.lvL[k] = clamp01(shape * (1 - dp + dp * u));
+        if (stereo > 0) {
+          u += stereo * (this.lineAt(k, 1, c.rkR, c.raR, c.rbR, c.rcR, c.rdR) - u);
+          c.lvR[k] = clamp01(shape * (1 - dp + dp * u));
+        } else {
+          c.lvR[k] = c.lvL[k];
+        }
+      }
+      return;
+    }
     const hist = c.hist;
     this.phase += this.adv;
     while (this.phase >= 1) {
@@ -7950,6 +8057,24 @@ class ShapeField {
       c.lvL[k] = clamp01(this.ageValue(shape, fwd));
       c.lvR[k] = clamp01(this.ageValue(shape, fwd + this.stereo * (back - fwd)));
     }
+  }
+
+  /**
+   * Where cell `k`'s random line on `side` (0 left, 1 right) is now, 0..1. Its four points are
+   * kept until the line passes the next one; they are the same whenever they are worked out.
+   */
+  lineAt(k, side, rk, ra, rb, rc, rd) {
+    const at = this.line + cellOffset(k, side);
+    const j = Math.floor(at);
+    if (rk[k] !== j + 1) {
+      const seed = cellSeed(k, side);
+      ra[k] = linePoint(seed, j - 1);
+      rb[k] = linePoint(seed, j);
+      rc[k] = linePoint(seed, j + 1);
+      rd[k] = linePoint(seed, j + 2);
+      rk[k] = j + 1;
+    }
+    return clamp01(bankHermite(ra[k], rb[k], rc[k], rd[k], at - j));
   }
 
   /** What Shape was `age` cells ago: now, the snapshots, and straight lines between them. */
@@ -8000,7 +8125,7 @@ class ShapeField {
   /** Whether the wave has gone somewhere a number cannot follow. */
   playable() {
     const c = this.cells;
-    let s = this.phase;
+    let s = this.phase + this.line;
     for (let k = 0; k < this.n; k++) s += c.uL[k] + c.uR[k] + c.hist[k];
     return Number.isFinite(s);
   }
@@ -8015,7 +8140,7 @@ class ShapeField {
  */
 class BandBank {
   constructor() {
-    this.bands = new Store(['a1', 'a2', 'a3', 'gL', 'gR', 'x', 'amp', 'on',
+    this.bands = new Store(['a1', 'a2', 'a3', 'b1', 'b2', 'b3', 'gL', 'gR', 'x', 'amp', 'on',
       'ic1L', 'ic2L', 'ic1R', 'ic2R', 'note', 'vel', 'held', 'hz']);
     this.count = 0;
   }
@@ -8029,23 +8154,28 @@ class BandBank {
 
   /**
    * Band `i` tuned to `freq` with damping `k` (1/Q), given a share `dln` of the spectrum, panned
-   * by `pan` (-1..1: unity in the middle, +3 dB at either side).
+   * by `pan` (-1..1: unity in the middle, +3 dB at either side). The right side can be tuned to
+   * `freqR` with damping `kR` instead; `hz`, for the window, is then the pitch between the two.
    */
-  tune(i, freq, k, dln, pan, sampleRate) {
+  tune(i, freq, k, dln, pan, sampleRate, freqR = freq, kR = k) {
     const b = this.bands;
-    b.hz[i] = freq;
-    if (!(freq > 0 && freq < sampleRate * 0.5)) {
+    b.hz[i] = freqR === freq ? freq : Math.sqrt(freq * freqR);
+    const nyquist = sampleRate * 0.5;
+    if (!(freq > 0 && freq < nyquist && freqR > 0 && freqR < nyquist)) {
       b.on[i] = 0;
       return;
     }
-    const g = Math.tan((Math.PI * freq) / sampleRate);
+    let g = Math.tan((Math.PI * freq) / sampleRate);
     b.a1[i] = 1 / (1 + g * (g + k));
     b.a2[i] = g * b.a1[i];
     b.a3[i] = g * b.a2[i];
-    const norm = Math.sqrt(TWO_OVER_PI * dln * k);
+    g = Math.tan((Math.PI * freqR) / sampleRate);
+    b.b1[i] = 1 / (1 + g * (g + kR));
+    b.b2[i] = g * b.b1[i];
+    b.b3[i] = g * b.b2[i];
     const angle = ((pan + 1) * Math.PI) / 4;
-    b.gL[i] = norm * Math.SQRT2 * Math.cos(angle);
-    b.gR[i] = norm * Math.SQRT2 * Math.sin(angle);
+    b.gL[i] = Math.sqrt(TWO_OVER_PI * dln * k) * Math.SQRT2 * Math.cos(angle);
+    b.gR[i] = Math.sqrt(TWO_OVER_PI * dln * kR) * Math.SQRT2 * Math.sin(angle);
     b.on[i] = 1;
   }
 
@@ -8063,9 +8193,9 @@ class BandBank {
       if (b.on[i] === 0) continue;
       const levL = field.levelAt(lvL, b.x[i]) * b.amp[i];
       const levR = field.levelAt(lvR, b.x[i]) * b.amp[i];
-      const a1 = b.a1[i];
-      const a2 = b.a2[i];
-      const a3 = b.a3[i];
+      let a1 = b.a1[i];
+      let a2 = b.a2[i];
+      let a3 = b.a3[i];
       let ic1 = b.ic1L[i];
       let ic2 = b.ic2L[i];
       let v3 = xl * levL - ic2;
@@ -8074,6 +8204,9 @@ class BandBank {
       b.ic1L[i] = 2 * v1 - ic1;
       b.ic2L[i] = 2 * v2 - ic2;
       yl += v1 * b.gL[i];
+      a1 = b.b1[i];
+      a2 = b.b2[i];
+      a3 = b.b3[i];
       ic1 = b.ic1R[i];
       ic2 = b.ic2R[i];
       v3 = xr * levR - ic2;
@@ -8119,6 +8252,7 @@ class BandBank {
 // middle of each. Width is a band's bandwidth as a share of that spacing: at 1 the bands just meet
 // and a flat bank is close to the dry tone, below 1 they narrow until each one rings, above it they
 // overlap. Shape, the modes, Stereo and Levels are the shared filter bank's (dsp/filterbank.mjs).
+// The random lines' Rate follows the tempo with Sync, as every rate does (dsp/sync.mjs).
 //
 // Translated line for line into native/devices/own/filterbank.cc for the desktop, and held to it by
 // native-device-parity.test.mjs.
@@ -8136,7 +8270,7 @@ function shapeParams() {
     { id: 'shape', name: 'Shape', min: 0, max: 1, default: 1, group: 'Shape',
       description: 'The level the bands are driven by. Patch a signal onto it - an lfo, noise, a drawn curve, a MIDI control, audio - and the mode spreads it across the bands.' },
     { id: 'mode', name: 'Mode', default: 0, options: [...BANK_MODES], rate: 'k', group: 'Shape',
-      description: 'Scroll moves Shape across the bands as it changes, each band showing it a step later. Ripple strikes the band at Where with Shape and lets the ripples spread, bounce off the ends and die away.' },
+      description: 'Scroll moves Shape across the bands as it changes, each band showing it a step later. Ripple strikes the band at Where with Shape and lets the ripples spread, bounce off the ends and die away. Random moves each band on a smooth random line of its own, under Shape.' },
     { id: 'scroll', name: 'Scroll', min: -64, max: 64, default: 8, curve: 'sym', curveExp: 2, rate: 'k', group: 'Shape',
       active: { param: 'mode', is: 'scroll' },
       description: 'How fast Shape travels across the bands, in bands per second. Negative runs from the top down.' },
@@ -8149,8 +8283,17 @@ function shapeParams() {
     { id: 'damping', name: 'Damping', min: 0, max: 1, default: 0.1, rate: 'k', group: 'Shape',
       active: { param: 'mode', is: 'ripple' },
       description: 'How much of a ripple is lost as it travels. At 0 ripples bounce between the ends for ever; at 1 they spread out without traveling.' },
+    { id: 'rate', name: 'Rate', min: 0.05, max: 40, default: 4, unit: 'Hz', curve: 'exp', group: 'Shape',
+      active: { param: 'sync', is: 'free' },
+      description: 'How many times a second each band\'s random line takes a new point.' },
+    { id: 'sync', name: 'Sync', default: 0, options: [...SYNC_OPTIONS], rate: 'k', group: 'Shape',
+      active: { param: 'mode', is: 'random' },
+      description: 'A division of the beat overrides the rate and follows the tempo.' },
+    { id: 'depth', name: 'Depth', min: 0, max: 1, default: 1, group: 'Shape',
+      active: { param: 'mode', is: 'random' },
+      description: 'How far each band\'s random line swings. At 0 every band sits at Shape\'s level; at 1 each moves between silence and Shape\'s level.' },
     { id: 'stereo', name: 'Stereo', min: 0, max: 1, default: 0, rate: 'k', group: 'Shape',
-      description: 'How far the right side moves towards a mirror image of the left: scrolling the other way, or struck at the mirror of Where.' },
+      description: 'How far the right side moves towards a mirror image of the left: scrolling the other way, struck at the mirror of Where, or on random lines of its own.' },
     { id: 'levels', name: 'Levels', default: 0, options: ['flat'], takes: 'list', saved: false, rate: 'k', group: 'Shape',
       description: 'A level per band, laid over Shape: one cycle of a pattern spread across the bands from low to high, a rest at 0. With none, every band is at 1.' },
   ];
@@ -8177,6 +8320,7 @@ const FILTERBANK_PRESETS = Object.freeze({
   glass: { bands: 48, low: 100, high: 12000, width: 0.25 },
   darkbank: { bands: 10, low: 30, high: 700, width: 1.5 },
   ripple: { mode: 1, where: 0.2, wavespeed: 40, damping: 0.05, stereo: 0.6, bands: 24, low: 120, high: 10000, width: 0.5 },
+  sparkle: { mode: 2, rate: 6, depth: 1, stereo: 1, bands: 32, low: 200, high: 12000, width: 0.3 },
   drift: { scroll: 2, stereo: 1, bands: 32, low: 60, high: 5000, width: 0.7 },
 });
 
@@ -8186,7 +8330,7 @@ const FILTERBANK = defineDevice({
   version: 1,
   license: 'AGPL-3.0-only',
   processor: 'poptart-filterbank',
-  description: 'A filter bank: band-passes spread evenly across the spectrum, each band\'s level moved every sample by Shape - scrolled across the bands, or rippling across them - and by a pattern of levels.',
+  description: 'A filter bank: band-passes spread evenly across the spectrum, each band\'s level moved every sample by Shape - scrolled across the bands, rippling across them, or under a random line of each band\'s own - and by a pattern of levels.',
   channels: { in: 2, out: 2 },
   params: [
     ...shapeParams(),
@@ -8221,7 +8365,10 @@ class FilterbankProcessor {
     this.bank = new BandBank();
     this.tables = { levels: [] };
     this.out = [0, 0];
+    this.bpm = 120;
   }
+
+  setTempo(bpm) { this.bpm = bpm; }
 
   /** A list of levels, already in its option slot (see the engines' list path). */
   loadShape(paramId, index, table) {
@@ -8270,9 +8417,10 @@ class FilterbankProcessor {
     const outL = outputs[0];
     const outR = outputs[1] ?? outputs[0];
     this.configure(params);
+    const sync = Math.round(at(params.sync, 0));
     const out = this.out;
     for (let i = 0; i < count; i++) {
-      this.field.tick(at(params.shape, i));
+      this.field.tick(at(params.shape, i), syncedHz(sync, this.bpm, at(params.rate, i)), at(params.depth, i));
       const xl = inL ? inL[i] : 0;
       const xr = inR ? inR[i] : 0;
       this.bank.run(this.field, xl, xr, out);
@@ -8286,7 +8434,8 @@ class FilterbankProcessor {
 
 // ---- src/devices/resonator.mjs -----------------------------------
 // The Resonator effect: narrow, ringing band-passes tuned to notes, their levels moved by the
-// filter bank's picture (dsp/filterbank.mjs) - Shape scrolled across the notes, or rippling.
+// filter bank's picture (dsp/filterbank.mjs) - Shape scrolled across the notes, rippling, or on
+// random lines of each band's own.
 //
 // WHAT IT IS TUNED TO. By default, the track's scale - `.scale()` on the pattern, or the buffer's
 // `setscale()`, the key `chord()` reads - with a band on every note of it across the audible
@@ -8303,7 +8452,18 @@ class FilterbankProcessor {
 // Shift transposes every band; Tilt slopes the levels from the lowest band to the highest; Spread
 // pans the bands apart (each its own way, the same way every time) and detunes them, up to half
 // the way to the next note of the scale (half a semitone for a held note); Decay is how long a
-// band rings, which sets how narrow it is.
+// band rings, which sets how narrow it is, and Ring tilt slopes it across the audible range: at
+// 1 the top rings four times as long as the middle and the bottom a quarter as long, at -1 the
+// other way round.
+//
+// DRIFT. Each band's pitch wanders around its note on two slow random lines of its own, one for
+// each side, so the sides part as they wander. A line takes a new point every two seconds
+// (DRIFT_RATE) and is drawn through them the way the bank's random mode draws its lines (a
+// four-point Hermite, dsp/filterbank.mjs); its points are a hash of the band's note and the
+// point's number, so the same note wanders the same way every time and on both engines. At 1 a
+// band reaches as far as Spread's furthest detune: half the way to the next note of the scale
+// (half a semitone for a held note). The tuning is worked out once a block, from where the lines
+// are at the sample the block (or a note landing in it) starts on.
 //
 // Translated line for line into native/devices/own/resonator.cc for the desktop, and held to it
 // by native-device-parity.test.mjs.
@@ -8311,6 +8471,8 @@ class FilterbankProcessor {
 
 const LN1000 = Math.log(1000);
 const PHI = (1 + Math.sqrt(5)) / 2;
+/** How many new points a second a band's drift line takes. */
+const DRIFT_RATE = 0.5;
 
 /** Where a band sits across the audible range, 0..1 on a log scale - what Tilt slopes along. */
 const audiblePos = (freq) => Math.log2(freq / AUDIBLE_LOW) / Math.log2(AUDIBLE_HIGH / AUDIBLE_LOW);
@@ -8319,6 +8481,21 @@ const audiblePos = (freq) => Math.log2(freq / AUDIBLE_LOW) / Math.log2(AUDIBLE_H
 const spreadSign = (x) => {
   const v = x * PHI;
   return 2 * (v - Math.floor(v)) - 1;
+};
+
+/**
+ * Where band `x`'s drift line on `side` (0 left, 1 right) is at `pos` points along, -1..1. `x` is
+ * what Spread reads the band by: its step of the scale, or its note.
+ */
+const driftLine = (x, side, pos) => {
+  const v = x * PHI;
+  const u = v - Math.floor(v);
+  const seed = hash32((((u * 4294967296) >>> 0) ^ (side === 0 ? 0 : 0x5851f42d)) >>> 0);
+  const off = side === 0 ? u : u + 0.5 - Math.floor(u + 0.5);
+  const at = pos + off;
+  const j = Math.floor(at);
+  const y = 2 * bankHermite(linePoint(seed, j - 1), linePoint(seed, j), linePoint(seed, j + 1), linePoint(seed, j + 2), at - j) - 1;
+  return y < -1 ? -1 : (y > 1 ? 1 : y);
 };
 
 /** Starting points for the preset menu: each the defaults with these controls changed. */
@@ -8330,6 +8507,8 @@ const RESONATOR_PRESETS = Object.freeze({
   wide: { decay: 1.5, spread: 1 },
   subtle: { decay: 0.5, mix: 0.25 },
   dark: { decay: 2, tilt: -18 },
+  glimmer: { mode: 2, rate: 3, depth: 0.9, stereo: 1, decay: 2.5, drift: 0.6, ringtilt: 0.5, mix: 0.5 },
+  murmur: { mode: 2, sync: 10, depth: 0.7, stereo: 0.5, decay: 4, drift: 1, ringtilt: -0.6, tilt: -6, mix: 0.5 },
 });
 
 const RESONATOR = defineDevice({
@@ -8338,7 +8517,7 @@ const RESONATOR = defineDevice({
   version: 1,
   license: 'AGPL-3.0-only',
   processor: 'poptart-resonator',
-  description: 'Narrow, ringing band-passes on every note of the track\'s scale - or on the notes another track is holding, with .midi() - their levels moved every sample by Shape and by a pattern of levels.',
+  description: 'Narrow, ringing band-passes on every note of the track\'s scale - or on the notes another track is holding, with .midi() - their levels moved every sample by Shape and by a pattern of levels, their pitches wandering with Drift.',
   channels: { in: 2, out: 2 },
   notes: true,
   params: [
@@ -8351,8 +8530,12 @@ const RESONATOR = defineDevice({
       description: 'How much louder the top of the audible range is than the bottom, sloping between.' },
     { id: 'spread', name: 'Spread', min: 0, max: 1, default: 0, rate: 'k', group: 'Tuning',
       description: 'Pans the bands apart and detunes them, up to half the way to the next note.' },
+    { id: 'drift', name: 'Drift', min: 0, max: 1, default: 0, rate: 'k', group: 'Tuning',
+      description: 'How far each band\'s pitch wanders around its note, slowly and its own way on each side. At 1, as far as Spread detunes: half the way to the next note.' },
     { id: 'decay', name: 'Decay', min: 0.05, max: 10, default: 1, unit: 's', curve: 'pow', curveExp: 2, rate: 'k', group: 'Tuning',
       description: 'How long a band rings. Longer is narrower.' },
+    { id: 'ringtilt', name: 'Ring tilt', min: -1, max: 1, default: 0, rate: 'k', group: 'Tuning',
+      description: 'Slopes Decay across the audible range. At 1 the top rings four times as long as the middle and the bottom a quarter as long; at -1 the other way round.' },
     { id: 'mix', name: 'Mix', min: 0, max: 1, default: 0.5, group: 'Tuning' },
   ],
   panel: { rows: [['Shape', 'Tuning']] },
@@ -8383,7 +8566,10 @@ class ResonatorProcessor {
     this.pitch = new Float64Array(0);   // the scale's notes this block, lowest first
     this.step = new Float64Array(0);    // and which step of the scale each is
     this.cellCount = 0;
+    this.bpm = 120;
   }
+
+  setTempo(bpm) { this.bpm = bpm; }
 
   loadShape(paramId, index, table) {
     if (paramId === 'levels' || paramId === 'scale') this.tables[paramId][index] = table;
@@ -8505,13 +8691,19 @@ class ResonatorProcessor {
     return c + (p - this.pitch[c]) / (this.pitch[c + 1] - this.pitch[c]);
   }
 
-  /** The bands and the cells for this block, and again whenever a note lands. */
-  configure(params) {
+  /**
+   * The bands and the cells for this block, and again whenever a note lands: `from` is the sample
+   * of the block it is worked out on, which is where the drift lines are read.
+   */
+  configure(params, from) {
     const sr = this.sampleRate;
     const shift = at(params.shift, 0);
     const tilt = at(params.tilt, 0);
     const spread = Math.min(1, Math.max(0, at(params.spread, 0)));
     const decay = at(params.decay, 0);
+    const drift = Math.min(1, Math.max(0, at(params.drift, 0)));
+    const ringtilt = Math.min(1, Math.max(-1, at(params.ringtilt, 0)));
+    const along = ((this.frames + from) / sr) * DRIFT_RATE;
     const levelsSlot = Math.round(at(params.levels, 0));
     const levels = levelsSlot >= 1 ? (this.tables.levels[levelsSlot] ?? null) : null;
     const scaleSlot = Math.round(at(params.scale, 0));
@@ -8530,7 +8722,14 @@ class ResonatorProcessor {
         const p = b.note[i] + shift;
         const sign = spreadSign(b.note[i]);
         const freq = pitchHz(p + spread * sign * 0.5);
-        bank.tune(i, freq, LN1000 / (Math.PI * freq * decay), dln, spread * sign, sr);
+        const ring = decay * Math.pow(4, ringtilt * (2 * audiblePos(freq) - 1));
+        let fl = freq;
+        let fr = freq;
+        if (drift > 0) {
+          fl = pitchHz(p + spread * sign * 0.5 + drift * driftLine(b.note[i], 0, along) * 0.5);
+          fr = pitchHz(p + spread * sign * 0.5 + drift * driftLine(b.note[i], 1, along) * 0.5);
+        }
+        bank.tune(i, fl, LN1000 / (Math.PI * fl * ring), dln, spread * sign, sr, fr, LN1000 / (Math.PI * fr * ring));
         b.x[i] = this.cellOf(p);
         const pos = n > 0 ? (b.x[i] + 0.5) / n : 0.5;
         b.amp[i] = b.held[i] !== 0
@@ -8548,7 +8747,16 @@ class ResonatorProcessor {
       const down = i > 0 ? this.pitch[i] - this.pitch[i - 1] : up;
       const half = (sign > 0 ? up : down) / 2;
       const freq = pitchHz(this.pitch[i] + spread * sign * half);
-      bank.tune(i, freq, LN1000 / (Math.PI * freq * decay), dln, spread * sign, sr);
+      const ring = decay * Math.pow(4, ringtilt * (2 * audiblePos(freq) - 1));
+      let fl = freq;
+      let fr = freq;
+      if (drift > 0) {
+        const dl = driftLine(this.step[i], 0, along);
+        const dr = driftLine(this.step[i], 1, along);
+        fl = pitchHz(this.pitch[i] + spread * sign * half + (drift * dl * (dl > 0 ? up : down)) / 2);
+        fr = pitchHz(this.pitch[i] + spread * sign * half + (drift * dr * (dr > 0 ? up : down)) / 2);
+      }
+      bank.tune(i, fl, LN1000 / (Math.PI * fl * ring), dln, spread * sign, sr, fr, LN1000 / (Math.PI * fr * ring));
       b.x[i] = i;
       b.amp[i] = listLevel(levels, (i + 0.5) / n) * Math.pow(10, (tilt * (audiblePos(freq) - 0.5)) / 20);
     }
@@ -8561,7 +8769,8 @@ class ResonatorProcessor {
     const outR = outputs[1] ?? outputs[0];
     const sr = this.sampleRate;
     const start = timeSec ?? this.frames / sr;
-    this.configure(params);
+    this.configure(params, 0);
+    const sync = Math.round(at(params.sync, 0));
     const out = this.out;
     for (let i = 0; i < count; i++) {
       // A note lands on its own sample: the one its time rounds to inside this block.
@@ -8570,9 +8779,9 @@ class ResonatorProcessor {
           const [, note, velocity] = this.pending.shift();
           this.play(note, velocity);
         }
-        this.configure(params);
+        this.configure(params, i);
       }
-      this.field.tick(at(params.shape, i));
+      this.field.tick(at(params.shape, i), syncedHz(sync, this.bpm, at(params.rate, i)), at(params.depth, i));
       const xl = inL ? inL[i] : 0;
       const xr = inR ? inR[i] : 0;
       this.bank.run(this.field, xl, xr, out);
@@ -9519,53 +9728,6 @@ class ToneShape {
       const f = this.lp[ch];
       for (let i = 0; i < count; i++) buf[i] = f.next(buf[i]);
     }
-  }
-}
-
-// ---- src/dsp/prng.mjs --------------------------------------------
-// A counter-based random number generator: the n-th number of a stream is a hash of its seed and
-// n, in 32-bit integer arithmetic, so the same stream comes out of every engine sample for sample
-// - nothing here reads the clock or Math.random. The hash is a two-round multiply-xorshift
-// integer mixer; the counter is spread over the seed by the golden-ratio constant first.
-//
-// Translated line for line into native/devices/own/dsp/prng.h (uint32_t arithmetic there, Math.imul
-// and >>> 0 here, which are the same thing).
-
-/** The mixer: 32 bits in, 32 well-scattered bits out. */
-function hash32(x) {
-  x = (x ^ (x >>> 16)) >>> 0;
-  x = Math.imul(x, 0x7feb352d) >>> 0;
-  x = (x ^ (x >>> 15)) >>> 0;
-  x = Math.imul(x, 0x846ca68b) >>> 0;
-  x = (x ^ (x >>> 16)) >>> 0;
-  return x;
-}
-
-class Prng {
-  constructor(seed) {
-    this.seed = seed >>> 0;
-    this.n = 0;
-  }
-
-  reset() {
-    this.n = 0;
-  }
-
-  /** The next 32 bits. */
-  nextU32() {
-    const v = hash32((this.seed + Math.imul(this.n, 0x9e3779b9)) >>> 0);
-    this.n = (this.n + 1) >>> 0;
-    return v;
-  }
-
-  /** The next number in [0, 1). */
-  next() {
-    return this.nextU32() / 4294967296;
-  }
-
-  /** The next number in [-1, 1). */
-  bipolar() {
-    return this.next() * 2 - 1;
   }
 }
 

@@ -9,9 +9,13 @@
 // made when its table arrives (before the control that selects it is due), with a period to spare
 // for any shift, and held notes ask for more room while half of theirs is still free. Room for 128
 // held notes (every MIDI key) is made before the device plays.
+//
+// Drift's lines are read where the device is, in samples played (`played`): the browser's
+// frames plus the sample a note lands on, which is where the host cuts the block here.
 
 #include "own/pd-own.h"
 #include "own/dsp/filterbank.h"
+#include "own/dsp/sync.h"
 #include "pd-own-ids.h"
 
 namespace pd_Resonator {
@@ -24,12 +28,27 @@ constexpr double kPhi = 1.618033988749895;
 constexpr double kLn2 = 0.6931471805599453;
 /** Room made before the device plays for held notes: every MIDI key at once. */
 constexpr int kFirstNotes = 128;
+/** How many new points a second a band's drift line takes. */
+constexpr double kDriftRate = 0.5;
 
 inline double audiblePos(double freq) { return std::log2(freq / kAudibleLow) / std::log2(kAudibleHigh / kAudibleLow); }
 
 inline double spreadSign(double x) {
   const double v = x * kPhi;
   return 2 * (v - std::floor(v)) - 1;
+}
+
+/** Where band `x`'s drift line on `side` is at `pos` points along, -1..1 (see resonator.mjs). */
+inline double driftLine(double x, int side, double pos) {
+  const double v = x * kPhi;
+  const double u = v - std::floor(v);
+  const uint32_t seed = hash32(static_cast<uint32_t>(u * 4294967296.0) ^ (side == 0 ? 0u : 0x5851f42du));
+  const double off = side == 0 ? u : u + 0.5 - std::floor(u + 0.5);
+  const double at = pos + off;
+  const double jf = std::floor(at);
+  const int64_t j = static_cast<int64_t>(jf);
+  const double y = 2 * fbHermite(linePoint(seed, j - 1), linePoint(seed, j), linePoint(seed, j + 1), linePoint(seed, j + 2), at - jf) - 1;
+  return y < -1 ? -1 : (y > 1 ? 1 : y);
 }
 
 struct Device : pd_own::Device<ids::kCount, 2> {
@@ -45,9 +64,13 @@ struct Device : pd_own::Device<ids::kCount, 2> {
   int slots = 0;
   double layPeriod = 12;
   int layCount = 12;
+  double bpm = 120;
+  int64_t played = 0;
 
   void pd_init(double sr) {
     sampleRate = sr;
+    bpm = 120;
+    played = 0;
     // Room for the tuning it starts on (every semitone) at any shift, and for every MIDI key held.
     const int cells = scaleRoom(nullptr);
     field.cells.reserve(cells + 1);
@@ -103,6 +126,8 @@ struct Device : pd_own::Device<ids::kCount, 2> {
     scale.ask(cells);
     bank.bands.ask(cells);
   }
+
+  void pd_transport(double tempo, double seconds) { (void)seconds; bpm = tempo; }
 
   void pd_note_route(bool on) {
     noteRouted = on;
@@ -247,13 +272,16 @@ struct Device : pd_own::Device<ids::kCount, 2> {
     const double tilt = p[ids::tilt];
     const double spread = clamp(p[ids::spread], 0.0, 1.0);
     const double decay = p[ids::decay];
+    const double drift = clamp(p[ids::drift], 0.0, 1.0);
+    const double ringtilt = clamp(p[ids::ringtilt], -1.0, 1.0);
+    const double along = (static_cast<double>(played) / sr) * kDriftRate;
     const int levelsSlot = jsRoundInt(p[ids::levels]);
     const ListRef* lv = levelsSlot >= 1 ? levels.at(levelsSlot) : nullptr;
     layScale(scaleTable(), shift);
     int n = cellCount;
     if (n > field.room()) n = field.room();
     cellCount = n;
-    const int mode = static_cast<int>(clamp(jsRound(p[ids::mode]), 0.0, 1.0));
+    const int mode = static_cast<int>(clamp(jsRound(p[ids::mode]), 0.0, 2.0));
     field.setup(n, sr, mode, p[ids::scroll], p[ids::where], p[ids::wavespeed], p[ids::damping], p[ids::stereo]);
     double* X = bank.A(BandBank::x);
     double* AMP = bank.A(BandBank::amp);
@@ -267,7 +295,14 @@ struct Device : pd_own::Device<ids::kCount, 2> {
         const double pt = N[i] + shift;
         const double sign = spreadSign(N[i]);
         const double freq = pitchHz(pt + spread * sign * 0.5);
-        bank.tune(i, freq, kLn1000 / (kFbPi * freq * decay), dln, spread * sign, sr);
+        const double ring = decay * std::pow(4.0, ringtilt * (2 * audiblePos(freq) - 1));
+        double fl = freq;
+        double fr = freq;
+        if (drift > 0) {
+          fl = pitchHz(pt + spread * sign * 0.5 + drift * driftLine(N[i], 0, along) * 0.5);
+          fr = pitchHz(pt + spread * sign * 0.5 + drift * driftLine(N[i], 1, along) * 0.5);
+        }
+        bank.tune(i, fl, kLn1000 / (kFbPi * fl * ring), dln, spread * sign, sr, fr, kLn1000 / (kFbPi * fr * ring));
         X[i] = cellOf(pt);
         const double pos = n > 0 ? (X[i] + 0.5) / n : 0.5;
         AMP[i] = H[i] != 0
@@ -287,7 +322,16 @@ struct Device : pd_own::Device<ids::kCount, 2> {
       const double down = i > 0 ? P[i] - P[i - 1] : up;
       const double half = (sign > 0 ? up : down) / 2;
       const double freq = pitchHz(P[i] + spread * sign * half);
-      bank.tune(i, freq, kLn1000 / (kFbPi * freq * decay), dln, spread * sign, sr);
+      const double ring = decay * std::pow(4.0, ringtilt * (2 * audiblePos(freq) - 1));
+      double fl = freq;
+      double fr = freq;
+      if (drift > 0) {
+        const double dl = driftLine(S[i], 0, along);
+        const double dr = driftLine(S[i], 1, along);
+        fl = pitchHz(P[i] + spread * sign * half + (drift * dl * (dl > 0 ? up : down)) / 2);
+        fr = pitchHz(P[i] + spread * sign * half + (drift * dr * (dr > 0 ? up : down)) / 2);
+      }
+      bank.tune(i, fl, kLn1000 / (kFbPi * fl * ring), dln, spread * sign, sr, fr, kLn1000 / (kFbPi * fr * ring));
       X[i] = i;
       AMP[i] = listLevel(lv, (i + 0.5) / n) * std::pow(10.0, (tilt * (audiblePos(freq) - 0.5)) / 20);
     }
@@ -299,9 +343,10 @@ struct Device : pd_own::Device<ids::kCount, 2> {
     float* outl = outL();
     float* outr = outR();
     configure();
+    const int sync = jsRoundInt(p[ids::sync]);
     double out[2] = { 0, 0 };
     for (int i = 0; i < frames; ++i) {
-      field.tick(ctl(ids::shape, i));
+      field.tick(ctl(ids::shape, i), syncedHz(sync, bpm, ctl(ids::rate, i)), ctl(ids::depth, i));
       const double xl = inl[i];
       const double xr = inr[i];
       bank.run(field, xl, xr, out);
@@ -309,6 +354,7 @@ struct Device : pd_own::Device<ids::kCount, 2> {
       outl[i] = static_cast<float>(xl + (out[0] - xl) * mix);
       outr[i] = static_cast<float>(xr + (out[1] - xr) * mix);
     }
+    played += frames;
     if (!field.playable() || !bank.playable()) reset();
   }
 };

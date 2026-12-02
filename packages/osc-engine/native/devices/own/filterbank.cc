@@ -3,9 +3,11 @@
 // Translated from web-engine/src/devices/filterbank.mjs, which says how the bands are laid out; the
 // picture they are read from is own/dsp/filterbank.h. The bands and cells are grown in the work
 // round when the count goes up, so until they land the bank plays the bands it has room for.
+// The random lines' Rate follows the tempo with Sync (own/dsp/sync.h).
 
 #include "own/pd-own.h"
 #include "own/dsp/filterbank.h"
+#include "own/dsp/sync.h"
 #include "pd-own-ids.h"
 
 namespace pd_Filterbank {
@@ -20,9 +22,11 @@ struct Device : pd_own::Device<ids::kCount, 2> {
   ShapeField field;
   BandBank bank;
   ListSlots levels;
+  double bpm = 120;
 
   void pd_init(double sr) {
     sampleRate = sr;
+    bpm = 120;
     field.cells.reserve(kFirstBands + 1);
     bank.bands.reserve(kFirstBands);
     levels.slots.reserve(2, [](ListRef&) {});
@@ -41,6 +45,8 @@ struct Device : pd_own::Device<ids::kCount, 2> {
     if (param != ids::levels) return true;
     return levels.put(slot, table, count);
   }
+
+  void pd_transport(double tempo, double seconds) { (void)seconds; bpm = tempo; }
 
   int wantedBands() const { return static_cast<int>(std::fmax(1.0, jsRound(p[ids::bands]))); }
 
@@ -77,7 +83,7 @@ struct Device : pd_own::Device<ids::kCount, 2> {
     const double width = p[ids::width];
     const int slot = jsRoundInt(p[ids::levels]);
     const ListRef* table = slot >= 1 ? levels.at(slot) : nullptr;
-    const int mode = static_cast<int>(clamp(jsRound(p[ids::mode]), 0.0, 1.0));
+    const int mode = static_cast<int>(clamp(jsRound(p[ids::mode]), 0.0, 2.0));
     field.setup(n, sr, mode, p[ids::scroll], p[ids::where], p[ids::wavespeed], p[ids::damping], p[ids::stereo]);
     bank.count = n;
     const double span = std::log(hi / lo);
@@ -98,9 +104,10 @@ struct Device : pd_own::Device<ids::kCount, 2> {
     float* outl = outL();
     float* outr = outR();
     configure();
+    const int sync = jsRoundInt(p[ids::sync]);
     double out[2] = { 0, 0 };
     for (int i = 0; i < frames; ++i) {
-      field.tick(ctl(ids::shape, i));
+      field.tick(ctl(ids::shape, i), syncedHz(sync, bpm, ctl(ids::rate, i)), ctl(ids::depth, i));
       const double xl = inl[i];
       const double xr = inr[i];
       bank.run(field, xl, xr, out);

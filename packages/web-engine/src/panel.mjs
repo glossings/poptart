@@ -59,14 +59,17 @@ export function buildPanel(descriptor, values = {}, modulated = new Map(), opts 
   const groups = paramGroups(descriptor);
   const sectioned = new Set(groups.map((g) => g.group));
 
-  // Whether a control that is only live on another one's setting is live right now.
-  const liveNow = (p) => {
-    if (!p.active) return true;
+  // Whether a control that is only live on another one's setting is live right now - and that one
+  // live too: a random line's Rate is live on Sync being free, and Sync only in the random mode.
+  const liveNow = (p, seen = new Set()) => {
+    if (!p.active || seen.has(p.id)) return true;
+    seen.add(p.id);
     const on = descriptor.params.find((x) => x.id === p.active.param);
     if (!on) return true;
     const has = values[on.id] === undefined ? on.default : clampParam(on, values[on.id]);
     const matches = (list) => [list].flat().some((is) => Math.abs(has - argToValue(on, is)) < 1e-9);
-    return p.active.not === undefined ? matches(p.active.is) : !matches(p.active.not);
+    const live = p.active.not === undefined ? matches(p.active.is) : !matches(p.active.not);
+    return live && liveNow(on, seen);
   };
 
   const widgetFor_ = (p) => {

@@ -1,5 +1,6 @@
 // The Resonator effect: narrow, ringing band-passes tuned to notes, their levels moved by the
-// filter bank's picture (dsp/filterbank.mjs) - Shape scrolled across the notes, or rippling.
+// filter bank's picture (dsp/filterbank.mjs) - Shape scrolled across the notes, rippling, or on
+// random lines of each band's own.
 //
 // WHAT IT IS TUNED TO. By default, the track's scale - `.scale()` on the pattern, or the buffer's
 // `setscale()`, the key `chord()` reads - with a band on every note of it across the audible
@@ -16,18 +17,33 @@
 // Shift transposes every band; Tilt slopes the levels from the lowest band to the highest; Spread
 // pans the bands apart (each its own way, the same way every time) and detunes them, up to half
 // the way to the next note of the scale (half a semitone for a held note); Decay is how long a
-// band rings, which sets how narrow it is.
+// band rings, which sets how narrow it is, and Ring tilt slopes it across the audible range: at
+// 1 the top rings four times as long as the middle and the bottom a quarter as long, at -1 the
+// other way round.
+//
+// DRIFT. Each band's pitch wanders around its note on two slow random lines of its own, one for
+// each side, so the sides part as they wander. A line takes a new point every two seconds
+// (DRIFT_RATE) and is drawn through them the way the bank's random mode draws its lines (a
+// four-point Hermite, dsp/filterbank.mjs); its points are a hash of the band's note and the
+// point's number, so the same note wanders the same way every time and on both engines. At 1 a
+// band reaches as far as Spread's furthest detune: half the way to the next note of the scale
+// (half a semitone for a held note). The tuning is worked out once a block, from where the lines
+// are at the sample the block (or a note landing in it) starts on.
 //
 // Translated line for line into native/devices/own/resonator.cc for the desktop, and held to it
 // by native-device-parity.test.mjs.
 
 import { defineDevice } from '../descriptor.mjs';
 import { at } from '../dsp/control.mjs';
-import { AUDIBLE_HIGH, AUDIBLE_LOW, BandBank, ShapeField, listLevel, pitchHz } from '../dsp/filterbank.mjs';
+import { AUDIBLE_HIGH, AUDIBLE_LOW, BandBank, ShapeField, bankHermite, linePoint, listLevel, pitchHz } from '../dsp/filterbank.mjs';
+import { hash32 } from '../dsp/prng.mjs';
+import { syncedHz } from '../dsp/sync.mjs';
 import { fieldSettings, shapeParams } from './filterbank.mjs';
 
 const LN1000 = Math.log(1000);
 const PHI = (1 + Math.sqrt(5)) / 2;
+/** How many new points a second a band's drift line takes. */
+const DRIFT_RATE = 0.5;
 
 /** Where a band sits across the audible range, 0..1 on a log scale - what Tilt slopes along. */
 const audiblePos = (freq) => Math.log2(freq / AUDIBLE_LOW) / Math.log2(AUDIBLE_HIGH / AUDIBLE_LOW);
@@ -36,6 +52,21 @@ const audiblePos = (freq) => Math.log2(freq / AUDIBLE_LOW) / Math.log2(AUDIBLE_H
 const spreadSign = (x) => {
   const v = x * PHI;
   return 2 * (v - Math.floor(v)) - 1;
+};
+
+/**
+ * Where band `x`'s drift line on `side` (0 left, 1 right) is at `pos` points along, -1..1. `x` is
+ * what Spread reads the band by: its step of the scale, or its note.
+ */
+const driftLine = (x, side, pos) => {
+  const v = x * PHI;
+  const u = v - Math.floor(v);
+  const seed = hash32((((u * 4294967296) >>> 0) ^ (side === 0 ? 0 : 0x5851f42d)) >>> 0);
+  const off = side === 0 ? u : u + 0.5 - Math.floor(u + 0.5);
+  const at = pos + off;
+  const j = Math.floor(at);
+  const y = 2 * bankHermite(linePoint(seed, j - 1), linePoint(seed, j), linePoint(seed, j + 1), linePoint(seed, j + 2), at - j) - 1;
+  return y < -1 ? -1 : (y > 1 ? 1 : y);
 };
 
 /** Starting points for the preset menu: each the defaults with these controls changed. */
@@ -47,6 +78,8 @@ export const RESONATOR_PRESETS = Object.freeze({
   wide: { decay: 1.5, spread: 1 },
   subtle: { decay: 0.5, mix: 0.25 },
   dark: { decay: 2, tilt: -18 },
+  glimmer: { mode: 2, rate: 3, depth: 0.9, stereo: 1, decay: 2.5, drift: 0.6, ringtilt: 0.5, mix: 0.5 },
+  murmur: { mode: 2, sync: 10, depth: 0.7, stereo: 0.5, decay: 4, drift: 1, ringtilt: -0.6, tilt: -6, mix: 0.5 },
 });
 
 export const RESONATOR = defineDevice({
@@ -55,7 +88,7 @@ export const RESONATOR = defineDevice({
   version: 1,
   license: 'AGPL-3.0-only',
   processor: 'poptart-resonator',
-  description: 'Narrow, ringing band-passes on every note of the track\'s scale - or on the notes another track is holding, with .midi() - their levels moved every sample by Shape and by a pattern of levels.',
+  description: 'Narrow, ringing band-passes on every note of the track\'s scale - or on the notes another track is holding, with .midi() - their levels moved every sample by Shape and by a pattern of levels, their pitches wandering with Drift.',
   channels: { in: 2, out: 2 },
   notes: true,
   params: [
@@ -68,8 +101,12 @@ export const RESONATOR = defineDevice({
       description: 'How much louder the top of the audible range is than the bottom, sloping between.' },
     { id: 'spread', name: 'Spread', min: 0, max: 1, default: 0, rate: 'k', group: 'Tuning',
       description: 'Pans the bands apart and detunes them, up to half the way to the next note.' },
+    { id: 'drift', name: 'Drift', min: 0, max: 1, default: 0, rate: 'k', group: 'Tuning',
+      description: 'How far each band\'s pitch wanders around its note, slowly and its own way on each side. At 1, as far as Spread detunes: half the way to the next note.' },
     { id: 'decay', name: 'Decay', min: 0.05, max: 10, default: 1, unit: 's', curve: 'pow', curveExp: 2, rate: 'k', group: 'Tuning',
       description: 'How long a band rings. Longer is narrower.' },
+    { id: 'ringtilt', name: 'Ring tilt', min: -1, max: 1, default: 0, rate: 'k', group: 'Tuning',
+      description: 'Slopes Decay across the audible range. At 1 the top rings four times as long as the middle and the bottom a quarter as long; at -1 the other way round.' },
     { id: 'mix', name: 'Mix', min: 0, max: 1, default: 0.5, group: 'Tuning' },
   ],
   panel: { rows: [['Shape', 'Tuning']] },
@@ -100,7 +137,10 @@ export class ResonatorProcessor {
     this.pitch = new Float64Array(0);   // the scale's notes this block, lowest first
     this.step = new Float64Array(0);    // and which step of the scale each is
     this.cellCount = 0;
+    this.bpm = 120;
   }
+
+  setTempo(bpm) { this.bpm = bpm; }
 
   loadShape(paramId, index, table) {
     if (paramId === 'levels' || paramId === 'scale') this.tables[paramId][index] = table;
@@ -222,13 +262,19 @@ export class ResonatorProcessor {
     return c + (p - this.pitch[c]) / (this.pitch[c + 1] - this.pitch[c]);
   }
 
-  /** The bands and the cells for this block, and again whenever a note lands. */
-  configure(params) {
+  /**
+   * The bands and the cells for this block, and again whenever a note lands: `from` is the sample
+   * of the block it is worked out on, which is where the drift lines are read.
+   */
+  configure(params, from) {
     const sr = this.sampleRate;
     const shift = at(params.shift, 0);
     const tilt = at(params.tilt, 0);
     const spread = Math.min(1, Math.max(0, at(params.spread, 0)));
     const decay = at(params.decay, 0);
+    const drift = Math.min(1, Math.max(0, at(params.drift, 0)));
+    const ringtilt = Math.min(1, Math.max(-1, at(params.ringtilt, 0)));
+    const along = ((this.frames + from) / sr) * DRIFT_RATE;
     const levelsSlot = Math.round(at(params.levels, 0));
     const levels = levelsSlot >= 1 ? (this.tables.levels[levelsSlot] ?? null) : null;
     const scaleSlot = Math.round(at(params.scale, 0));
@@ -247,7 +293,14 @@ export class ResonatorProcessor {
         const p = b.note[i] + shift;
         const sign = spreadSign(b.note[i]);
         const freq = pitchHz(p + spread * sign * 0.5);
-        bank.tune(i, freq, LN1000 / (Math.PI * freq * decay), dln, spread * sign, sr);
+        const ring = decay * Math.pow(4, ringtilt * (2 * audiblePos(freq) - 1));
+        let fl = freq;
+        let fr = freq;
+        if (drift > 0) {
+          fl = pitchHz(p + spread * sign * 0.5 + drift * driftLine(b.note[i], 0, along) * 0.5);
+          fr = pitchHz(p + spread * sign * 0.5 + drift * driftLine(b.note[i], 1, along) * 0.5);
+        }
+        bank.tune(i, fl, LN1000 / (Math.PI * fl * ring), dln, spread * sign, sr, fr, LN1000 / (Math.PI * fr * ring));
         b.x[i] = this.cellOf(p);
         const pos = n > 0 ? (b.x[i] + 0.5) / n : 0.5;
         b.amp[i] = b.held[i] !== 0
@@ -265,7 +318,16 @@ export class ResonatorProcessor {
       const down = i > 0 ? this.pitch[i] - this.pitch[i - 1] : up;
       const half = (sign > 0 ? up : down) / 2;
       const freq = pitchHz(this.pitch[i] + spread * sign * half);
-      bank.tune(i, freq, LN1000 / (Math.PI * freq * decay), dln, spread * sign, sr);
+      const ring = decay * Math.pow(4, ringtilt * (2 * audiblePos(freq) - 1));
+      let fl = freq;
+      let fr = freq;
+      if (drift > 0) {
+        const dl = driftLine(this.step[i], 0, along);
+        const dr = driftLine(this.step[i], 1, along);
+        fl = pitchHz(this.pitch[i] + spread * sign * half + (drift * dl * (dl > 0 ? up : down)) / 2);
+        fr = pitchHz(this.pitch[i] + spread * sign * half + (drift * dr * (dr > 0 ? up : down)) / 2);
+      }
+      bank.tune(i, fl, LN1000 / (Math.PI * fl * ring), dln, spread * sign, sr, fr, LN1000 / (Math.PI * fr * ring));
       b.x[i] = i;
       b.amp[i] = listLevel(levels, (i + 0.5) / n) * Math.pow(10, (tilt * (audiblePos(freq) - 0.5)) / 20);
     }
@@ -278,7 +340,8 @@ export class ResonatorProcessor {
     const outR = outputs[1] ?? outputs[0];
     const sr = this.sampleRate;
     const start = timeSec ?? this.frames / sr;
-    this.configure(params);
+    this.configure(params, 0);
+    const sync = Math.round(at(params.sync, 0));
     const out = this.out;
     for (let i = 0; i < count; i++) {
       // A note lands on its own sample: the one its time rounds to inside this block.
@@ -287,9 +350,9 @@ export class ResonatorProcessor {
           const [, note, velocity] = this.pending.shift();
           this.play(note, velocity);
         }
-        this.configure(params);
+        this.configure(params, i);
       }
-      this.field.tick(at(params.shape, i));
+      this.field.tick(at(params.shape, i), syncedHz(sync, this.bpm, at(params.rate, i)), at(params.depth, i));
       const xl = inL ? inL[i] : 0;
       const xr = inR ? inR[i] : 0;
       this.bank.run(this.field, xl, xr, out);

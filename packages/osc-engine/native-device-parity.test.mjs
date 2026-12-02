@@ -2280,6 +2280,7 @@ function movingShape(frames) {
 function runBrowserBank(descriptor, { values, input, frames, notes = [], shapes = [], moving = null, changes = [] }) {
   const fx = new PROCESSORS[descriptor.id](SAMPLE_RATE);
   for (const one of shapes) fx.loadShape(one.param, one.slot, one.table);
+  fx.setTempo(120, 0);
   const params = {};
   descriptor.params.forEach((p, i) => { params[p.id] = Math.fround(values[i]); });
   const out = new Float32Array(frames * 2);
@@ -2319,10 +2320,13 @@ const BANK_RUNS = [
   { what: 'rippling', set: { mode: 1, wavespeed: 200, where: 0.3, damping: 0.05 } },
   { what: 'rippling, the sides struck apart', set: { mode: 1, wavespeed: 150, where: 0.8, damping: 0.3, stereo: 0.7 } },
   { what: 'rippling fully damped', set: { mode: 1, wavespeed: 120, where: 0.5, damping: 1 } },
+  { what: 'on random lines', set: { mode: 2, rate: 37, depth: 0.8 } },
+  { what: 'on random lines, the sides part way apart', set: { mode: 2, rate: 23, depth: 1, stereo: 0.6, bands: 23 } },
+  { what: 'on random lines a sixteenth apart', set: { mode: 2, sync: 4, depth: 0.5, stereo: 1 } },
 ];
 
 for (const id of ['Filterbank', 'Resonator']) {
-  test(`${id} follows a moving Shape the same on both engines, in both modes`, { skip: compiler ? false : 'no clang++' }, () => {
+  test(`${id} follows a moving Shape the same on both engines, in every mode`, { skip: compiler ? false : 'no clang++' }, () => {
     const binary = buildHarness(devices);
     const { device } = devices.find((d) => d.id === id);
     const frames = BLOCK * 120;
@@ -2346,7 +2350,7 @@ for (const id of ['Filterbank', 'Resonator']) {
     const levels = device.params.findIndex((p) => p.id === 'levels');
     const file = writeFile(path.join(WORK, `${id}-levels.f32`), levelsTable);
     const input = testSignal(frames, 2, 3);
-    for (const mode of [0, 1]) {
+    for (const mode of [0, 1, 2]) {
       const settings = device.params.map((p) => (p.id === 'levels' ? 1 : p.id === 'mode' ? mode : p.default));
       const mine = runNative(binary, { id, values: settings, input, frames, shapes: [{ param: levels, slot: 1, file }] });
       const theirs = runBrowserBank(device, { values: settings, input, frames, shapes: [{ param: 'levels', slot: 1, table: levelsTable }] });
@@ -2370,6 +2374,9 @@ test('Resonator tunes to a scale, and to one off the 12-tone grid, the same on b
     ['D dorian', {}],
     ['31edo major', { shift: 3.5, spread: 0.8, tilt: -9, decay: 0.4 }],
     ['702. 1200.', { spread: 0.3, decay: 2, mode: 1, stereo: 1 }],
+    ['D dorian', { drift: 1, spread: 0.4, decay: 2 }],
+    ['31edo major', { drift: 0.6, ringtilt: 0.8, mode: 2, depth: 0.9, stereo: 0.5 }],
+    ['D dorian', { ringtilt: -1, tilt: 6 }],
   ]) {
     const table = scaleTable(name);
     const file = writeFile(path.join(WORK, 'Resonator-scale.f32'), table);
@@ -2394,7 +2401,8 @@ test('Resonator follows held notes the same on both engines, ringing out what is
     { frame: BLOCK * 30 + 7, note: 52, velocity: 0.7 },
     { frame: BLOCK * 40, note: 64, velocity: 0 },
   ];
-  for (const set of [{}, { spread: 0.7, shift: -5, tilt: 6, decay: 3 }, { mode: 1, stereo: 0.5 }]) {
+  for (const set of [{}, { spread: 0.7, shift: -5, tilt: 6, decay: 3 }, { mode: 1, stereo: 0.5 },
+    { drift: 1, ringtilt: 0.7, decay: 3 }, { mode: 2, rate: 11, depth: 1, stereo: 1, drift: 0.5, ringtilt: -0.5 }]) {
     const settings = device.params.map((p) => (p.id in set ? set[p.id] : p.default));
     const mine = runNative(binary, { id: 'Resonator', values: settings, input, frames, notes });
     const theirs = runBrowserBank(device, { values: settings, input, frames, notes });

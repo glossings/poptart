@@ -16,6 +16,14 @@
 //            outwards as ripples that bounce off both ends - the ends reflect - cross and die
 //            away. `Wave speed` is cells per second, `Damping` how much of a ripple is lost as it
 //            travels. Held still, Shape settles the whole bank at its own level.
+//   random   Every cell follows a random line of its own, no two alike: a new point `Rate` times
+//            a second (or once a division of the beat, with `Sync`), and a smooth curve through
+//            the points - a four-point Hermite through the last, this and the next two - so the
+//            cells shimmer without a step. `Depth` is how far a cell swings: at 0 every cell sits
+//            at Shape's level, at 1 each one moves between silence and Shape's level. The cells
+//            take their new points at different moments (each its own offset along the line).
+//            A point is a hash of the cell, the side and the point's number (dsp/prng.mjs), so the
+//            same line comes out every time and on both engines, whatever came before.
 //
 // STABILITY. The wave is the explicit scheme u' = u + λ(u - u_prev) + C²·(left + right - 2u),
 // where λ = e^(-damping) per step and C (the Courant number) is the cells a ripple crosses in one
@@ -25,15 +33,18 @@
 //
 // STEREO. One control, Stereo, moves the right side's picture towards the left's mirror image: at
 // 0 the two sides are one picture, at 1 the right side scrolls the other way, or (ripple) is its
-// own wave, struck at the mirror of Where. Between, the right side reads the past from part way
-// between the two, or is struck part way between the two points.
+// own wave, struck at the mirror of Where, or (random) follows random lines of its own. Between,
+// the right side reads the past from part way between the two, is struck part way between the
+// two points, or follows a line part way between the left's and its own.
 //
 // THE BANDS. A band is a two-pole band-pass (the trapezoidal state-variable filter, so its tuning
 // can be anything up to Nyquist) whose INPUT is scaled by its level: a band turned down mid-ring
 // rings out rather than clicking off, and a stepped level needs no smoothing. Each band is scaled
 // so that a bank of them, every level at 1, passes pink noise at about the level it came in: a
 // band given a share `dln` of the spectrum (in natural-log units) and a damping k = 1/Q passes
-// pink power in proportion to k·(its peak gain)², so it is scaled by sqrt(2/π · dln · k).
+// pink power in proportion to k·(its peak gain)², so it is scaled by sqrt(2/π · dln · k). A band
+// can be tuned a little differently on each side (the Resonator's Drift): each side is its own
+// band-pass then, scaled by its own damping.
 //
 // LEVELS. On top of Shape, a band's level is multiplied by a list of levels a pattern hands in:
 // one cycle of the pattern, laid across the bank low to high - band k of n reads the step under
@@ -44,8 +55,10 @@
 // Translated line for line into osc-engine/native/devices/own/dsp/filterbank.h, and held to it
 // by native-device-parity.test.mjs through devices/filterbank.mjs and devices/resonator.mjs.
 
+import { hash32 } from './prng.mjs';
+
 /** The modes, as the controls name them. */
-export const BANK_MODES = Object.freeze(['scroll', 'ripple']);
+export const BANK_MODES = Object.freeze(['scroll', 'ripple', 'random']);
 
 /** The ends of the audible range, which a scale is laid across. */
 export const AUDIBLE_LOW = 20;
@@ -54,6 +67,27 @@ export const AUDIBLE_HIGH = 20000;
 const TWO_OVER_PI = 2 / Math.PI;
 
 const clamp01 = (x) => (x < 0 ? 0 : (x > 1 ? 1 : x));
+const PHI_INV = (Math.sqrt(5) - 1) / 2;
+
+/** The smooth curve through four points, at `t` (0..1) between the middle two. */
+export function bankHermite(a, b, c, d, t) {
+  const c1 = 0.5 * (c - a);
+  const c2 = a - 2.5 * b + 2 * c - 0.5 * d;
+  const c3 = 0.5 * (d - a) + 1.5 * (b - c);
+  return ((c3 * t + c2) * t + c1) * t + b;
+}
+
+/** Point number `j` of the random line `seed`, 0..1: the same number every time. */
+export function linePoint(seed, j) {
+  return hash32((seed + Math.imul(j, 0x9e3779b9)) >>> 0) / 4294967296;
+}
+
+/** The random line a cell's side follows, and where along it the cell takes its new points. */
+const cellSeed = (k, side) => hash32((0x68e31da4 + Math.imul(2 * k + side, 0x85ebca6b)) >>> 0);
+const cellOffset = (k, side) => {
+  const v = (2 * k + side + 1) * PHI_INV;
+  return v - Math.floor(v);
+};
 
 /**
  * Arrays of doubles that grow and keep what they held. The native side grows its arrays off the
@@ -100,7 +134,10 @@ export class ShapeField {
   constructor() {
     // hist holds n + 1 snapshots (scroll); u/p/x the wave now, a step ago and the next step,
     // per side (ripple); lvL/lvR what each cell reads this sample.
-    this.cells = new Store(['hist', 'uL', 'pL', 'xL', 'uR', 'pR', 'xR', 'lvL', 'lvR']);
+    // rk/ra..rd are each cell's random line (random): which point it is past, plus one (0 for
+    // none yet), and the four points the curve is drawn through.
+    this.cells = new Store(['hist', 'uL', 'pL', 'xL', 'uR', 'pR', 'xR', 'lvL', 'lvR',
+      'rkL', 'raL', 'rbL', 'rcL', 'rdL', 'rkR', 'raR', 'rbR', 'rcR', 'rdR']);
     this.n = 0;
     this.phase = 0;
     this.mode = 0;
@@ -115,6 +152,9 @@ export class ShapeField {
     this.primed = false;
     // How many cells hold the picture: past them, a bank that has just grown.
     this.filled = 0;
+    // How far along the random lines are, in points; and the share of a second one sample is.
+    this.line = 0;
+    this.perSample = 0;
   }
 
   reset() {
@@ -123,6 +163,7 @@ export class ShapeField {
     this.phase = 0;
     this.primed = false;
     this.filled = 0;
+    this.line = 0;
   }
 
   /** Room for n cells (and the n + 1 snapshots a scroll keeps). */
@@ -135,6 +176,7 @@ export class ShapeField {
   setup(n, sampleRate, mode, scroll, where, speed, damping, stereo) {
     this.n = n;
     this.mode = mode;
+    this.perSample = 1 / sampleRate;
     this.adv = Math.abs(scroll) / sampleRate;
     this.reverse = scroll < 0;
     this.stereo = clamp01(stereo);
@@ -148,8 +190,11 @@ export class ShapeField {
     this.lambda = Math.pow(1 - clamp01(damping), 2 * c);
   }
 
-  /** One sample: Shape's value now in, every cell's level out (cells.lvL / cells.lvR). */
-  tick(shape) {
+  /**
+   * One sample: Shape's value now in, every cell's level out (cells.lvL / cells.lvR). `rate` is
+   * how many new points a second the random lines take and `depth` how far they swing, 0..1.
+   */
+  tick(shape, rate, depth) {
     const n = this.n;
     if (n <= 0) return;
     const c = this.cells;
@@ -192,6 +237,22 @@ export class ShapeField {
       }
       return;
     }
+    if (this.mode === 2) {
+      this.line += Math.max(0, rate) * this.perSample;
+      const dp = clamp01(depth);
+      const stereo = this.stereo;
+      for (let k = 0; k < n; k++) {
+        let u = this.lineAt(k, 0, c.rkL, c.raL, c.rbL, c.rcL, c.rdL);
+        c.lvL[k] = clamp01(shape * (1 - dp + dp * u));
+        if (stereo > 0) {
+          u += stereo * (this.lineAt(k, 1, c.rkR, c.raR, c.rbR, c.rcR, c.rdR) - u);
+          c.lvR[k] = clamp01(shape * (1 - dp + dp * u));
+        } else {
+          c.lvR[k] = c.lvL[k];
+        }
+      }
+      return;
+    }
     const hist = c.hist;
     this.phase += this.adv;
     while (this.phase >= 1) {
@@ -206,6 +267,24 @@ export class ShapeField {
       c.lvL[k] = clamp01(this.ageValue(shape, fwd));
       c.lvR[k] = clamp01(this.ageValue(shape, fwd + this.stereo * (back - fwd)));
     }
+  }
+
+  /**
+   * Where cell `k`'s random line on `side` (0 left, 1 right) is now, 0..1. Its four points are
+   * kept until the line passes the next one; they are the same whenever they are worked out.
+   */
+  lineAt(k, side, rk, ra, rb, rc, rd) {
+    const at = this.line + cellOffset(k, side);
+    const j = Math.floor(at);
+    if (rk[k] !== j + 1) {
+      const seed = cellSeed(k, side);
+      ra[k] = linePoint(seed, j - 1);
+      rb[k] = linePoint(seed, j);
+      rc[k] = linePoint(seed, j + 1);
+      rd[k] = linePoint(seed, j + 2);
+      rk[k] = j + 1;
+    }
+    return clamp01(bankHermite(ra[k], rb[k], rc[k], rd[k], at - j));
   }
 
   /** What Shape was `age` cells ago: now, the snapshots, and straight lines between them. */
@@ -256,7 +335,7 @@ export class ShapeField {
   /** Whether the wave has gone somewhere a number cannot follow. */
   playable() {
     const c = this.cells;
-    let s = this.phase;
+    let s = this.phase + this.line;
     for (let k = 0; k < this.n; k++) s += c.uL[k] + c.uR[k] + c.hist[k];
     return Number.isFinite(s);
   }
@@ -271,7 +350,7 @@ export class ShapeField {
  */
 export class BandBank {
   constructor() {
-    this.bands = new Store(['a1', 'a2', 'a3', 'gL', 'gR', 'x', 'amp', 'on',
+    this.bands = new Store(['a1', 'a2', 'a3', 'b1', 'b2', 'b3', 'gL', 'gR', 'x', 'amp', 'on',
       'ic1L', 'ic2L', 'ic1R', 'ic2R', 'note', 'vel', 'held', 'hz']);
     this.count = 0;
   }
@@ -285,23 +364,28 @@ export class BandBank {
 
   /**
    * Band `i` tuned to `freq` with damping `k` (1/Q), given a share `dln` of the spectrum, panned
-   * by `pan` (-1..1: unity in the middle, +3 dB at either side).
+   * by `pan` (-1..1: unity in the middle, +3 dB at either side). The right side can be tuned to
+   * `freqR` with damping `kR` instead; `hz`, for the window, is then the pitch between the two.
    */
-  tune(i, freq, k, dln, pan, sampleRate) {
+  tune(i, freq, k, dln, pan, sampleRate, freqR = freq, kR = k) {
     const b = this.bands;
-    b.hz[i] = freq;
-    if (!(freq > 0 && freq < sampleRate * 0.5)) {
+    b.hz[i] = freqR === freq ? freq : Math.sqrt(freq * freqR);
+    const nyquist = sampleRate * 0.5;
+    if (!(freq > 0 && freq < nyquist && freqR > 0 && freqR < nyquist)) {
       b.on[i] = 0;
       return;
     }
-    const g = Math.tan((Math.PI * freq) / sampleRate);
+    let g = Math.tan((Math.PI * freq) / sampleRate);
     b.a1[i] = 1 / (1 + g * (g + k));
     b.a2[i] = g * b.a1[i];
     b.a3[i] = g * b.a2[i];
-    const norm = Math.sqrt(TWO_OVER_PI * dln * k);
+    g = Math.tan((Math.PI * freqR) / sampleRate);
+    b.b1[i] = 1 / (1 + g * (g + kR));
+    b.b2[i] = g * b.b1[i];
+    b.b3[i] = g * b.b2[i];
     const angle = ((pan + 1) * Math.PI) / 4;
-    b.gL[i] = norm * Math.SQRT2 * Math.cos(angle);
-    b.gR[i] = norm * Math.SQRT2 * Math.sin(angle);
+    b.gL[i] = Math.sqrt(TWO_OVER_PI * dln * k) * Math.SQRT2 * Math.cos(angle);
+    b.gR[i] = Math.sqrt(TWO_OVER_PI * dln * kR) * Math.SQRT2 * Math.sin(angle);
     b.on[i] = 1;
   }
 
@@ -319,9 +403,9 @@ export class BandBank {
       if (b.on[i] === 0) continue;
       const levL = field.levelAt(lvL, b.x[i]) * b.amp[i];
       const levR = field.levelAt(lvR, b.x[i]) * b.amp[i];
-      const a1 = b.a1[i];
-      const a2 = b.a2[i];
-      const a3 = b.a3[i];
+      let a1 = b.a1[i];
+      let a2 = b.a2[i];
+      let a3 = b.a3[i];
       let ic1 = b.ic1L[i];
       let ic2 = b.ic2L[i];
       let v3 = xl * levL - ic2;
@@ -330,6 +414,9 @@ export class BandBank {
       b.ic1L[i] = 2 * v1 - ic1;
       b.ic2L[i] = 2 * v2 - ic2;
       yl += v1 * b.gL[i];
+      a1 = b.b1[i];
+      a2 = b.b2[i];
+      a3 = b.b3[i];
       ic1 = b.ic1R[i];
       ic2 = b.ic2R[i];
       v3 = xr * levR - ic2;

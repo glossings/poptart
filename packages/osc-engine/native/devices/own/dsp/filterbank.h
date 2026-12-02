@@ -1,5 +1,5 @@
 // The filter bank under Filterbank and Resonator: many band-passes side by side, each with its own level
-// every sample, and the moving picture (scroll or ripple) those levels are read from.
+// every sample, and the moving picture (scroll, ripple or random) those levels are read from.
 //
 // Translated from web-engine/src/dsp/filterbank.mjs, which says what the picture is, why the wave
 // is stable at every setting (sub-steps keep its Courant number under 1/sqrt(2)), and how a band
@@ -12,6 +12,7 @@
 #include <cstring>
 
 #include "own/pd-own.h"
+#include "own/dsp/prng.h"
 
 namespace pd_own {
 
@@ -22,6 +23,29 @@ constexpr double kFbPi = 3.141592653589793;
 constexpr double kFbSqrt2 = 1.4142135623730951;
 
 inline double fbClamp01(double x) { return x < 0 ? 0 : (x > 1 ? 1 : x); }
+constexpr double kFbPhiInv = 0.6180339887498949;
+
+/** The smooth curve through four points, at `t` (0..1) between the middle two. */
+inline double fbHermite(double a, double b, double c, double d, double t) {
+  const double c1 = 0.5 * (c - a);
+  const double c2 = a - 2.5 * b + 2 * c - 0.5 * d;
+  const double c3 = 0.5 * (d - a) + 1.5 * (b - c);
+  return ((c3 * t + c2) * t + c1) * t + b;
+}
+
+/** Point number `j` of the random line `seed`, 0..1: the same number every time. */
+inline double linePoint(uint32_t seed, int64_t j) {
+  return static_cast<double>(hash32(seed + static_cast<uint32_t>(j) * 0x9e3779b9u)) / 4294967296.0;
+}
+
+/** The random line a cell's side follows, and where along it the cell takes its new points. */
+inline uint32_t cellSeed(int k, int side) {
+  return hash32(0x68e31da4u + static_cast<uint32_t>(2 * k + side) * 0x85ebca6bu);
+}
+inline double cellOffset(int k, int side) {
+  const double v = (2 * k + side + 1) * kFbPhiInv;
+  return v - std::floor(v);
+}
 
 /**
  * N arrays of doubles, all `cap` long, that grow and keep what they held - the browser's Store.
@@ -106,7 +130,8 @@ inline double pitchHz(double pitch) { return 440 * std::pow(2.0, (pitch - 69) / 
 
 /** The moving picture: one level per cell for each side, every sample. */
 struct ShapeField {
-  enum { hist, uL, pL, xL, uR, pR, xR, lvL, lvR, kArrays };
+  enum { hist, uL, pL, xL, uR, pR, xR, lvL, lvR,
+    rkL, raL, rbL, rcL, rdL, rkR, raR, rbR, rcR, rdR, kArrays };
   Store<kArrays> cells;
   int n = 0;
   double phase = 0;
@@ -121,6 +146,9 @@ struct ShapeField {
   bool primed = false;
   // How many cells hold the picture: past them, a bank that has just grown.
   int filled = 0;
+  // How far along the random lines are, in points; and the share of a second one sample is.
+  double line = 0;
+  double perSample = 0;
 
   double* A(int which) { return cells.a[which]; }
 
@@ -129,6 +157,7 @@ struct ShapeField {
     phase = 0;
     primed = false;
     filled = 0;
+    line = 0;
   }
 
   /** Room for n cells, and the n + 1 snapshots a scroll keeps. */
@@ -139,6 +168,7 @@ struct ShapeField {
   void setup(int count, double sampleRate, int m, double scroll, double where, double speed, double damping, double st) {
     n = count;
     mode = m;
+    perSample = 1 / sampleRate;
     adv = std::fabs(scroll) / sampleRate;
     reverse = scroll < 0;
     stereo = fbClamp01(st);
@@ -151,7 +181,7 @@ struct ShapeField {
     lambda = std::pow(1 - fbClamp01(damping), 2 * c);
   }
 
-  void tick(double shape) {
+  void tick(double shape, double rate, double depth) {
     if (n <= 0) return;
     double* h = A(hist);
     double* lL = A(lvL);
@@ -189,6 +219,21 @@ struct ShapeField {
       }
       return;
     }
+    if (mode == 2) {
+      line += std::fmax(0.0, rate) * perSample;
+      const double dp = fbClamp01(depth);
+      for (int k = 0; k < n; ++k) {
+        double u = lineAt(k, 0, A(rkL), A(raL), A(rbL), A(rcL), A(rdL));
+        lL[k] = fbClamp01(shape * (1 - dp + dp * u));
+        if (stereo > 0) {
+          u += stereo * (lineAt(k, 1, A(rkR), A(raR), A(rbR), A(rcR), A(rdR)) - u);
+          lR[k] = fbClamp01(shape * (1 - dp + dp * u));
+        } else {
+          lR[k] = lL[k];
+        }
+      }
+      return;
+    }
     phase += adv;
     while (phase >= 1) {
       phase -= 1;
@@ -202,6 +247,21 @@ struct ShapeField {
       lL[k] = fbClamp01(ageValue(shape, fwd));
       lR[k] = fbClamp01(ageValue(shape, fwd + stereo * (back - fwd)));
     }
+  }
+
+  double lineAt(int k, int side, double* rk, double* ra, double* rb, double* rc, double* rd) {
+    const double at = line + cellOffset(k, side);
+    const double jf = std::floor(at);
+    if (rk[k] != jf + 1) {
+      const uint32_t seed = cellSeed(k, side);
+      const int64_t j = static_cast<int64_t>(jf);
+      ra[k] = linePoint(seed, j - 1);
+      rb[k] = linePoint(seed, j);
+      rc[k] = linePoint(seed, j + 1);
+      rd[k] = linePoint(seed, j + 2);
+      rk[k] = jf + 1;
+    }
+    return fbClamp01(fbHermite(ra[k], rb[k], rc[k], rd[k], at - jf));
   }
 
   double ageValue(double shape, double age) {
@@ -247,7 +307,7 @@ struct ShapeField {
   }
 
   bool playable() {
-    double s = phase;
+    double s = phase + line;
     const double* a = A(uL); const double* c = A(uR); const double* h = A(hist);
     for (int k = 0; k < n; ++k) s += a[k] + c[k] + h[k];
     return isPlayable(s);
@@ -256,7 +316,7 @@ struct ShapeField {
 
 /** The bands: a tuning and a level each, and a stereo band-pass apiece. */
 struct BandBank {
-  enum { a1, a2, a3, gL, gR, x, amp, on, ic1L, ic2L, ic1R, ic2R, note, vel, held, hz, kArrays };
+  enum { a1, a2, a3, b1, b2, b3, gL, gR, x, amp, on, ic1L, ic2L, ic1R, ic2R, note, vel, held, hz, kArrays };
   Store<kArrays> bands;
   int count = 0;
 
@@ -267,19 +327,28 @@ struct BandBank {
   }
 
   void tune(int i, double freq, double k, double dln, double pan, double sampleRate) {
-    A(hz)[i] = freq;
-    if (!(freq > 0 && freq < sampleRate * 0.5)) {
+    tune(i, freq, k, dln, pan, sampleRate, freq, k);
+  }
+
+  /** The right side tuned to `freqR` with damping `kR`; `hz` is then the pitch between the two. */
+  void tune(int i, double freq, double k, double dln, double pan, double sampleRate, double freqR, double kR) {
+    A(hz)[i] = freqR == freq ? freq : std::sqrt(freq * freqR);
+    const double nyquist = sampleRate * 0.5;
+    if (!(freq > 0 && freq < nyquist && freqR > 0 && freqR < nyquist)) {
       A(on)[i] = 0;
       return;
     }
-    const double g = std::tan((kFbPi * freq) / sampleRate);
+    double g = std::tan((kFbPi * freq) / sampleRate);
     A(a1)[i] = 1 / (1 + g * (g + k));
     A(a2)[i] = g * A(a1)[i];
     A(a3)[i] = g * A(a2)[i];
-    const double norm = std::sqrt(kTwoOverPi * dln * k);
+    g = std::tan((kFbPi * freqR) / sampleRate);
+    A(b1)[i] = 1 / (1 + g * (g + kR));
+    A(b2)[i] = g * A(b1)[i];
+    A(b3)[i] = g * A(b2)[i];
     const double angle = ((pan + 1) * kFbPi) / 4;
-    A(gL)[i] = norm * kFbSqrt2 * std::cos(angle);
-    A(gR)[i] = norm * kFbSqrt2 * std::sin(angle);
+    A(gL)[i] = std::sqrt(kTwoOverPi * dln * k) * kFbSqrt2 * std::cos(angle);
+    A(gR)[i] = std::sqrt(kTwoOverPi * dln * kR) * kFbSqrt2 * std::sin(angle);
     A(on)[i] = 1;
   }
 
@@ -287,6 +356,7 @@ struct BandBank {
     const double* lvL = field.A(ShapeField::lvL);
     const double* lvR = field.A(ShapeField::lvR);
     double* A1 = A(a1); double* A2 = A(a2); double* A3 = A(a3);
+    double* B1 = A(b1); double* B2 = A(b2); double* B3 = A(b3);
     double* GL = A(gL); double* GR = A(gR); double* X = A(x); double* AMP = A(amp); double* ON = A(on);
     double* I1L = A(ic1L); double* I2L = A(ic2L); double* I1R = A(ic1R); double* I2R = A(ic2R);
     double yl = 0;
@@ -295,9 +365,9 @@ struct BandBank {
       if (ON[i] == 0) continue;
       const double levL = field.levelAt(lvL, X[i]) * AMP[i];
       const double levR = field.levelAt(lvR, X[i]) * AMP[i];
-      const double c1 = A1[i];
-      const double c2 = A2[i];
-      const double c3 = A3[i];
+      double c1 = A1[i];
+      double c2 = A2[i];
+      double c3 = A3[i];
       double ic1 = I1L[i];
       double ic2 = I2L[i];
       double v3 = xl * levL - ic2;
@@ -306,6 +376,9 @@ struct BandBank {
       I1L[i] = 2 * v1 - ic1;
       I2L[i] = 2 * v2 - ic2;
       yl += v1 * GL[i];
+      c1 = B1[i];
+      c2 = B2[i];
+      c3 = B3[i];
       ic1 = I1R[i];
       ic2 = I2R[i];
       v3 = xr * levR - ic2;

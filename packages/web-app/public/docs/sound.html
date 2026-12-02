@@ -58,7 +58,7 @@
         <table>
           <tr><th>Effects</th><th></th></tr>
           <tr><td><code>Filter</code> · <code>EQ</code> · <code>LPG</code></td><td>multimode filter: the classical shapes, and eight analog circuits modeled with their saturation and resonance · four-band equalizer, each band's <code>Slope</code> setting a cut or shelf to 12, 24, 36, 48, 72 or 96 dB per octave · low-pass gate, struck by notes routed in with <code>.midi()</code> or by its <code>Trigger</code>: <code>.param("Trigger", button())</code></td></tr>
-          <tr><td><code>Filterbank</code> · <code>Resonator</code></td><td>filter banks whose band levels <code>Shape</code> moves, scrolled across the bands or rippling across them, and <code>Levels</code> steps, a cycle of a pattern at a time · narrow ringing bands on every note of the track's scale, or on the notes another track holds, with <code>.midi()</code></td></tr>
+          <tr><td><code>Filterbank</code> · <code>Resonator</code></td><td>filter banks whose band levels <code>Shape</code> moves, scrolled across the bands, rippling across them or on random lines of their own, and <code>Levels</code> steps, a cycle of a pattern at a time · narrow ringing bands on every note of the track's scale, or on the notes another track holds, with <code>.midi()</code></td></tr>
           <tr><td><code>Distort</code> · <code>Overdrive</code> · <code>Crush</code></td><td>waveshaping, with curves you draw as named shapes · band-limited drive · bits and rate</td></tr>
           <tr><td><code>Compressor</code> · <code>Multiband</code> · <code>Limiter</code> · <code>Ducker</code></td><td>dynamics; the compressor and ducker take a sidechain</td></tr>
           <tr><td><code>Delay</code> · <code>GrainEcho</code> · <code>Stutter</code></td><td>stereo delay, its line clean, a bucket-brigade (<code>bbd</code>) or a lo-fi chip (<code>lofi</code>), its <code>Time</code> following a patched signal every sample · grain delay · synced repeats</td></tr>
@@ -96,8 +96,13 @@ pulse: note("e1*8").synth("Braids").param("Shape", "'Saw Sub'")
           <code>Filterbank</code> and <code>Resonator</code> move their bands' levels with <code>Shape</code>. In
           <code>scroll</code> mode each band shows what Shape was a moment before the band under it, so a
           sweep travels up the spectrum; in <code>ripple</code> mode Shape strikes the band at
-          <code>Where</code> and the ripples bounce between the ends. <code>Levels</code> takes one cycle
-          of a pattern, laid across the bands from low to high.
+          <code>Where</code> and the ripples bounce between the ends; in <code>random</code> mode each band
+          follows a smooth random line of its own, taking a new point <code>Rate</code> times a second (or
+          on a division of the beat, with <code>Sync</code>), and <code>Depth</code> is how far it swings
+          below Shape. <code>Levels</code> takes one cycle of a pattern, laid across the bands from low to
+          high. On the <code>Resonator</code>, <code>Drift</code> lets each band's pitch wander slowly
+          around its note, and <code>Ring tilt</code> makes the high bands ring longer than the low ones,
+          or below 0 the other way round.
         </p>
         <pre data-run><code>setscale("D dorian")
 

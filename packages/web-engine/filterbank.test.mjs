@@ -1,4 +1,4 @@
-// The filter bank under Filterbank and Resonator: the moving picture (scroll and ripple), the bands, the
+// The filter bank under Filterbank and Resonator: the moving picture (scroll, ripple, random), the bands, the
 // lists a pattern lays over them, and what the Resonator is tuned to.
 
 import test from 'node:test';
@@ -16,11 +16,11 @@ const SR = 48000;
 function runField(n, settings, seconds, shape, look, sr = SR) {
   const f = new ShapeField();
   f.ensure(n);
-  const { mode = 0, scroll = 0, where = 0, speed = 0, damping = 0, stereo = 0 } = settings;
+  const { mode = 0, scroll = 0, where = 0, speed = 0, damping = 0, stereo = 0, rate = 0, depth = 0 } = settings;
   f.setup(n, sr, mode, scroll, where, speed, damping, stereo);
   const frames = Math.round(seconds * sr);
   for (let i = 0; i < frames; i++) {
-    f.tick(shape(i / sr));
+    f.tick(shape(i / sr), rate, depth);
     look?.(i, f);
   }
   return f;
@@ -185,6 +185,89 @@ test('ripple is stable at every extreme: any wave speed, no damping or full, any
 
 // ---- lists of levels ---------------------------------------------------------------------------
 
+// ---- random ------------------------------------------------------------------------------------
+
+test('random: at Depth 0 every band sits at Shape\'s level', () => {
+  runField(12, { mode: 2, rate: 20, depth: 0, stereo: 1 }, 0.2, () => 0.7, (i, f) => {
+    for (let k = 0; k < 12; k++) {
+      assert.equal(f.cells.lvL[k], 0.7);
+      assert.equal(f.cells.lvR[k], 0.7);
+    }
+  });
+});
+
+test('random: at Depth 1 each band moves on its own between silence and Shape\'s level, without a step', () => {
+  const n = 16;
+  const lo = new Array(n).fill(Infinity);
+  const hi = new Array(n).fill(-Infinity);
+  const prev = new Float64Array(n);
+  let biggestStep = 0;
+  const trace = Array.from({ length: n }, () => []);
+  runField(n, { mode: 2, rate: 8, depth: 1 }, 4, () => 0.8, (i, f) => {
+    for (let k = 0; k < n; k++) {
+      const v = f.cells.lvL[k];
+      assert.ok(v >= 0 && v <= 0.8 + 1e-12, `band ${k} at ${v}`);
+      lo[k] = Math.min(lo[k], v);
+      hi[k] = Math.max(hi[k], v);
+      if (i > 0) biggestStep = Math.max(biggestStep, Math.abs(v - prev[k]));
+      prev[k] = v;
+      if (i % 480 === 0) trace[k].push(v);
+    }
+  });
+  for (let k = 0; k < n; k++) assert.ok(hi[k] - lo[k] > 0.5, `band ${k} swung only ${lo[k]}..${hi[k]}`);
+  // Smooth: eight points a second moves a band a tiny share of its range in one sample.
+  assert.ok(biggestStep < 0.01, `a step of ${biggestStep}`);
+  // And each band its own way: no two bands' lines alike.
+  for (let a = 0; a < n; a++) {
+    for (let b = a + 1; b < n; b++) {
+      let d = 0;
+      for (let t = 0; t < trace[a].length; t++) d = Math.max(d, Math.abs(trace[a][t] - trace[b][t]));
+      assert.ok(d > 0.1, `bands ${a} and ${b} move together`);
+    }
+  }
+});
+
+test('random: Rate is how often a line takes a new point, and the same lines come out every time', () => {
+  // Crossings of the middle a second, roughly in proportion to the rate.
+  const crossings = (rate) => {
+    let count = 0;
+    let last = null;
+    runField(8, { mode: 2, rate, depth: 1 }, 8, () => 1, (i, f) => {
+      const side = f.cells.lvL[3] > 0.5;
+      if (last !== null && side !== last) count += 1;
+      last = side;
+    });
+    return count;
+  };
+  const slow = crossings(1);
+  const fast = crossings(8);
+  assert.ok(fast > slow * 3, `${slow} crossings at 1 Hz, ${fast} at 8 Hz`);
+  const once = runField(8, { mode: 2, rate: 5, depth: 1 }, 1, () => 1);
+  const again = runField(8, { mode: 2, rate: 5, depth: 1 }, 1, () => 1);
+  assert.deepEqual(Array.from(once.cells.lvL.subarray(0, 8)), Array.from(again.cells.lvL.subarray(0, 8)));
+});
+
+test('random: Stereo at 0 is one picture on both sides, at 1 the right side on lines of its own', () => {
+  runField(10, { mode: 2, rate: 10, depth: 1, stereo: 0 }, 0.5, () => 1, (i, f) => {
+    for (let k = 0; k < 10; k++) assert.equal(f.cells.lvR[k], f.cells.lvL[k]);
+  });
+  let apart = 0;
+  runField(10, { mode: 2, rate: 10, depth: 1, stereo: 1 }, 0.5, () => 1, (i, f) => {
+    for (let k = 0; k < 10; k++) apart = Math.max(apart, Math.abs(f.cells.lvR[k] - f.cells.lvL[k]));
+  });
+  assert.ok(apart > 0.3, `the sides only ${apart} apart`);
+});
+
+test('random: Sync takes a new point on a division of the beat, following the tempo', () => {
+  // A sixteenth at 120 bpm is 8 points a second: the same lines as Rate at 8 Hz.
+  const sync = FILTERBANK.params.find((p) => p.id === 'sync').options.indexOf('1/16');
+  const synced = play(FilterbankProcessor, FILTERBANK, { mode: 2, sync, rate: 1, mix: 1 }, 0.3);
+  const free = play(FilterbankProcessor, FILTERBANK, { mode: 2, rate: 8, mix: 1 }, 0.3);
+  assert.deepEqual(synced.outL, free.outL);
+  const slower = play(FilterbankProcessor, FILTERBANK, { mode: 2, rate: 1, mix: 1 }, 0.3);
+  assert.notDeepEqual(slower.outL, free.outL);
+});
+
 test('a list of levels is one cycle laid across the bank: each band reads the step under its middle', () => {
   const table = Float32Array.from([0, 0.25, 1, 0.25, 0.5, 0, 0.5, 1, 0.5]);
   assert.equal(listLevel(null, 0.3), 1);
@@ -284,6 +367,77 @@ test('Resonator: a band rings for about as long as Decay', () => {
   for (const decay of [0.3, 1]) {
     const db = ring(decay);
     assert.ok(db < -50 && db > -70, `decay ${decay}: ${db.toFixed(1)} dB after Decay`);
+  }
+});
+
+/** A band's tuning on each side, in Hz, solved back from its coefficients. */
+const sideHz = (fx, i) => {
+  const b = fx.bank.bands;
+  return [(Math.atan(b.a2[i] / b.a1[i]) * SR) / Math.PI, (Math.atan(b.b2[i] / b.b1[i]) * SR) / Math.PI];
+};
+
+test('Resonator: Drift moves each band around its note, each side its own way, no further than half way to the next', () => {
+  const shapes = [{ param: 'scale', slot: 1, table: scaleTable('D dorian') }];
+  const still = play(ResonatorProcessor, RESONATOR, { scale: 1 }, 0.01, { shapes }).fx;
+  const n = still.cellCount;
+  let parted = 0;
+  let moved = 0;
+  for (const seconds of [0.01, 1.5, 3]) {
+    const { fx } = play(ResonatorProcessor, RESONATOR, { scale: 1, drift: 1 }, seconds, { shapes });
+    for (let i = 0; i < n; i++) {
+      const [l, r] = sideHz(fx, i);
+      if (!(r < SR / 2 - 1000)) continue;
+      const p = still.pitch[i];
+      const up = i < n - 1 ? still.pitch[i + 1] - p : p - still.pitch[i - 1];
+      const down = i > 0 ? p - still.pitch[i - 1] : up;
+      for (const hz of [l, r]) {
+        const off = 69 + 12 * Math.log2(hz / 440) - p;
+        assert.ok(off <= up / 2 + 1e-6 && off >= -down / 2 - 1e-6, `band ${i} ${off} semitones off`);
+        moved = Math.max(moved, Math.abs(off));
+      }
+      parted = Math.max(parted, Math.abs(12 * Math.log2(l / r)));
+    }
+  }
+  assert.ok(moved > 0.3, `the furthest a band drifted was ${moved} semitones`);
+  assert.ok(parted > 0.3, `the sides parted by ${parted} semitones at most`);
+  // Off, both sides are on the note exactly.
+  const [l, r] = sideHz(still, 40);
+  assert.ok(Math.abs(l - pitchHz(still.pitch[40])) < 1e-6 && l === r);
+});
+
+test('Resonator: Drift wanders slowly - a band moves a few cents a block, not a step', () => {
+  const shapes = [{ param: 'scale', slot: 1, table: scaleTable('D dorian') }];
+  const a = play(ResonatorProcessor, RESONATOR, { scale: 1, drift: 1 }, 1, { shapes }).fx;
+  const b = play(ResonatorProcessor, RESONATOR, { scale: 1, drift: 1 }, 1 + 128 / SR, { shapes }).fx;
+  for (let i = 0; i < a.cellCount; i++) {
+    const [la] = sideHz(a, i);
+    const [lb] = sideHz(b, i);
+    if (!(la < SR / 2 - 1000)) continue;
+    assert.ok(Math.abs(1200 * Math.log2(lb / la)) < 1, `band ${i} moved ${1200 * Math.log2(lb / la)} cents in a block`);
+  }
+});
+
+test('Resonator: Ring tilt rings the top longer and the bottom shorter, four times at the ends', () => {
+  const k = (ringtilt) => {
+    const { fx } = play(ResonatorProcessor, RESONATOR, { ringtilt }, 0.01);
+    const b = fx.bank.bands;
+    const g = (i) => b.a2[i] / b.a1[i];
+    // The damping, back out of a1 = 1 / (1 + g (g + k)).
+    const damping = (i) => (1 / b.a1[i] - 1) / g(i) - g(i);
+    return { low: damping(0), mid: damping(Math.floor(fx.cellCount / 2)), high: damping(fx.cellCount - 1), hz: [b.hz[0], b.hz[fx.cellCount - 1]] };
+  };
+  const flat = k(0);
+  const up = k(1);
+  const down = k(-1);
+  // A longer ring is a smaller damping, in proportion.
+  assert.ok(up.high < flat.high && up.low > flat.low);
+  assert.ok(down.high > flat.high && down.low < flat.low);
+  const pos = (hz) => Math.log2(hz / 20) / Math.log2(1000);
+  const expect = (hz, tilt) => Math.pow(4, tilt * (2 * pos(hz) - 1));
+  for (const [i, hz] of [[0, flat.hz[0]], [1, flat.hz[1]]]) {
+    const key = i === 0 ? 'low' : 'high';
+    assert.ok(Math.abs(flat[key] / up[key] - expect(hz, 1)) < 1e-6 * expect(hz, 1));
+    assert.ok(Math.abs(flat[key] / down[key] - expect(hz, -1)) < 1e-6 * expect(hz, -1));
   }
 });
 
