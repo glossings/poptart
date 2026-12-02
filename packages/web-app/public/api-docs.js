@@ -509,6 +509,12 @@ const API_DOCS = {
     eg: '.chord(7).voicing("drop2")',
   },
   spread: { kind: 'method', sig: 'spread(amount)', desc: 'Widens each chord by amount octaves; negative narrows it.', eg: '.chord("maj9").spread(1)' },
+  intone: {
+    kind: 'method',
+    sig: 'intone(amount, voices)',
+    desc: 'Turns each note into a stack of voices spread by frequency ratio; amount -1..1.',
+    eg: 'note("c2").intone(knob(0.5, -1, 1), 6)',
+  },
   lead: {
     kind: 'method',
     sig: 'lead(anchor)',

@@ -51,7 +51,7 @@ class SynthProcessor extends AudioWorkletProcessor {
 
   receive(message) {
     if (!message) return;
-    if (message.kind === 'noteOn' || message.kind === 'noteOff') {
+    if (message.kind === 'noteOn' || message.kind === 'noteOff' || message.kind === 'notePitch') {
       this.pending.push(message);
       return;
     }
@@ -89,8 +89,11 @@ class SynthProcessor extends AudioWorkletProcessor {
     for (const event of this.pending) {
       const offset = offsetInBlock(event.time, currentFrame, sampleRate, blockSize);
       if (offset >= blockSize) { keep.push(event); continue; }
-      if (event.kind === 'noteOn') this.synth.queueNoteOn(event.note, event.velocity, offset, event.slide === true);
-      else this.synth.queueNoteOff(event.note, offset);
+      // A note with an id (see web-audio-engine's notePitch) to a synth that tells notes apart.
+      const id = event.id > 0 ? event.id : 0;
+      if (event.kind === 'notePitch') this.synth.queueNotePitch?.(event.id, event.pitch, offset);
+      else if (event.kind === 'noteOn') this.synth.queueNoteOn(event.note, event.velocity, offset, event.slide === true, id);
+      else this.synth.queueNoteOff(event.note, offset, id);
     }
     this.pending = keep;
   }

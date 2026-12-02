@@ -336,6 +336,7 @@ class MappedEngine {
   setTempo(...a) { return this.engine.setTempo(...a); }
   noteOn(...a) { return this.engine.noteOn(...a); }
   noteOff(...a) { return this.engine.noteOff(...a); }
+  notePitch(...a) { return this.engine.notePitch(...a); }
   playSample(...a) { return this.engine.playSample(...a); }
   songLoad(...a) { return this.engine.songLoad(...a); }
   songStart(...a) { return this.engine.songStart(...a); }

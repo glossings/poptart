@@ -2882,3 +2882,381 @@ test('the Filter below zero resonance sounds the same on both engines', { skip: 
     compare('Filter', `${name} with its resonance swept through zero`, native, browser);
   });
 });
+
+// ---- a moving bend, per sample ------------------------------------------------------------------
+//
+// The browser hands an instrument the track's bend per sample while it moves (bendOf in
+// web-engine/src/worklets/shared.mjs), and poptart's own synths read it as their browser twins do
+// - per sample, or where each piece of the block starts - through pd_bend_buffer, so another
+// track's audio on .bend() is audio-rate FM on the desktop as it is in the browser.
+
+/** A bend that moves at audio rate: a 300 Hz sine of 3 semitones on a slow ramp, still for a while. */
+function audioRateBend(frames) {
+  const bend = new Float32Array(frames);
+  for (let i = 0; i < frames; i++) bend[i] = 3 * Math.sin((2 * Math.PI * 300 * i) / SAMPLE_RATE) - 2 + (4 * i) / frames;
+  // Still for two blocks in the middle: handed over as one number, then moving again.
+  const still = BLOCK * 30;
+  bend.fill(bend[still], still, still + BLOCK * 2);
+  return bend;
+}
+
+/** runBrowserSynth with the track's bend handed over block by block, as the synth worklet does. */
+function runBrowserSynthBent(descriptor, { values, frames, notes, bend }) {
+  const Synth = PROCESSORS[descriptor.id];
+  const synth = new Synth(SAMPLE_RATE);
+  if (typeof synth.setTempo === 'function') synth.setTempo(120, 0);
+  const params = {};
+  descriptor.params.forEach((p, i) => { params[p.id] = Math.fround(values[i]); });
+  const out = new Float32Array(frames * 2);
+  const left = new Float32Array(BLOCK);
+  const right = new Float32Array(BLOCK);
+  let nextNote = 0;
+  for (let at = 0; at < frames; at += BLOCK) {
+    const n = Math.min(BLOCK, frames - at);
+    synth.setParams(params);
+    // bendOf: the block's first value while the block holds still, the block's values while not.
+    const block = bend.subarray(at, at + n);
+    synth.setBend(block.every((v) => v === block[0]) ? block[0] : block);
+    while (nextNote < notes.length && notes[nextNote].frame < at + n) {
+      const one = notes[nextNote++];
+      if (one.velocity > 0) synth.queueNoteOn(one.note, one.velocity, one.frame - at, one.slide === true);
+      else synth.queueNoteOff(one.note, one.frame - at);
+    }
+    left.fill(0);
+    right.fill(0);
+    synth.process(left, right, n);
+    for (let i = 0; i < n; i++) {
+      out[(at + i) * 2] = left[i];
+      out[(at + i) * 2 + 1] = right[i];
+    }
+  }
+  return out;
+}
+
+// A held note and a second one over it, landing inside a block; one note for the one-voice Acid,
+// and two hits for the drums, which play out.
+const BENT_HELD = [
+  { frame: 0, note: 48, velocity: 0.9 },
+  { frame: BLOCK * 5 + 37, note: 55, velocity: 0.7 },
+  { frame: BLOCK * 20 + 5, note: 48, velocity: 0 },
+  { frame: BLOCK * 34 + 90, note: 55, velocity: 0 },
+];
+const BENT_HITS = [
+  { frame: 0, note: 48, velocity: 0.9 },
+  { frame: BLOCK * 12 + 41, note: 52, velocity: 0.7 },
+];
+const BENT = [
+  { id: 'Acid', notes: [{ frame: 0, note: 45, velocity: 0.9 }, { frame: BLOCK * 34 + 90, note: 45, velocity: 0 }] },
+  { id: 'Additive', notes: BENT_HELD },
+  { id: 'Drone', notes: BENT_HELD, pin: { attack: 0.05 } },
+  { id: 'Drum', notes: BENT_HITS },
+  { id: 'Formant', notes: BENT_HELD },
+  { id: 'Formant', notes: BENT_HELD, pin: { mode: 1, glide: 0.05 } },
+  { id: 'Hat', notes: BENT_HITS },
+  { id: 'Kick', notes: BENT_HITS },
+  { id: 'Noise', notes: BENT_HELD, pin: { color: 10, character: 0.3 } },
+  { id: 'Noise', notes: BENT_HELD, pin: { color: 7, character: 0.2 } },
+  { id: 'Pluck', notes: BENT_HELD },
+];
+
+for (const { id, notes, pin = {} } of BENT) {
+  test(`${id} follows a bend moving at audio rate the same on both engines${Object.keys(pin).length ? ` at ${JSON.stringify(pin)}` : ''}`, { skip: compiler ? false : 'no clang++' }, () => {
+    const binary = buildHarness(devices);
+    const { device } = devices.find((d) => d.id === id);
+    const frames = BLOCK * 48;
+    const input = new Float32Array(frames * 2);
+    const values = device.params.map((p) => (p.id in pin ? pin[p.id] : p.default));
+    const bend = audioRateBend(frames);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'poptart-bend-'));
+    try {
+      const file = path.join(dir, 'bend.f32');
+      fs.writeFileSync(file, Buffer.from(bend.buffer, bend.byteOffset, bend.byteLength));
+      const mine = runNative(binary, { id, values, input, frames, notes, extra: ['-B', file] });
+      const { rmsA } = compare(id, `under a moving bend at ${JSON.stringify(pin)}`, mine, runBrowserSynthBent(device, { values, frames, notes, bend }));
+      assert.ok(rmsA > 1e-3, `${id}: nothing came out`);
+      // And the bend is heard.
+      const flat = path.join(dir, 'flat.f32');
+      fs.writeFileSync(flat, Buffer.alloc(frames * 4));
+      const still = runNative(binary, { id, values, input, frames, notes, extra: ['-B', flat] });
+      assert.ok(mine.some((x, i) => Math.abs(x - still[i]) > 1e-3), `${id}: the bend made no difference`);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+// ---- notes with ids, moved while held -----------------------------------------------------------
+//
+// A note whose pitch may move while it is held (pattern-core's Sig#intone with a moving amount)
+// comes with an id: it takes a voice of its own whatever its pitch, its off ends that voice and no
+// other, and a pitch sent to the id glides the voice there over the scheduler's poll interval
+// (web-engine's dsp/livepitch.mjs, native/devices/own/dsp/livepitch.h). A unison stack of three
+// is three voices, moved apart one by one.
+
+/** runBrowserSynthBent's run with ids on the notes and pitches sent to them (`pitch` set). */
+function runBrowserSynthVoiced(descriptor, { values, frames, events, bend = null, load = null }) {
+  const Synth = PROCESSORS[descriptor.id];
+  const synth = new Synth(SAMPLE_RATE);
+  if (load) synth.loadSample(load.param, load.slot, { channels: [load.data], sampleRate: load.rate, frameLength: null });
+  if (typeof synth.setTempo === 'function') synth.setTempo(120, 0);
+  const params = {};
+  descriptor.params.forEach((p, i) => { params[p.id] = Math.fround(values[i]); });
+  const out = new Float32Array(frames * 2);
+  const left = new Float32Array(BLOCK);
+  const right = new Float32Array(BLOCK);
+  let next = 0;
+  for (let at = 0; at < frames; at += BLOCK) {
+    const n = Math.min(BLOCK, frames - at);
+    synth.setParams(params);
+    if (bend) {
+      const block = bend.subarray(at, at + n);
+      synth.setBend(block.every((v) => v === block[0]) ? block[0] : block);
+    } else {
+      synth.setBend(0);
+    }
+    while (next < events.length && events[next].frame < at + n) {
+      const e = events[next++];
+      const offset = e.frame - at;
+      // The desktop's wire is float: what it is handed is what this is handed.
+      if (e.pitch !== undefined) synth.queueNotePitch(e.id, Math.fround(e.pitch), offset);
+      else if (e.velocity > 0) synth.queueNoteOn(e.note, e.velocity, offset, e.slide === true, e.id ?? 0);
+      else synth.queueNoteOff(e.note, offset, e.id ?? 0);
+    }
+    left.fill(0);
+    right.fill(0);
+    synth.process(left, right, n);
+    for (let i = 0; i < n; i++) {
+      out[(at + i) * 2] = left[i];
+      out[(at + i) * 2 + 1] = right[i];
+    }
+  }
+  return out;
+}
+
+/** The same events as the harness takes them: `-n frame:note:vel:slide:id` and `-p frame:id:pitch`. */
+const voicedArgs = (events) => events.flatMap((e) => (e.pitch !== undefined
+  ? ['-p', `${e.frame}:${e.id}:${e.pitch}`]
+  : ['-n', `${e.frame}:${e.note}:${e.velocity}:${e.slide ? 1 : 0}:${e.id ?? 0}`]));
+
+// A unison stack of three on one pitch, with ids, and a plain note on the same pitch beside it:
+// two of the stack moved apart mid-block, one moved again before the first glide lands, then
+// the stack ended note by note - the plain note last, by its pitch.
+const VOICED = [
+  { frame: 0, note: 48, velocity: 0.9, id: 1 },
+  { frame: 0, note: 48, velocity: 0.8, id: 2 },
+  { frame: 0, note: 48, velocity: 0.7, id: 3 },
+  { frame: BLOCK * 2 + 9, note: 48, velocity: 0.6 },
+  { frame: BLOCK * 6 + 13, pitch: 60, id: 2 },
+  { frame: BLOCK * 6 + 13, pitch: 67.01955, id: 3 },
+  { frame: BLOCK * 7 + 100, pitch: 55.5, id: 2 },
+  { frame: BLOCK * 16 + 3, note: 48, velocity: 0, id: 2 },
+  { frame: BLOCK * 18 + 77, note: 48, velocity: 0, id: 1 },
+  { frame: BLOCK * 20, note: 48, velocity: 0, id: 3 },
+  { frame: BLOCK * 22 + 5, note: 48, velocity: 0 },
+];
+const VOICED_SYNTHS = [
+  { id: 'Analog', pins: [{}, { voices: 1 }, { glide: 0.05 }] },
+  { id: 'Wavetable', pins: [{}, { glide: 0.05, 'glide.mode': 1 }] },
+  { id: 'FM', pins: [{}, { glide: 0.05 }] },
+];
+
+for (const { id, pins } of VOICED_SYNTHS) {
+  test(`${id} plays notes with ids and moves them while held the same on both engines`, { skip: compiler ? false : 'no clang++' }, () => {
+    const binary = buildHarness(devices);
+    const { device } = devices.find((d) => d.id === id);
+    const frames = BLOCK * 40;
+    const input = new Float32Array(frames * 2);
+    for (const pin of pins) {
+      const values = device.params.map((p) => (p.id in pin ? pin[p.id] : p.default));
+      const mine = runNative(binary, { id, values, input, frames, extra: voicedArgs(VOICED) });
+      const { rmsA } = compare(id, `notes with ids at ${JSON.stringify(pin)}`, mine, runBrowserSynthVoiced(device, { values, frames, events: VOICED }));
+      assert.ok(rmsA > 1e-3, `${id}: nothing came out`);
+      // The moves are heard, and an id is a voice of its own: without ids the stack is one voice.
+      // A monosynth has one voice, which the plain note takes over with the stack's ids behind it.
+      if (pin.voices === 1) continue;
+      const unmoved = runNative(binary, { id, values, input, frames, extra: voicedArgs(VOICED.filter((e) => e.pitch === undefined)) });
+      assert.ok(mine.some((x, i) => Math.abs(x - unmoved[i]) > 1e-3), `${id} at ${JSON.stringify(pin)}: moving the voices made no difference`);
+      {
+        const plain = VOICED.filter((e) => e.pitch === undefined).map(({ id: _, ...e }) => e);
+        const merged = runNative(binary, { id, values, input, frames, extra: voicedArgs(plain) });
+        assert.ok(unmoved.some((x, i) => Math.abs(x - merged[i]) > 1e-3), `${id}: notes with ids shared a voice`);
+      }
+    }
+  });
+}
+
+// ---- the Analog's FM ------------------------------------------------------------------------------
+//
+// Osc 2 scaling osc 1's frequency, sample by sample, every shape modulating, through sync and the
+// filter - and at zero the synth as it was.
+
+test('Analog FM sounds the same on both engines', { skip: compiler ? false : 'no clang++' }, () => {
+  const binary = buildHarness(devices);
+  const { device } = devices.find((d) => d.id === 'Analog');
+  const frames = BLOCK * 40;
+  const input = new Float32Array(frames * 2);
+  const pins = [
+    { fm: 0.3 },
+    { fm: 1, 'osc2.shape': 3, 'osc2.semi': 7 },
+    { fm: 1, 'osc2.shape': 1, 'osc2.width': 0.2, 'osc2.semi': -12, 'osc1.shape': 1 },
+    { fm: 0.6, 'osc2.shape': 2, sync: 1, 'osc2.semi': 5 },
+    { fm: 0.8, 'osc2.semi': 24, 'osc1.shape': 2, drift: 0.6 },
+  ];
+  for (const pin of pins) {
+    const values = device.params.map((p) => (p.id in pin ? pin[p.id] : p.default));
+    const mine = runNative(binary, { id: 'Analog', values, input, frames, notes: BENT_HELD });
+    const { rmsA } = compare('Analog', `FM at ${JSON.stringify(pin)}`, mine, runBrowser(device, { values, input, frames, notes: BENT_HELD, channels: 2 }));
+    assert.ok(rmsA > 1e-3, `Analog FM at ${JSON.stringify(pin)}: nothing came out`);
+    const without = runNative(binary, { id: 'Analog', values: device.params.map((p) => (p.id === 'fm' ? 0 : p.id in pin ? pin[p.id] : p.default)), input, frames, notes: BENT_HELD });
+    assert.ok(mine.some((x, i) => Math.abs(x - without[i]) > 1e-3), `Analog at ${JSON.stringify(pin)}: FM made no difference`);
+  }
+});
+
+test('Analog FM follows a signal on its amount the same on both engines', { skip: compiler ? false : 'no clang++' }, () => {
+  const binary = buildHarness(devices);
+  const { device } = devices.find((d) => d.id === 'Analog');
+  const frames = BLOCK * 32;
+  const input = new Float32Array(frames * 2);
+  const values = device.params.map((p) => (p.id === 'osc2.semi' ? 7 : p.default));
+  const fm = new Float32Array(frames);
+  for (let i = 0; i < frames; i++) fm[i] = 0.5 + 0.5 * Math.sin((2 * Math.PI * 3 * i) / SAMPLE_RATE);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'poptart-fm-'));
+  try {
+    const file = path.join(dir, 'fm.f32');
+    fs.writeFileSync(file, Buffer.from(fm.buffer));
+    const index = device.params.findIndex((p) => p.id === 'fm');
+    const mine = runNative(binary, { id: 'Analog', values, input, frames, notes: BENT_HELD, moving: [{ param: index, file }] });
+    // The browser's side: the block's values for the moving control, as the worklet hands them.
+    const synth = new AnalogSynth(SAMPLE_RATE);
+    const params = {};
+    device.params.forEach((p, i) => { params[p.id] = Math.fround(values[i]); });
+    const theirs = new Float32Array(frames * 2);
+    const left = new Float32Array(BLOCK);
+    const right = new Float32Array(BLOCK);
+    let next = 0;
+    for (let at = 0; at < frames; at += BLOCK) {
+      synth.setParams({ ...params, fm: fm.slice(at, at + BLOCK) });
+      synth.setBend(0);
+      while (next < BENT_HELD.length && BENT_HELD[next].frame < at + BLOCK) {
+        const one = BENT_HELD[next++];
+        if (one.velocity > 0) synth.queueNoteOn(one.note, one.velocity, one.frame - at);
+        else synth.queueNoteOff(one.note, one.frame - at);
+      }
+      left.fill(0);
+      right.fill(0);
+      synth.process(left, right, BLOCK);
+      for (let i = 0; i < BLOCK; i++) { theirs[(at + i) * 2] = left[i]; theirs[(at + i) * 2 + 1] = right[i]; }
+    }
+    compare('Analog', 'FM under a moving amount', mine, theirs);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---- a moving bend on the synths that read it through their oscillators ------------------------
+
+for (const id of ['Analog', 'Wavetable', 'FM']) {
+  test(`${id} follows a bend moving at audio rate the same on both engines`, { skip: compiler ? false : 'no clang++' }, () => {
+    const binary = buildHarness(devices);
+    const { device } = devices.find((d) => d.id === id);
+    const frames = BLOCK * 48;
+    const input = new Float32Array(frames * 2);
+    const bend = audioRateBend(frames);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'poptart-bend-'));
+    try {
+      const file = path.join(dir, 'bend.f32');
+      fs.writeFileSync(file, Buffer.from(bend.buffer, bend.byteOffset, bend.byteLength));
+      const flat = path.join(dir, 'flat.f32');
+      fs.writeFileSync(flat, Buffer.alloc(frames * 4));
+      const pins = id === 'Wavetable' ? [{}, { 'osc2.level': 0.5, 'osc2.cents': 30, 'sub.level': 0.4 }] : [{}];
+      for (const pin of pins) {
+        const values = device.params.map((p) => (p.id in pin ? pin[p.id] : p.default));
+        const mine = runNative(binary, { id, values, input, frames, notes: BENT_HELD, extra: ['-B', file] });
+        const { rmsA } = compare(id, `under a moving bend at ${JSON.stringify(pin)}`, mine, runBrowserSynthBent(device, { values, frames, notes: BENT_HELD, bend }));
+        assert.ok(rmsA > 1e-3, `${id}: nothing came out`);
+        const still = runNative(binary, { id, values, input, frames, notes: BENT_HELD, extra: ['-B', flat] });
+        assert.ok(mine.some((x, i) => Math.abs(x - still[i]) > 1e-3), `${id}: the bend made no difference`);
+      }
+      // And with notes moved while held, under the same bend.
+      const values = device.params.map((p) => p.default);
+      compare(id, 'notes with ids under a moving bend',
+        runNative(binary, { id, values, input, frames, extra: [...voicedArgs(VOICED), '-B', file] }),
+        runBrowserSynthVoiced(device, { values, frames, events: VOICED, bend }));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+// ---- Sweep: each note starting off its pitch ------------------------------------------------------
+//
+// Every voice starts Sweep semitones off its note and glides onto it over Sweep time, on its own:
+// the second note of BENT_HELD lands mid-block over the first and sweeps from its own start.
+
+for (const id of ['Analog', 'Wavetable', 'FM']) {
+  test(`${id} sweeps each note onto its pitch the same on both engines`, { skip: compiler ? false : 'no clang++' }, () => {
+    const binary = buildHarness(devices);
+    const { device } = devices.find((d) => d.id === id);
+    const frames = BLOCK * 48;
+    const input = new Float32Array(frames * 2);
+    const pins = [{ sweep: 24 }, { sweep: -12, sweeptime: 0.3 }, { sweep: 48, sweeptime: 0.001 }, { sweep: 7, sweeptime: 2, glide: 0.05 }];
+    if (id === 'Analog') pins.push({ sweep: 36, sweeptime: 0.08, voices: 1 }, { sweep: 24, fm: 0.5 });
+    if (id === 'Wavetable') pins.push({ sweep: 24, 'osc2.level': 0.5, 'osc2.cents': 30, 'sub.level': 0.4 }, { sweep: 12, 'glide.mode': 1, glide: 0.05 });
+    for (const pin of pins) {
+      const values = device.params.map((p) => (p.id in pin ? pin[p.id] : p.default));
+      const mine = runNative(binary, { id, values, input, frames, notes: BENT_HELD });
+      const { rmsA } = compare(id, `sweeping at ${JSON.stringify(pin)}`, mine, runBrowserSynthVoiced(device, { values, frames, events: BENT_HELD }));
+      assert.ok(rmsA > 1e-3, `${id} at ${JSON.stringify(pin)}: nothing came out`);
+      const flat = runNative(binary, { id, values: device.params.map((p) => (p.id === 'sweep' ? 0 : p.id in pin ? pin[p.id] : p.default)), input, frames, notes: BENT_HELD });
+      assert.ok(mine.some((x, i) => Math.abs(x - flat[i]) > 1e-3), `${id} at ${JSON.stringify(pin)}: the sweep made no difference`);
+    }
+    // Under a moving bend, with notes moved while held.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'poptart-sweep-'));
+    try {
+      const bend = audioRateBend(frames);
+      const file = path.join(dir, 'bend.f32');
+      fs.writeFileSync(file, Buffer.from(bend.buffer, bend.byteOffset, bend.byteLength));
+      const values = device.params.map((p) => (p.id === 'sweep' ? -24 : p.id === 'sweeptime' ? 0.2 : p.default));
+      compare(id, 'sweeping notes with ids under a moving bend',
+        runNative(binary, { id, values, input, frames, extra: [...voicedArgs(VOICED), '-B', file] }),
+        runBrowserSynthVoiced(device, { values, frames, events: VOICED, bend }));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+// ---- Granular under a moving bend ---------------------------------------------------------------
+//
+// Read per sample on both engines, where each grain starts.
+
+test('Granular follows a bend moving at audio rate the same on both engines', { skip: compiler ? false : 'no clang++' }, () => {
+  const binary = buildHarness(devices);
+  const { device } = devices.find((d) => d.id === 'Granular');
+  const sampleParam = device.params.findIndex((p) => p.id === 'sample');
+  const sampleSlot = device.params[sampleParam].options.length;
+  const sound = testFile();
+  const frames = BLOCK * 48;
+  const input = new Float32Array(frames * 2);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'poptart-grains-'));
+  try {
+    const sampleFile = writeFile(path.join(dir, 'grains.f32'), sound.data);
+    const bend = audioRateBend(frames);
+    const file = path.join(dir, 'bend.f32');
+    fs.writeFileSync(file, Buffer.from(bend.buffer, bend.byteOffset, bend.byteLength));
+    const flatFile = path.join(dir, 'flat.f32');
+    fs.writeFileSync(flatFile, Buffer.alloc(frames * 4));
+    for (const pin of [{}, { density: 200, size: 20 }]) {
+      const values = device.params.map((p, i) => (i === sampleParam ? sampleSlot : p.id in pin ? pin[p.id] : p.default));
+      const samples = [{ param: sampleParam, slot: sampleSlot, rate: sound.rate, file: sampleFile }];
+      const mine = runNative(binary, { id: 'Granular', values, input, frames, notes: BENT_HELD, samples, extra: ['-B', file] });
+      const { rmsA } = compare('Granular', `under a moving bend at ${JSON.stringify(pin)}`, mine,
+        runBrowserSynthVoiced(device, { values, frames, events: BENT_HELD, bend, load: { param: 'sample', slot: sampleSlot, data: sound.data, rate: sound.rate } }));
+      assert.ok(rmsA > 1e-3, 'Granular: nothing came out');
+      const still = runNative(binary, { id: 'Granular', values, input, frames, notes: BENT_HELD, samples, extra: ['-B', flatFile] });
+      assert.ok(mine.some((x, i) => Math.abs(x - still[i]) > 1e-3), 'Granular: the bend made no difference');
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

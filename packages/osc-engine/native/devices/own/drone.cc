@@ -11,6 +11,7 @@
 //
 // CHARACTER is own/dsp/character.h, applied as drone.mjs says: six oscillators (the stack and the
 // sub), the filter's cutoff and the swell's times. No free-running phase: these never restart.
+// A moving bend is read per sample, as drone.mjs reads it.
 
 #include "own/pd-own.h"
 #include "own/dsp/adsr.h"
@@ -677,6 +678,9 @@ struct Device : Base {
   bool awake = false;
   long long quiet = 0, quietFor = 1;
   WearK wearK;
+  /** The track's bend (drone.mjs's `bend`), and per sample while it moves (pd_bend_buffer). */
+  double bend = 0;
+  const float* bendBuf = nullptr;
 
   void pd_init(double sr) {
     sampleRate = sr;
@@ -686,6 +690,8 @@ struct Device : Base {
     int slot = 0;
     for (auto& v : voices) v.init(sr, &character, slot++);
     shared = Shared();
+    bend = 0;
+    bendBuf = nullptr;
     shared.driftStep = static_cast<int>(jsRound(kDriftStepSec * sr));
     shared.fadeK = 1 - std::exp(-1 / (kStackFadeSec * sr));
     voiceCount = 8;
@@ -734,7 +740,8 @@ struct Device : Base {
     if (eventCount < 64) events[eventCount++] = { offset > 0 ? offset : 0, 0, note, 0 };
   }
 
-  void pd_bend(float semitones) { shared.bend = isPlayable(semitones) ? semitones : 0.0; }
+  void pd_bend(float semitones) { bend = isPlayable(semitones) ? semitones : 0.0; }
+  void pd_bend_buffer(const float* values) { bendBuf = values; }
 
   bool pd_work_wanted() { return voices.wanted(); }
   void pd_work() {
@@ -829,6 +836,7 @@ struct Device : Base {
     s.attackStep = 1 / (std::fmax(0.001, last(ids::attack, count)) * sr);
     s.releaseStep = 1 / (std::fmax(0.001, last(ids::release, count)) * sr);
     s.noiseStep = std::fmin(1.0, (kNoiseHz * std::pow(2.0, kNoiseOctaves * std::fmin(1.0, std::fmax(0.0, last(ids::noise_width, count))))) / sr);
+    s.bend = bend;
     WearK& k = wearK;
     const double tone = std::fmin(1.0, std::fmax(0.0, last(ids::delay_tone, count)));
     k.toneA = coefficient(kToneLow * std::pow(kToneHigh / kToneLow, tone), sr);
@@ -928,6 +936,7 @@ struct Device : Base {
       for (int r = 0; r < kRampCount; ++r) {
         c[r] = rampMoving[r] ? static_cast<double>(pb[kRamped[r]][i]) : rampFrom[r] + rampStep[r] * i;
       }
+      s.bend = bendBuf ? static_cast<double>(bendBuf[i]) : bend;
       s.outL = 0;
       s.outR = 0;
       double subSum = 0;

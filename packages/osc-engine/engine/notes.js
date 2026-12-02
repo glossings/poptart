@@ -116,13 +116,17 @@ function install(E) {
     // A fifth number, nonzero, marks the note to slide (pattern-core's Sig#slide): a device of
     // ours glides into it, a plugin plays it plainly.
     const slide = Number(msg[5] ?? 0) !== 0;
+    // A sixth, nonzero, is the note's id (see /poptart/notePitch): a device of ours tells the
+    // note apart by it, a plugin plays it plainly.
+    const id = Number(msg[6] ?? 0);
     const track = E.tracks.get(key);
     const ctl = E.isTrack(track) ? track.controllers.get(0) : null;
     if (ctl == null) return;
     const fire = (lat) => {
       E.bundleNow(lat, () => {
         if (E.slotLive(track, 0)) {
-          if (slide && isDeviceMidi(ctl)) ctl.midi.noteSlide(0, E.noteKey(ctl, note), Math.round(veloc * 127));
+          if (id > 0 && isDeviceMidi(ctl)) ctl.midi.noteIdOn(note, Math.round(veloc * 127), slide, id);
+          else if (slide && isDeviceMidi(ctl)) ctl.midi.noteSlide(0, E.noteKey(ctl, note), Math.round(veloc * 127));
           else ctl.midi.noteOn(0, E.noteKey(ctl, note), Math.round(veloc * 127));
         }
         // `vel` is for a velocity latch (poptart_vel); an envelope has no such control.
@@ -146,18 +150,36 @@ function install(E) {
     const key = String(msg[1]);
     const note = Number(msg[2]);
     const latency = Number(msg[3]);
+    const id = Number(msg[4] ?? 0); // the note's id, as its note-on had it
     const track = E.tracks.get(key);
     const ctl = E.isTrack(track) ? track.controllers.get(0) : null;
     if (ctl == null) return;
     const fire = (lat) => {
       E.bundleNow(lat, () => {
-        if (E.slotLive(track, 0)) ctl.midi.noteOff(0, E.noteKey(ctl, note), 0);
+        if (E.slotLive(track, 0)) {
+          if (id > 0 && isDeviceMidi(ctl)) ctl.midi.noteIdOff(note, id);
+          else ctl.midi.noteOff(0, E.noteKey(ctl, note), 0);
+        }
         if (track.held === 0) for (const e of track.envs.values()) e.synth?.set('gate', 0);
       });
     };
     E.heldBy(track, -1);
     E.markSounding(track, 0, note, E.elapsed() + latency);
     // Queued behind its own note-on when one is waiting, or the note would never be released.
+    if (!E.waitForLoad(key, 0, E.elapsed() + latency, fire)) fire(latency);
+  });
+
+  // A held note's new pitch (pattern-core's Sig#intone with a moving amount): the note that went
+  // with `id` glides there without starting again, on a device of ours; a plugin hears nothing.
+  E.on('/poptart/notePitch', (msg) => {
+    const key = String(msg[1]);
+    const id = Number(msg[2]);
+    const pitch = Number(msg[3]);
+    const latency = Number(msg[4]);
+    const track = E.tracks.get(key);
+    const ctl = E.isTrack(track) ? track.controllers.get(0) : null;
+    if (ctl == null || !(id > 0) || !isDeviceMidi(ctl)) return;
+    const fire = (lat) => E.bundleNow(lat, () => { if (E.slotLive(track, 0)) ctl.midi.notePitch(id, pitch); });
     if (!E.waitForLoad(key, 0, E.elapsed() + latency, fire)) fire(latency);
   });
 

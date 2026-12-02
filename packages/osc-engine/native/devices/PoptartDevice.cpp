@@ -13,7 +13,8 @@
 //
 //   inputs:  [bend (kr), numMain, main0..., numSidechain, sidechain0...]
 //   outputs: numChannels audio channels
-//   unit commands: /open /close /set /map /mapa /unmap /noteOn (note vel [slide]) /noteOff /allNotesOff
+//   unit commands: /open /close /set /map /mapa /unmap /noteOn (note vel [slide [id]])
+//                  /noteOff (note [id]) /notePitch (id pitch) /allNotesOff
 //                  /sample /shape /report /sidechain /noteRoute /running /character /transport
 //                  /loopLatency
 //
@@ -479,17 +480,19 @@ struct PoptartDevice : public SCUnit {
      * Notes reach an instrument, and the one effect that is played by them: the ducker, whose
      * dip starts on the notes of whatever track is routed into it.
      */
-    void noteOn(float note, float velocity) { queueNote(1, note, velocity); }
-    void noteOff(float note) { queueNote(0, note, 0.f); }
+    void noteOn(float note, float velocity, float id = 0.f) { queueNote(1, note, velocity, id); }
+    void noteOff(float note, float id = 0.f) { queueNote(0, note, 0.f, id); }
     /** A note marked to slide (PdAny::noteSlide): kind 2, otherwise a note on like any other. */
-    void noteSlide(float note, float velocity) { queueNote(2, note, velocity); }
+    void noteSlide(float note, float velocity, float id = 0.f) { queueNote(2, note, velocity, id); }
+    /** The held note `id` moves to `pitch` (PdAny::notePitchAt): kind 3, at its place in the block. */
+    void notePitch(float id, float pitch) { if (id != 0.f) queueNote(3, pitch, 0.f, id); }
 
     /**
      * A note at its place in the coming block (World's mSampleOffset, which a command performed
      * out of a timestamped bundle carries and anything else reads as 0). Every note off at once -
      * a negative note - is not a moment but a reset, and goes straight through.
      */
-    void queueNote(int kind, float note, float velocity) {
+    void queueNote(int kind, float note, float velocity, float id = 0.f) {
         if (!mDevice || !mInfo || !mInfo->takesNotes) return;
         if (kind == 0 && note < 0) {
             mNoteCount = 0;
@@ -501,15 +504,13 @@ struct PoptartDevice : public SCUnit {
         if (offset >= mWorld->mBufLength) offset = mWorld->mBufLength - 1;
         if (mNoteCount >= mNoteRoom && !growNotes()) {
             // No real-time memory left to hold it in: it plays at the start of the block.
-            if (kind == 1) mDevice->noteOn(note, velocity);
-            else if (kind == 2) mDevice->noteSlide(note, velocity);
-            else mDevice->noteOff(note);
+            playNote(mDevice, NoteEvent{ 0, kind, note, velocity, id }, -1);
             return;
         }
         // In time order, and in arrival order among notes at the same sample.
         int at = mNoteCount++;
         while (at > 0 && mNotes[at - 1].offset > offset) { mNotes[at] = mNotes[at - 1]; --at; }
-        mNotes[at] = NoteEvent{ offset, kind, note, velocity };
+        mNotes[at] = NoteEvent{ offset, kind, note, velocity, id };
     }
 
     /**
@@ -699,6 +700,8 @@ private:
             if (bendMoving) for (int j = 0; j < inNumSamples; ++j) mBendCopy[j] = bendWire[j];
         }
 
+        const bool bendWhole = isSynth && device->takesBendBuffer();
+
         float* devIn = device->in();
         float* devOut = device->out();
         const int stride = device->maxBlock();
@@ -711,24 +714,20 @@ private:
             int n = inNumSamples - at;
             if (n > mMaxBlock) n = mMaxBlock;
             // A moving bend is followed in short pieces so a vibrato is a curve and not a
-            // staircase of blocks - the same BEND_PIECE the browser's host renders in.
-            if (bendMoving && n > kBendPiece) n = kBendPiece;
+            // staircase of blocks - the same BEND_PIECE the browser's host renders in - unless
+            // the device reads it per sample, as poptart's own synths do in the browser: that one
+            // is handed the piece's values whole (PdAny::bendBuffer).
+            if (bendMoving && !bendWhole && n > kBendPiece) n = kBendPiece;
             if (placesNotes) {
                 // The device places them itself, inside the piece it is about to render.
                 while (nextNote < mNoteCount && mNotes[nextNote].offset < at + n) {
                     const NoteEvent& e = mNotes[nextNote++];
-                    const int offset = e.offset > at ? e.offset - at : 0;
-                    if (e.kind == 1) device->noteOnAt(e.note, e.velocity, offset);
-                    else if (e.kind == 2) device->noteSlideAt(e.note, e.velocity, offset);
-                    else device->noteOffAt(e.note, offset);
+                    playNote(device, e, e.offset > at ? e.offset - at : 0);
                 }
             } else {
                 // The notes due at this sample, then a piece only as far as the next one.
                 while (nextNote < mNoteCount && mNotes[nextNote].offset <= at) {
-                    const NoteEvent& e = mNotes[nextNote++];
-                    if (e.kind == 1) device->noteOn(e.note, e.velocity);
-                    else if (e.kind == 2) device->noteSlide(e.note, e.velocity);
-                    else device->noteOff(e.note);
+                    playNote(device, mNotes[nextNote++], -1);
                 }
                 if (nextNote < mNoteCount && mNotes[nextNote].offset < at + n) n = mNotes[nextNote].offset - at;
             }
@@ -757,7 +756,10 @@ private:
                 }
             }
 
-            if (isSynth) device->bend(bendMoving ? mBendCopy[at] : bendHeld);
+            if (isSynth) {
+                device->bend(bendMoving ? mBendCopy[at] : bendHeld);
+                if (bendWhole) device->bendBuffer(bendMoving ? mBendCopy + at : nullptr);
+            }
             // What is routed into this slot. Said every block rather than on the change: the
             // device that asks is one device, the call is a virtual one per block, and a flag
             // that arrives while a device is being swapped would otherwise be lost.
@@ -788,12 +790,7 @@ private:
             at += n;
         }
         // Anything left (a note past the block, which a clamped offset cannot be) plays now.
-        for (; nextNote < mNoteCount; ++nextNote) {
-            const NoteEvent& e = mNotes[nextNote];
-            if (e.kind == 1) device->noteOn(e.note, e.velocity);
-            else if (e.kind == 2) device->noteSlide(e.note, e.velocity);
-            else device->noteOff(e.note);
-        }
+        for (; nextNote < mNoteCount; ++nextNote) playNote(device, mNotes[nextNote], -1);
         mNoteCount = 0;
     }
 
@@ -940,8 +937,36 @@ private:
             mShapes = next;
         }
     }
-    /** The notes for the coming block, soonest first: room for mNoteRoom, doubled when full. */
-    struct NoteEvent { int offset; int kind; float note; float velocity; };
+    /**
+     * The notes for the coming block, soonest first: room for mNoteRoom, doubled when full. Kind 1
+     * is a note on, 2 a note to slide, 0 an off and 3 a held note's new pitch; `id` is not 0 for
+     * a note the scheduler may move while it is held (PdAny::noteIdOnAt).
+     */
+    struct NoteEvent { int offset; int kind; float note; float velocity; float id; };
+    /**
+     * One note event to the device: at `offset` into the piece it is rendering, or, at -1, between
+     * pieces, for a device that does not place notes itself. A note with an id goes to a device
+     * that tells notes apart as one; any other plays it as a plain note.
+     */
+    static void playNote(PdAny* device, const NoteEvent& e, int offset) {
+        if (e.id != 0.f && device->takesNoteIds()) {
+            const int at = offset < 0 ? 0 : offset;
+            if (e.kind == 1 || e.kind == 2) device->noteIdOnAt(e.note, e.velocity, e.kind == 2, e.id, at);
+            else if (e.kind == 3) device->notePitchAt(e.id, e.note, at);
+            else device->noteIdOffAt(e.note, e.id, at);
+            return;
+        }
+        if (e.kind == 3) return;
+        if (offset < 0) {
+            if (e.kind == 1) device->noteOn(e.note, e.velocity);
+            else if (e.kind == 2) device->noteSlide(e.note, e.velocity);
+            else device->noteOff(e.note);
+            return;
+        }
+        if (e.kind == 1) device->noteOnAt(e.note, e.velocity, offset);
+        else if (e.kind == 2) device->noteSlideAt(e.note, e.velocity, offset);
+        else device->noteOffAt(e.note, offset);
+    }
     NoteEvent* mNotes = nullptr;
     // The block's bend at the sample rate, read before anything is written: scsynth may hand this
     // unit's output the very buffer its bend input arrives in, so it is gone once a piece renders.
@@ -1386,16 +1411,26 @@ void cmdNoteOn(Unit* unit, sc_msg_iter* args) {
     PoptartDevice* self = (PoptartDevice*)unit;
     const float note = args->getf(-1.f);
     const float velocity = args->getf(1.f);
-    // A third number, nonzero, marks the note to slide (pattern-core's Sig#slide).
+    // A third number, nonzero, marks the note to slide (pattern-core's Sig#slide), and a fourth,
+    // nonzero, is the note's id (PdAny::noteIdOnAt).
     const bool slide = args->getf(0.f) != 0.f;
+    const float id = args->getf(0.f);
     if (note < 0.f) return;
-    if (slide) self->noteSlide(note, velocity);
-    else self->noteOn(note, velocity);
+    if (slide) self->noteSlide(note, velocity, id);
+    else self->noteOn(note, velocity, id);
 }
 
 void cmdNoteOff(Unit* unit, sc_msg_iter* args) {
     PoptartDevice* self = (PoptartDevice*)unit;
-    self->noteOff(args->getf(-1.f));
+    const float note = args->getf(-1.f);
+    self->noteOff(note, args->getf(0.f));
+}
+
+/** A held note's new pitch: its id, then the pitch (PdAny::notePitchAt). */
+void cmdNotePitch(Unit* unit, sc_msg_iter* args) {
+    PoptartDevice* self = (PoptartDevice*)unit;
+    const float id = args->getf(0.f);
+    self->notePitch(id, args->getf(0.f));
 }
 
 /** Every note off at once, which a device reads as a negative note. */
@@ -1420,6 +1455,7 @@ PluginLoad(PoptartDeviceUGens) {
     DefineUnitCmd("PoptartDevice", "/unmap", cmdUnmap);
     DefineUnitCmd("PoptartDevice", "/noteOn", cmdNoteOn);
     DefineUnitCmd("PoptartDevice", "/noteOff", cmdNoteOff);
+    DefineUnitCmd("PoptartDevice", "/notePitch", cmdNotePitch);
     DefineUnitCmd("PoptartDevice", "/allNotesOff", cmdAllNotesOff);
     DefineUnitCmd("PoptartDevice", "/sidechain", cmdSidechain);
     DefineUnitCmd("PoptartDevice", "/noteRoute", cmdNoteRoute);

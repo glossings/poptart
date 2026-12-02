@@ -146,6 +146,30 @@ struct PdAny {
   virtual void noteSlideAt(float note, float velocity, int offset) { noteOnAt(note, velocity, offset); }
   virtual void bend(float semitones) { (void)semitones; }
   /**
+   * A note with an id (not 0): one the scheduler may move while it is held (pattern-core's
+   * Sig#intone; see web-engine's dsp/livepitch.mjs). It takes a voice of its own whatever its
+   * pitch, is ended by its own id, and `notePitchAt` glides it to a new pitch without starting it
+   * again. A device that does not tell notes apart (pd_note_id_on_at) plays it as a plain note,
+   * and a pitch sent to it is nothing.
+   */
+  virtual bool takesNoteIds() { return false; }
+  virtual void noteIdOnAt(float note, float velocity, bool slide, float id, int offset) {
+    (void)id;
+    if (slide) noteSlideAt(note, velocity, offset);
+    else noteOnAt(note, velocity, offset);
+  }
+  virtual void noteIdOffAt(float note, float id, int offset) { (void)id; noteOffAt(note, offset); }
+  virtual void notePitchAt(float id, float pitch, int offset) { (void)id; (void)pitch; (void)offset; }
+  /**
+   * The track's bend per sample, for a device whose browser twin reads it per sample
+   * (pd_bend_buffer): the coming call's values, one a frame, or null while the bend holds still -
+   * when `bend` is the whole of it. A device that takes it is handed a moving bend whole, so
+   * another track's audio on .bend() is audio-rate FM here as it is in the browser, rather than
+   * a staircase of the pieces a device that reads it once a call is followed in.
+   */
+  virtual bool takesBendBuffer() { return false; }
+  virtual void bendBuffer(const float* values) { (void)values; }
+  /**
    * The tempo, and where the transport is - in seconds since the beat the engine last anchored.
    *
    * A delay set to a sixteenth, a chorus synced to the bar and a stutter that fires on the grid
@@ -342,6 +366,20 @@ template <class Device>
 struct PdTakesSlideOffsets<Device, decltype(std::declval<Device&>().pd_note_slide_at(0.f, 0.f, 0))>
     : std::true_type {};
 
+/** Whether a device tells notes apart by an id (see PdAny::noteIdOnAt). */
+template <class Device, class = void>
+struct PdTakesNoteIds : std::false_type {};
+template <class Device>
+struct PdTakesNoteIds<Device, decltype(std::declval<Device&>().pd_note_id_on_at(0.f, 0.f, 0, 0.f, 0))>
+    : std::true_type {};
+
+/** Whether a device reads the track's bend per sample (see PdAny::bendBuffer). */
+template <class Device, class = void>
+struct PdTakesBendBuffer : std::false_type {};
+template <class Device>
+struct PdTakesBendBuffer<Device, decltype(std::declval<Device&>().pd_bend_buffer(static_cast<const float*>(nullptr)))>
+    : std::true_type {};
+
 /** Whether a device asks to be told what is routed into its slot's key input. */
 template <class Device, class = void>
 struct PdTakesKeyPatched : std::false_type {};
@@ -466,6 +504,24 @@ struct PdAdapter : PdAny {
   void bend(float semitones) override {
     if constexpr (PdTakesBend<Device>::value) d.pd_bend(semitones);
     else { (void)semitones; }
+  }
+  bool takesNoteIds() override { return PdTakesNoteIds<Device>::value; }
+  void noteIdOnAt(float note, float velocity, bool slide, float id, int offset) override {
+    if constexpr (PdTakesNoteIds<Device>::value) d.pd_note_id_on_at(note, velocity, slide ? 1 : 0, id, offset);
+    else PdAny::noteIdOnAt(note, velocity, slide, id, offset);
+  }
+  void noteIdOffAt(float note, float id, int offset) override {
+    if constexpr (PdTakesNoteIds<Device>::value) d.pd_note_id_off_at(note, id, offset);
+    else PdAny::noteIdOffAt(note, id, offset);
+  }
+  void notePitchAt(float id, float pitch, int offset) override {
+    if constexpr (PdTakesNoteIds<Device>::value) d.pd_note_pitch_at(id, pitch, offset);
+    else { (void)id; (void)pitch; (void)offset; }
+  }
+  bool takesBendBuffer() override { return PdTakesBendBuffer<Device>::value; }
+  void bendBuffer(const float* values) override {
+    if constexpr (PdTakesBendBuffer<Device>::value) d.pd_bend_buffer(values);
+    else { (void)values; }
   }
   void transport(double bpm, double seconds) override {
     if constexpr (PdTakesTransport<Device>::value) d.pd_transport(bpm, seconds);

@@ -7,7 +7,7 @@
 // (see own/pd-own.h). A Click Sample reaches it through pd_sample, summed to one channel by the host.
 //
 // CHARACTER is own/dsp/character.h, applied as drum.mjs says: spread alone, per voice, on the
-// body's modes together and on Decay.
+// body's modes together and on Decay. A moving bend retunes the body per sample, as drum.mjs's does.
 
 #include "own/pd-own.h"
 #include "own/dsp/adsr.h"
@@ -275,14 +275,18 @@ struct Voice {
     ladder.k = kLadderK * std::fmin(1.0, std::fmax(0.0, resonance));
   }
 
-  /** Renders `count` samples with what the hit was struck with; Level per sample. */
-  void process(float* outL, float* outR, int count, double bend, const Base& c) {
+  /**
+   * Renders `count` samples with what the hit was struck with; Level per sample, and the bend
+   * per sample while it moves (`bendA`, else null).
+   */
+  void process(float* outL, float* outR, int count, double bend, const float* bendA, const Base& c) {
     const double sr = sampleRate;
-    const double hz = midiToHz(note + pitch + bend + detune);
+    double hz = midiToHz(note + pitch + (bendA ? static_cast<double>(bendA[0]) : bend) + detune);
     const double clickG = std::exp(-kLn1000 / (kClickSec * sr));
     const double clickGain = (sample ? 1.0 : kClickGain) * velocity * clickLevel;
 
     for (int i = 0; i < count; ++i) {
+      if (bendA && i > 0) hz = midiToHz(note + pitch + static_cast<double>(bendA[i]) + detune);
       const double semis = drop * dropEnv;
       dropEnv *= dropG;
       const double f = (hz * (semis > 1e-6 ? std::pow(2.0, semis / 12) : 1.0)) / sr;
@@ -383,6 +387,8 @@ struct Device : Base {
   long long clock = 0;
   unsigned int seed = 1;
   double bend = 0;
+  /** The bend per sample while it moves (pd_bend_buffer), null while it holds still. */
+  const float* bendBuf = nullptr;
   struct Event { double note; double velocity; };
   Event events[64];
   int eventCount = 0;
@@ -399,6 +405,7 @@ struct Device : Base {
     clock = 0;
     seed = 1;
     bend = 0;
+    bendBuf = nullptr;
     eventCount = 0;
   }
 
@@ -412,6 +419,7 @@ struct Device : Base {
   }
 
   void pd_bend(float semitones) { bend = isPlayable(semitones) ? semitones : 0.0; }
+  void pd_bend_buffer(const float* values) { bendBuf = values; }
 
   void readParams() {
     const double want = jsRound(p[ids::voices]);
@@ -479,7 +487,7 @@ struct Device : Base {
     float* outr = outR();
     std::memset(outl, 0, sizeof(float) * static_cast<size_t>(frames));
     std::memset(outr, 0, sizeof(float) * static_cast<size_t>(frames));
-    for (auto& v : voices) if (v.active) v.process(outl, outr, frames, bend, *this);
+    for (auto& v : voices) if (v.active) v.process(outl, outr, frames, bend, bendBuf, *this);
   }
 };
 

@@ -272,7 +272,8 @@ wood: note("c3*8").synth("Drum").preset("clave")
           <code>Analog</code> is a classic subtractive synth. Each oscillator is a <code>saw</code>,
           <code>square</code> (with <code>Width</code>), <code>triangle</code> or <code>sine</code>; osc 2 sits
           <code>Osc 2 Semi</code> and <code>Osc 2 Detune</code> away, <code>Sync</code> restarts it with osc 1 so
-          its tuning moves the tone, and <code>Mix</code> sets the balance of the two. <code>Sub</code> is a square
+          its tuning moves the tone, <code>FM</code> lets osc 2 modulate osc 1's frequency at audio rate,
+          and <code>Mix</code> sets the balance of the two. <code>Sub</code> is a square
           an octave down and <code>Noise</code> is white. <code>Drift</code> lets each oscillator wander slightly
           out of tune. Every voice has its own filter: <code>Filter Type</code> is any of the <code>Filter</code> effect's
           modes, by the same names - lowpass, highpass and bandpass at their slopes, notch, peak, comb,
@@ -296,6 +297,14 @@ wood: note("c3*8").synth("Drum").preset("clave")
   .slide("0 0 [1 0] 0 0 1 [0 1] 0")
   .param("Cutoff", sine(0.125).range(0.25, 0.5)).postgain(0.5)
 pad: note("&lt;[c3,eb3,g3,bb3] [ab2,c3,eb3,g3]&gt;").synth("Analog").preset("pad").postgain(0.4)</code></pre>
+        <p>
+          <code>Analog</code>, <code>Wavetable</code> and <code>FM</code> each have a <code>Sweep</code>: every
+          note starts that many semitones off its pitch and glides onto it over <code>Sweep time</code>, each
+          voice on its own, so the notes of a chord sweep together and a note over a held one sweeps from
+          its own start. Below zero a note sweeps up into its pitch. Short and wide is a drum.
+        </p>
+        <pre data-run><code>tom: note("c2 ~ g1 [~ c2] eb2 ~ c2 ~").synth("Analog").param("Sweep", "24st").param("Sweep time", "80ms")
+  .param("FM", 0.4).param("Amp Sustain", 0).param("Amp Decay", "250ms").postgain(0.5)</code></pre>
 
         <p>
           <code>Acid</code> is one voice of the classic acid bassline machine, modeled from its circuit. The

@@ -8,7 +8,8 @@
 // Sweep once a call, where it ends.
 //
 // CHARACTER() is own/dsp/character.h, applied as acid.mjs says: the oscillator, the ladder's
-// cutoff and the envelopes' times. It is not the Character control.
+// cutoff and the envelopes' times. It is not the Character control. A moving bend is read per
+// sample, as acid.mjs reads it.
 
 #include "own/pd-own.h"
 #include "own/dsp/adsr.h"
@@ -295,6 +296,8 @@ struct Device : Base {
   int holdFor = 0, tailFor = 0;
   double slideK = 1, capacitor = kSweepCap, dtMs = 0;
   double bend = 0;
+  /** The bend per sample while it moves (pd_bend_buffer), null while it holds still. */
+  const float* bendBuf = nullptr;
 
   double note = -1;
   double pitch = 60, target = 60;
@@ -339,6 +342,7 @@ struct Device : Base {
     capacitor = kSweepCap;
     dtMs = 1000 / sr;
     bend = 0;
+    bendBuf = nullptr;
     note = -1; pitch = 60; target = 60; sliding = false; phase = 0;
     gate = false; gain = 0; hold = 0; tail = 0; awake = false; attacking = false;
     amp = 0; env = 0; accented = false; accentLevel = 0; cap = 0; sweep = 0;
@@ -373,6 +377,7 @@ struct Device : Base {
   }
 
   void pd_bend(float semitones) { bend = isPlayable(semitones) ? semitones : 0.0; }
+  void pd_bend_buffer(const float* values) { bendBuf = values; }
 
   bool sounding() const { return gain > 0 || gate; }
 
@@ -505,7 +510,7 @@ struct Device : Base {
         pitch += (target - pitch) * slideK;
         if (std::fabs(target - pitch) < 1e-6) pitch = target;
       }
-      const double nt = pitch + ctl(ids::tuning, j) + bend;
+      const double nt = pitch + ctl(ids::tuning, j) + (bendBuf ? static_cast<double>(bendBuf[j]) : bend);
       double cents = 0;
       if (on) {
         cv.tick(nt);

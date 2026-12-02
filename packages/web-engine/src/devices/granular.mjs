@@ -193,15 +193,22 @@ class GrainVoice {
     // The file's own rate against the context's: a sample read at one step a sample plays at its
     // recorded speed only when the two agree.
     const fileRate = sample ? sample.sampleRate / sr : 1;
-    const ratioBase = Math.pow(2, (this.note - 60 + p.pitch + (p.bend ?? 0)) / 12) * fileRate;
+    // The track's bend: the block's while it holds still, per sample while it moves (setBend).
+    const bendA = p.bendA ?? null;
+    let ratioBase = Math.pow(2, (this.note - 60 + p.pitch + (p.bend ?? 0)) / 12) * fileRate;
     // Character: the transposition's offset, moved per sample and read as a grain starts.
     const on = this.character.on;
     const cv = this.cv;
-    const played = this.note + p.pitch + (p.bend ?? 0);
+    let played = this.note + p.pitch + (p.bend ?? 0);
     const window = p.window;
     // A drawn window is a table rather than a formula (see drawnWindow).
     const table = drawn ?? null;
     for (let i = 0; i < count; i++) {
+      if (bendA !== null) {
+        const bend = bendA[offset + i];
+        ratioBase = Math.pow(2, (this.note - 60 + p.pitch + bend) / 12) * fileRate;
+        played = this.note + p.pitch + bend;
+      }
       const env = this.env.next() * this.velocity;
       if (on) cv.tick(played);
       if (len > 0 && --this.until <= 0) {
@@ -344,11 +351,12 @@ export class GranularSynth {
 
   /**
    * The track's .bend(), in semitones: read as each grain starts, so a block of values (a bend
-   * something is moving) is read at the block's start.
+   * something is moving) is read per sample, at each grain's own start.
    */
   setBend(bend) {
     const semitones = typeof bend === 'number' ? bend : bend?.[0];
     this.p.bend = Number.isFinite(semitones) ? semitones : 0;
+    this.p.bendA = typeof bend === 'number' || !bend?.length ? null : bend;
   }
 
   allNotesOff() {
@@ -384,7 +392,7 @@ export class GranularSynth {
           const voice = this.allocate(e.note);
           voice.age = this.clock++;
           voice.noteOn(e.note, e.velocity, (this.seed = (this.seed * 1664525 + 1013904223) >>> 0));
-          if (this.character.on) voice.cv.noteOn(e.note + this.p.pitch + (this.p.bend ?? 0));
+          if (this.character.on) voice.cv.noteOn(e.note + this.p.pitch + (this.p.bendA ? this.p.bendA[at] : (this.p.bend ?? 0)));
         } else {
           for (const v of this.voices) if (v.active && v.note === e.note && !v.releasing) v.noteOff();
         }

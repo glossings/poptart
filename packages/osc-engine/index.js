@@ -49,6 +49,9 @@ const { DirectPath } = require('./direct');
 const { ViewTaps } = require('./view-taps');
 const { engineMode, startNodeEngine, stopNodeEngine } = require('./node-engine');
 
+/** A note's id (see OscEngine#notePitch): a positive whole number, or 0 for a note without one. */
+const noteIdOf = (opts) => (Number.isInteger(opts?.id) && opts.id > 0 ? opts.id : 0);
+
 // The name a param call uses for input i of the expression on `name` (see setParamExpr).
 const EXPR_LEAF = /^~\d+~/;
 
@@ -2378,27 +2381,46 @@ class OscEngine {
   // same way, so a device matches an off to its on exactly. `opts.slide` marks a note to slide
   // (pattern-core's Sig#slide): poptart's own devices glide into it with their envelopes carried
   // on; a plugin and the MIDI fan-out play it as a plain note.
+  // `opts.id` (a positive whole number) is a note whose pitch may be moved while it is held
+  // (notePitch): a device of ours gives it a voice of its own and ends that voice by the id.
   noteOn(trackId, note, velocity, targetTime, opts = undefined) {
-    this._note(trackId, 0, note, velocity, targetTime, true, opts?.slide === true);
+    this._note(trackId, 0, note, velocity, targetTime, true, opts?.slide === true, noteIdOf(opts));
     this._fanoutMidi(trackId, Math.round(note), velocity, targetTime, true);
   }
-  noteOff(trackId, note, targetTime) {
-    this._note(trackId, 0, note, 0, targetTime, false);
+  noteOff(trackId, note, targetTime, opts = undefined) {
+    this._note(trackId, 0, note, 0, targetTime, false, false, noteIdOf(opts));
     this._fanoutMidi(trackId, Math.round(note), 0, targetTime, false);
+  }
+  /**
+   * A held note's new pitch (pattern-core's Sig#intone with a moving amount): the note that went
+   * with id `id` glides to `pitch` at `targetTime` without starting again, on one of poptart's own
+   * devices. A plugin, and the MIDI fan-out, hear nothing of it.
+   */
+  notePitch(trackId, id, pitch, targetTime) {
+    if (!(id > 0) || !Number.isFinite(pitch)) return;
+    if (this._directOn && this._direct.notePitch(trackId, id, pitch, targetTime)) return;
+    this._send('/poptart/notePitch', [trackId, id, pitch, this._latency(targetTime)]);
   }
   /**
    * One note edge on a track's slot: straight to scsynth when the direct path has what it needs,
    * through sclang's handlers otherwise (0 = the instrument, see poptartNoteOn; >0 = noteOnSlot).
    */
-  _note(trackId, slot, note, velocity, targetTime, isOn, slide = false) {
+  _note(trackId, slot, note, velocity, targetTime, isOn, slide = false, id = 0) {
     if (this._directOn && (isOn
-      ? this._direct.noteOn(trackId, slot, note, velocity, targetTime, slide)
-      : this._direct.noteOff(trackId, slot, note, targetTime))) return;
+      ? this._direct.noteOn(trackId, slot, note, velocity, targetTime, slide, id)
+      : this._direct.noteOff(trackId, slot, note, targetTime, id))) return;
     const latency = this._latency(targetTime);
     if (slot === 0) {
-      // A slide is a fifth number, 1, which poptartNoteOn hands on to a device of ours.
-      if (isOn) this._send('/poptart/noteOn', slide ? [trackId, note, velocity, latency, 1] : [trackId, note, velocity, latency]);
-      else this._send('/poptart/noteOff', [trackId, note, latency]);
+      // A slide is a fifth number, 1, which poptartNoteOn hands on to a device of ours, and an id
+      // a sixth (an off's fourth).
+      if (isOn) {
+        const args = [trackId, note, velocity, latency];
+        if (slide || id) args.push(slide ? 1 : 0);
+        if (id) args.push(id);
+        this._send('/poptart/noteOn', args);
+      } else {
+        this._send('/poptart/noteOff', id ? [trackId, note, latency, id] : [trackId, note, latency]);
+      }
     } else if (isOn) {
       this._send('/poptart/noteOnSlot', [trackId, slot, note, velocity, latency]);
     } else {

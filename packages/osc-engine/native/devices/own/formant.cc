@@ -5,7 +5,8 @@
 // together. A control a signal moves is read per sample where the browser reads it per sample
 // (see own/pd-own.h).
 //
-// CHARACTER is own/dsp/character.h, applied as formant.mjs says.
+// CHARACTER is own/dsp/character.h, applied as formant.mjs says. A moving bend is read per
+// sample, as formant.mjs reads it.
 
 #include "own/pd-own.h"
 #include "own/dsp/adsr.h"
@@ -61,6 +62,9 @@ struct Params {
   double attack = 0.005, decay = 0.1, sustain = 0.8, release = 0.15;
   double acurve = -4, dcurve = -4, rcurve = -4;
   double bend = 0;
+  /** The bend per sample while it moves (pd_bend_buffer), null while it holds still. */
+  const float* bendA = nullptr;
+  double bendAt(int i) const { return bendA ? static_cast<double>(bendA[i]) : bend; }
 };
 
 using Base = pd_own::Device<ids::kCount, 2>;
@@ -121,7 +125,7 @@ struct Voice {
     if (fresh) {
       reset();
       phase = on ? cv.phase(0, targetHz, 1) : 1.0;
-      const double played = currentHz * std::pow(2.0, s.bend / 12);
+      const double played = currentHz * std::pow(2.0, s.bendAt(0) / 12);
       const double pitch = played * (on ? std::pow(2.0, cv.cents[0] / 1200) : 1.0);
       const double cut = on ? cv.cutoffRatio[0] : 1.0;
       const double formant = formantHz(c.ctl(ids::formant, 0) * cut, c.ctl(ids::track, 0), played, sampleRate);
@@ -250,14 +254,14 @@ struct Voice {
     const double glideK = s.glide > 0 ? 1 - std::exp(-1 / (sr * s.glide)) : 1.0;
     const double dcR = 1 - (2 * kPi * kDcHz) / fast;
     const double airK = 1 - std::exp(-1 / (kAirSec * sr));
-    const bool pitchMoving = currentHz != targetHz;
-    double played = currentHz * std::pow(2.0, s.bend / 12);
+    const bool pitchMoving = s.bendA || currentHz != targetHz;
+    double played = currentHz * std::pow(2.0, s.bendAt(0) / 12);
     for (int i = 0; i < count; ++i) {
       if (currentHz != targetHz) {
         currentHz += (targetHz - currentHz) * glideK;
         if (std::fabs(currentHz - targetHz) < 0.01) currentHz = targetHz;
       }
-      if (pitchMoving) played = currentHz * std::pow(2.0, s.bend / 12);
+      if (pitchMoving) played = currentHz * std::pow(2.0, s.bendAt(i) / 12);
       double pitch = played;
       if (on) {
         cv.tick(69 + 12 * std::log2(played / 440));
@@ -351,6 +355,7 @@ struct Device : Base {
   }
 
   void pd_bend(float semitones) { params.bend = isPlayable(semitones) ? semitones : 0.0; }
+  void pd_bend_buffer(const float* values) { params.bendA = values; }
 
   void readParams() {
     Params& v = params;

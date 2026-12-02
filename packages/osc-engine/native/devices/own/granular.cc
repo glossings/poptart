@@ -15,6 +15,7 @@
 // to the device window through pd_report, in the order the browser's report() lists them.
 //
 // CHARACTER is own/dsp/character.h, applied as granular.mjs says: the transposition alone.
+// A moving bend is read per sample, at each grain's start, as granular.mjs reads it (pd_bend_buffer).
 
 #include "own/pd-own.h"
 #include "own/dsp/adsr.h"
@@ -88,6 +89,8 @@ struct Params {
   const float* levelA = nullptr;
   /** The track's .bend(), in semitones: read as each grain starts. */
   double bend = 0;
+  /** The bend per sample while it moves (pd_bend_buffer), null while it holds still. */
+  const float* bendA = nullptr;
 };
 
 /** One loaded file: mono frames at the file's own rate, owned by the host. */
@@ -167,10 +170,16 @@ struct Voice {
     // The file's own rate against the engine's: a sample read at one step a sample plays at its
     // recorded speed only when the two agree.
     const double fileRate = sample ? sample->sampleRate / sr : 1.0;
-    const double ratioBase = std::pow(2.0, (note - 60 + p.pitch + p.bend) / 12.0) * fileRate;
+    double ratioBase = std::pow(2.0, (note - 60 + p.pitch + p.bend) / 12.0) * fileRate;
     const bool on = character->on;
-    const double played = note + p.pitch + p.bend;
+    double played = note + p.pitch + p.bend;
     for (int i = 0; i < count; ++i) {
+      // A moving bend, per sample, as granular.mjs reads it.
+      if (p.bendA) {
+        const double bend = static_cast<double>(p.bendA[i]);
+        ratioBase = std::pow(2.0, (note - 60 + p.pitch + bend) / 12.0) * fileRate;
+        played = note + p.pitch + bend;
+      }
       const double env0 = env.next() * velocity;
       if (on) cv.tick(played);
       if (len > 0 && --until <= 0) {
@@ -323,6 +332,7 @@ struct Device : pd_own::Device<ids::kCount, 2> {
     if (eventCount < 64) events[eventCount++] = Event{ 0, note, 0 };
   }
   void pd_bend(float semitones) { params.bend = isPlayable(semitones) ? semitones : 0.0; }
+  void pd_bend_buffer(const float* values) { params.bendA = values; }
 
   void readParams() {
     Params& v = params;
@@ -380,7 +390,7 @@ struct Device : pd_own::Device<ids::kCount, 2> {
         voice->age = clock++;
         seed = seed * 1664525u + 1013904223u;
         voice->noteOn(events[i].note, events[i].velocity, seed);
-        if (character.on) voice->cv.noteOn(events[i].note + params.pitch + params.bend);
+        if (character.on) voice->cv.noteOn(events[i].note + params.pitch + (params.bendA ? static_cast<double>(params.bendA[0]) : params.bend));
       } else {
         for (auto& v : voices) {
           if (v.active() && v.note == events[i].note && !v.releasing) v.noteOff();

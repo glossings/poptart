@@ -9,6 +9,19 @@
 // The sub is a square an octave below osc 1, flipped at osc 1's own cycle, and noise is white.
 // Everything is summed into one line and comes out BLEP_HALF samples late.
 //
+// FM is linear and not through-zero: osc 2's wave, as it was the sample before, scales osc 1's
+// frequency by 1 + FM x osc 2, so at one osc 1 swings between standing still and twice its pitch
+// and settles back on its note on average. A frequency never goes below zero - the phase only
+// ever runs forward, which is what keeps every jump drawn band-limited - so past that point osc 1
+// stalls rather than turning round. At zero nothing is computed and nothing changes.
+//
+// SWEEP starts each note Sweep semitones off its pitch and glides it there over Sweep time, a
+// voice at a time (see dsp/livepitch.mjs). A note that slides or plays legato does not sweep.
+//
+// A HELD VOICE'S PITCH can be moved by the scheduler while it sounds (see dsp/livepitch.mjs): a
+// note that came with an id takes a voice of its own whatever its pitch, ends on its own off, and
+// glides to whatever pitch it is sent next.
+//
 // DRIFT. Each oscillator wanders a few cents on its own, as a pair of analog oscillators never
 // quite agree: a smoothed random walk a voice keeps from note to note, seeded, so a render plays
 // the same twice and on both engines.
@@ -46,6 +59,7 @@ import { ANALOG_MORPHING } from '../dsp/analog.mjs';
 import { DRIVEN_MODES, FILTER_MODES, MultiFilter } from '../dsp/filters.mjs';
 import { midiToHz } from '../dsp/voice.mjs';
 import { Character, CharacterVoice } from '../dsp/character.mjs';
+import { LivePitch, sweepFactor, sweepNext } from '../dsp/livepitch.mjs';
 
 /** The oscillator shapes, in the order the controls list them. */
 export const ANALOG_SHAPES = Object.freeze(['saw', 'square', 'triangle', 'sine']);
@@ -127,6 +141,8 @@ export const ANALOG = defineDevice({
       description: 'Osc 2 against osc 1, in cents. A few is the beating of two oscillators side by side.' },
     { id: 'sync', name: 'Sync', min: 0, max: 1, default: 0, ui: 'toggle', rate: 'k', group: ANALOG_OSC,
       description: 'Restarts osc 2 at every cycle of osc 1, so its Semi moves the tone rather than the pitch.' },
+    { id: 'fm', name: 'FM', min: 0, max: 1, default: 0, group: ANALOG_OSC,
+      description: 'How hard osc 2 modulates the frequency of osc 1, at audio rate. At one osc 1 swings from still to twice its pitch.' },
     { id: 'drift', name: 'Drift', min: 0, max: 1, default: 0.2, group: ANALOG_OSC,
       description: 'How far each oscillator wanders out of tune on its own, slowly. At one, twelve cents either way.' },
 
@@ -170,6 +186,10 @@ export const ANALOG = defineDevice({
     analogCurve('env.dcurve', 'Decay Curve', ANALOG_AMP_ENV, 'Zero is a straight line; negative falls fast and trails off.'),
     analogCurve('env.rcurve', 'Release Curve', ANALOG_AMP_ENV, 'Zero is a straight line; negative drops away quickly and then hangs, positive holds the level and then cuts.'),
 
+    { id: 'sweep', name: 'Sweep', min: -48, max: 48, default: 0, unit: 'st', group: ANALOG_VOICE,
+      description: 'How far from its pitch each note starts, in semitones: above it, or below it under zero. It glides there over Sweep time.' },
+    { id: 'sweeptime', name: 'Sweep time', min: 0.001, max: 2, default: 0.05, unit: 's', curve: 'pow', curveExp: 3, group: ANALOG_VOICE,
+      description: 'How long a note takes to sweep onto its pitch.' },
     { id: 'glide', name: 'Glide', min: 0, max: 5, default: 0, unit: 's', curve: 'pow', curveExp: 3, group: ANALOG_VOICE,
       description: 'How long a slide between notes takes. With one voice it slides between notes played over each other; with more, each voice slides from what it last played.' },
     { id: 'level', name: 'Level', min: 0, max: 1, default: 0.7, group: ANALOG_VOICE },
@@ -371,11 +391,16 @@ class AnalogVoice {
     this.filterEnv = new Adsr(sampleRate);
     this.random = new AnalogRandom();
     this.noise = new AnalogRandom();
+    this.live = new LivePitch(sampleRate);
     this.note = -1;
+    this.id = 0;         // the id the note came with (see dsp/livepitch.mjs), or 0
     this.velocity = 1;
     this.age = 0;
     this.releasing = false;
     this.holds = 0;
+    this.fmIn = 0;       // osc 2's wave the sample before, which FM reads
+    this.sweep = 0;      // how far from the note the voice still is, in semitones (Sweep)
+    this.sweepK = 1;
     this.target = 60;    // the note the pitch is going to, and where it is (both in semitones)
     this.pitch = 60;
     this.phase1 = 0;
@@ -395,11 +420,12 @@ class AnalogVoice {
    * starts clean - its oscillators at phases the seed picks - and one still sounding carries on
    * from where it is, so a steal does not click.
    */
-  noteOn(note, velocity, seed, glideFrom) {
+  noteOn(note, velocity, seed, glideFrom, id = 0) {
     const wasIdle = !this.ampEnv.active;
     if (wasIdle) {
       this.line.reset();
       this.filter.reset();
+      this.fmIn = 0;
       this.random.seed(seed);
       this.noise.seed(seed ^ 0x9e3779b9);
       this.phase1 = (this.random.white() + 1) * 0.5;
@@ -420,6 +446,8 @@ class AnalogVoice {
       }
     }
     this.note = note;
+    this.id = id;
+    this.live.reset();
     this.velocity = velocity;
     this.releasing = false;
     this.target = note;
@@ -428,15 +456,23 @@ class AnalogVoice {
     this.filterEnv.gateOn(true);
   }
 
+  /** Starts the note `sweep` semitones off, gliding onto it over `seconds` (Sweep, Sweep time). */
+  startSweep(sweep, seconds) {
+    this.sweep = Number.isFinite(sweep) ? sweep : 0;
+    this.sweepK = sweepFactor(seconds, this.sampleRate);
+  }
+
   /** A monosynth's legato: the pitch goes to `note` and the envelopes carry on. */
-  slide(note) {
+  slide(note, id = 0) {
     this.note = note;
+    this.id = id;
+    this.live.reset();
     this.target = note;
   }
 
   /** A slide into `note` (see Sig#slide): as legato, and a voice letting go is taken back up. */
-  slideTo(note) {
-    this.slide(note);
+  slideTo(note, id = 0) {
+    this.slide(note, id);
     if (this.releasing) {
       this.releasing = false;
       this.ampEnv.resume();
@@ -479,7 +515,8 @@ class AnalogVoice {
         this.pitch += (this.target - this.pitch) * glideK;
         if (Math.abs(this.target - this.pitch) < ANALOG_GLIDE_LAND) this.pitch = this.target;
       }
-      const note = this.pitch + s.bendAt(j);
+      const note = this.pitch + this.live.next() + this.sweep + s.bendAt(j);
+      if (this.sweep !== 0) this.sweep = sweepNext(this.sweep, this.sweepK);
 
       // The wander: somewhere new every so often, reached slowly.
       if (--this.driftLeft <= 0) {
@@ -497,7 +534,10 @@ class AnalogVoice {
         c1 = cv.cents[0] / 100;
         c2 = cv.cents[1] / 100;
       }
-      const dt1 = Math.min(ANALOG_TOP, midiToHz(note + wander * this.drift1 + c1) / sr);
+      // FM: osc 2 as it was the sample before scales osc 1's frequency, never below zero.
+      const fm = at(p.fm, j);
+      const hz1 = midiToHz(note + wander * this.drift1 + c1) / sr;
+      const dt1 = Math.min(ANALOG_TOP, fm !== 0 ? Math.max(0, hz1 * (1 + fm * this.fmIn)) : hz1);
       const tune2 = at(p['osc2.semi'], j) + at(p['osc2.detune'], j) / 100;
       const dt2 = Math.min(ANALOG_TOP, midiToHz(note + tune2 + wander * this.drift2 + c2) / sr);
       const w1 = Math.min(1 - ANALOG_MIN_WIDTH, Math.max(ANALOG_MIN_WIDTH, at(p['osc1.width'], j)));
@@ -525,7 +565,9 @@ class AnalogVoice {
       } else {
         this.phase2 = analogTravel(line, shape2, w2, g2, this.phase2, this.phase2 + dt2, dt2, 0);
       }
-      const plain = g1 * analogWave(shape1, this.phase1, w1) + g2 * analogWave(shape2, this.phase2, w2)
+      const wave2 = analogWave(shape2, this.phase2, w2);
+      this.fmIn = wave2;
+      const plain = g1 * analogWave(shape1, this.phase1, w1) + g2 * wave2
         + gs * this.sub + at(p.noise, j) * this.noise.white();
       const x = line.push(plain);
 
@@ -571,7 +613,7 @@ export class AnalogSynth {
     this.state = {
       values: Object.fromEntries(ANALOG.params.map((p) => [p.id, p.default])),
       bendAt: (i) => (this.bendArray ? this.bendArray[i] : this.bend),
-      shape1: 0, shape2: 0, sync: false, type: 0,
+      shape1: 0, shape2: 0, sync: false, type: 0, sweep: 0, sweepTime: 0.05,
       glideK: 1,
       driftK: 1 - Math.exp(-1 / (ANALOG_DRIFT_SMOOTH_SEC * sampleRate)),
       driftStep: Math.round(ANALOG_DRIFT_STEP_SEC * sampleRate),
@@ -612,8 +654,11 @@ export class AnalogSynth {
     }
   }
 
-  queueNoteOn(note, velocity, offset = 0, slide = false) { this.events.push({ at: Math.max(0, offset | 0), kind: 1, note, velocity, slide }); }
-  queueNoteOff(note, offset = 0) { this.events.push({ at: Math.max(0, offset | 0), kind: 0, note, velocity: 0 }); }
+  /** A note edge `offset` samples into the next block. `id` (not 0) is a note that may be moved while held. */
+  queueNoteOn(note, velocity, offset = 0, slide = false, id = 0) { this.events.push({ at: Math.max(0, offset | 0), kind: 1, note, velocity, slide, id }); }
+  queueNoteOff(note, offset = 0, id = 0) { this.events.push({ at: Math.max(0, offset | 0), kind: 0, note, velocity: 0, slide: false, id }); }
+  /** The held note `id` moves to `pitch` (see dsp/livepitch.mjs). */
+  queueNotePitch(id, pitch, offset = 0) { this.events.push({ at: Math.max(0, offset | 0), kind: 2, note: pitch, velocity: 0, slide: false, id }); }
 
   allNotesOff() {
     this.events.length = 0;
@@ -630,14 +675,17 @@ export class AnalogSynth {
     return n;
   }
 
-  /** The voice already on this note, a free one, the oldest releasing one, or the oldest. */
-  allocate(note) {
+  /**
+   * The voice already on this note, a free one, the oldest releasing one, or the oldest. A note
+   * with an id never shares: it takes a voice of its own.
+   */
+  allocate(note, id = 0) {
     let free = null;
     let oldestReleasing = null;
     let oldest = null;
     for (let i = 0; i < this.voiceCount; i++) {
       const v = this.voices[i];
-      if (v.active && v.note === note && !v.releasing) return v;
+      if (id === 0 && v.active && v.note === note && v.id === 0 && !v.releasing) return v;
       if (!v.active) { if (!free) free = v; continue; }
       if (v.releasing && (!oldestReleasing || v.age < oldestReleasing.age)) oldestReleasing = v;
       if (!oldest || v.age < oldest.age) oldest = v;
@@ -655,7 +703,7 @@ export class AnalogSynth {
     return last;
   }
 
-  startNote(note, velocity, slide = false) {
+  startNote(note, velocity, slide = false, id = 0) {
     this.seed = (this.seed * 1664525 + 1013904223) >>> 0;
     const carried = slide ? this._slideVoice() : null;
     if (carried) {
@@ -663,7 +711,7 @@ export class AnalogSynth {
         if (this.held.length >= ANALOG_HELD) this.held.shift();
         this.held.push(note);
       }
-      carried.slideTo(note);
+      carried.slideTo(note, id);
       carried.holds = 1;
       carried.age = this.clock++;
       return;
@@ -676,29 +724,31 @@ export class AnalogSynth {
       // One hold on the voice, so the note's off still ends it if Voices goes up before it comes.
       voice.holds = 1;
       if (legato) {
-        voice.slide(note);
+        voice.slide(note, id);
         return;
       }
       voice.age = this.clock++;
-      voice.noteOn(note, velocity, this.seed, null);
+      voice.noteOn(note, velocity, this.seed, null, id);
+      voice.startSweep(this.state.sweep, this.state.sweepTime);
       return;
     }
-    const voice = this.allocate(note);
+    const voice = this.allocate(note, id);
     // Glide slides from whatever this voice was last playing.
     const from = this.state.glideK < 1 && voice.active ? voice.pitch : null;
-    const holds = voice.active && voice.note === note && !voice.releasing ? voice.holds + 1 : 1;
+    const holds = id === 0 && voice.active && voice.note === note && voice.id === 0 && !voice.releasing ? voice.holds + 1 : 1;
     voice.age = this.clock++;
-    voice.noteOn(note, velocity, this.seed, from);
+    voice.noteOn(note, velocity, this.seed, from, id);
+    voice.startSweep(this.state.sweep, this.state.sweepTime);
     voice.holds = holds;
   }
 
-  stopNote(note) {
+  stopNote(note, id = 0) {
     if (this.voiceCount === 1) {
       const held = this.held;
       const k = held.lastIndexOf(note);
       // Not one the monosynth took: a note started while there were more voices, still sounding
       // on one of them. It ends the way it would have.
-      if (k < 0) { this._release(note); return; }
+      if (k < 0) { this._release(note, id); return; }
       held.splice(k, 1);
       const voice = this.voices[0];
       if (!voice.active || voice.releasing) return;
@@ -708,17 +758,25 @@ export class AnalogSynth {
       if (top !== voice.note) voice.slide(top);
       return;
     }
-    this._release(note);
+    this._release(note, id);
   }
 
-  /** Releases every voice sounding `note`, but for a pitch held twice, whose last off ends it. */
-  _release(note) {
+  /**
+   * Releases every voice sounding `note`, but for a pitch held twice, whose last off ends it. A
+   * note with an id ends the voice it took, and only that one.
+   */
+  _release(note, id = 0) {
     for (const v of this.voices) {
-      if (!(v.active && v.note === note && !v.releasing)) continue;
+      if (!(v.active && !v.releasing && (id !== 0 ? v.id === id : v.note === note && v.id === 0))) continue;
       if (--v.holds > 0) continue; // an earlier note on this pitch ending: a later one still holds it
       v.holds = 0;
       v.noteOff();
     }
+  }
+
+  /** Moves the held note `id` to `pitch`, from wherever its voice has got to. */
+  movePitch(id, pitch) {
+    for (const v of this.voices) if (v.active && v.id === id) v.live.aim(pitch - v.note);
   }
 
   /** What every voice reads once a block: the switches and the envelopes, where the block ends. */
@@ -732,6 +790,8 @@ export class AnalogSynth {
     s.type = Math.min(FILTER_MODES.length - 1, Math.max(0, Math.round(analogEndOf(v['filter.type']))));
     const glide = analogEndOf(v.glide);
     s.glideK = glide > 0 ? 1 - Math.exp(-1 / (glide * this.sampleRate)) : 1;
+    s.sweep = analogEndOf(v.sweep);
+    s.sweepTime = analogEndOf(v.sweeptime);
     s.attack = analogEndOf(v['ampenv.attack']);
     s.decay = analogEndOf(v['ampenv.decay']);
     s.sustain = analogEndOf(v['ampenv.sustain']);
@@ -758,7 +818,9 @@ export class AnalogSynth {
     while (at0 < count) {
       while (next < events.length && events[next].at <= at0) {
         const e = events[next++];
-        if (e.kind === 1) this.startNote(e.note, e.velocity, e.slide); else this.stopNote(e.note);
+        if (e.kind === 1) this.startNote(e.note, e.velocity, e.slide, e.id);
+        else if (e.kind === 2) this.movePitch(e.id, e.note);
+        else this.stopNote(e.note, e.id);
       }
       const until = next < events.length ? Math.min(count, events[next].at) : count;
       const n = until - at0;

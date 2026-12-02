@@ -335,13 +335,16 @@ class DirectPath {
   // The messages that play a note on a device: MIDI for a plugin, the device's own for ours.
   // Mirrors noteKey + VSTPluginMIDIProxy / PoptartDeviceMIDIProxy in sc/. A note marked to slide
   // (pattern-core's Sig#slide) is a third number on a device's /noteOn; a plugin plays it plainly.
-  static noteMessage(s, note, vel127, isOn, slide = false) {
+  // A note's id (a note whose pitch may move while it is held) is /noteOn's fourth number and
+  // /noteOff's second; a plugin plays the note plainly.
+  static noteMessage(s, note, vel127, isOn, slide = false, id = 0) {
     if (s.native) {
       const on = [i32(s.node), i32(s.index), str('/noteOn'), f32(note), f32(vel127 / 127)];
-      if (slide) on.push(f32(1));
-      return isOn
-        ? { address: '/u_cmd', args: on }
-        : { address: '/u_cmd', args: [i32(s.node), i32(s.index), str('/noteOff'), f32(note)] };
+      if (slide || id) on.push(f32(slide ? 1 : 0));
+      if (id) on.push(f32(id));
+      const off = [i32(s.node), i32(s.index), str('/noteOff'), f32(note)];
+      if (id) off.push(f32(id));
+      return { address: '/u_cmd', args: isOn ? on : off };
     }
     const key = Math.round(note);
     const status = isOn ? 0x90 : 0x80;
@@ -370,7 +373,7 @@ class DirectPath {
    * A note on a track's device slot (0 = the instrument, see poptartNoteOn; >0 = noteOnSlot, which
    * leaves the held count and the modulators alone). False = send it the old way.
    */
-  noteOn(trackId, slot, note, velocity, targetTime, slide = false) {
+  noteOn(trackId, slot, note, velocity, targetTime, slide = false, id = 0) {
     if (!this.ready) return this._ok(false);
     const tr = this.tracks.get(trackId);
     if (!tr?.known) return this._ok(false);
@@ -379,7 +382,7 @@ class DirectPath {
     if (slot === 0 && (tr.swapPending || tr.shapesSent > tr.shapesHandled || tr.staged)) return this._ok(false);
     let vel127 = Math.round(velocity * 127);
     if (slot !== 0) vel127 = Math.min(127, Math.max(1, vel127));
-    const msgs = [DirectPath.noteMessage(s, note, vel127, true, slide)];
+    const msgs = [DirectPath.noteMessage(s, note, vel127, true, slide, id)];
     if (slot === 0) {
       msgs.push(...this._onsetMods(tr, velocity));
       tr.held += 1;
@@ -389,19 +392,34 @@ class DirectPath {
     return this._ok(true);
   }
 
-  noteOff(trackId, slot, note, targetTime) {
+  noteOff(trackId, slot, note, targetTime, id = 0) {
     if (!this.ready) return this._ok(false);
     const tr = this.tracks.get(trackId);
     if (!tr?.known) return this._ok(false);
     const s = this._liveSlot(tr, slot);
     if (!s || this._loadBlocks(trackId, slot, targetTime)) return this._ok(false);
-    const msgs = [DirectPath.noteMessage(s, note, 0, false)];
+    const msgs = [DirectPath.noteMessage(s, note, 0, false, false, id)];
     if (slot === 0) {
       tr.held = Math.max(0, tr.held - 1);
       if (tr.held === 0) msgs.push(...this._closeEnvs(tr));
     }
     this._sendAt(targetTime, msgs);
     this._tell('/poptart/direct/note', [trackId, slot, note, Math.max(0, targetTime - this._now())]);
+    return this._ok(true);
+  }
+
+  /**
+   * A held note's new pitch on the track's instrument (see OscEngine#notePitch): /notePitch to a
+   * device of ours, at its time; a plugin has nothing to move. False = send it the old way.
+   */
+  notePitch(trackId, id, pitch, targetTime) {
+    if (!this.ready) return this._ok(false);
+    const tr = this.tracks.get(trackId);
+    if (!tr?.known) return this._ok(false);
+    const s = this._liveSlot(tr, 0);
+    if (!s || this._loadBlocks(trackId, 0, targetTime)) return this._ok(false);
+    if (tr.swapPending || tr.shapesSent > tr.shapesHandled || tr.staged) return this._ok(false);
+    if (s.native) this._sendAt(targetTime, [{ address: '/u_cmd', args: [i32(s.node), i32(s.index), str('/notePitch'), f32(id), f32(pitch)] }]);
     return this._ok(true);
   }
 

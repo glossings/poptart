@@ -33,6 +33,7 @@ import { Adsr } from './adsr.mjs';
 import { MAX_UNISON, WavetableOscillator } from './oscillator.mjs';
 import { crossModOf, fmDepth, pmDepth } from './warp.mjs';
 import { CharacterVoice } from './character.mjs';
+import { LivePitch, sweepFactor, sweepNext } from './livepitch.mjs';
 
 /**
  * Character's oscillators in a voice: osc 1's unison copies, then osc 2's, then the sub - each
@@ -92,6 +93,8 @@ export class VoiceParams {
     this.envAttackCurve = -4; this.envDecayCurve = -4; this.envReleaseCurve = -4; this.envScale = 1;
 
     this.glide = 0;
+    this.sweep = 0;       // Sweep: where a note starts, in semitones off it (see dsp/livepitch.mjs)
+    this.sweepTime = 0.05;
     this.glideMode = 0; // 0 legato (from a voice still sounding), 1 always - see WavetableSynth
     this.level = 0.7;
     // Pitch bend in semitones, on every voice at once - the track's .bend(), not a knob.
@@ -139,13 +142,22 @@ export class WavetableVoice {
 
     this.ampEnv = new Adsr(sampleRate);
 
+    this.live = new LivePitch(sampleRate);
     this.note = -1;
+    this.id = 0;             // the id the note came with (see dsp/livepitch.mjs), or 0
     this.velocity = 1;
     this.age = 0;            // bumped by the synth so the oldest voice can be found
     this.releasing = false;
     this.holds = 0;          // note-ons on `note` still waiting for their offs (see WavetableSynth)
     this.targetHz = A4_HZ;
     this.currentHz = A4_HZ;
+    // Sweep: how far from the note the voice still is, in semitones, and while it is, each
+    // oscillator's cents with it added, per sample.
+    this.sweep = 0;
+    this.sweepK = 1;
+    this.sweepCents1 = new Float32Array(256);
+    this.sweepCents2 = new Float32Array(256);
+    this.sweepCentsSub = new Float32Array(256);
 
     // Scratch buffers, sized once. The oscillators add into these and the level reads them.
     this.bufL = new Float32Array(256);
@@ -170,12 +182,16 @@ export class WavetableVoice {
    * voice is replacing when glide is on and something was already sounding, and null otherwise.
    * The seed makes the unison phases and the noise reproducible.
    */
-  noteOn(note, velocity, params, seed, glideFrom = null) {
+  noteOn(note, velocity, params, seed, glideFrom = null, id = 0) {
     this.note = note;
+    this.id = id;
+    this.live.reset();
     this.velocity = velocity;
     this.releasing = false;
     this.targetHz = midiToHz(note);
     this.currentHz = glideFrom != null && params.glide > 0 ? glideFrom : this.targetHz;
+    this.sweep = Number.isFinite(params.sweep) ? params.sweep : 0;
+    this.sweepK = sweepFactor(params.sweepTime, this.sampleRate);
 
     this.osc1.phaseRand = params.osc1PhaseRand;
     this.osc2.phaseRand = params.osc2PhaseRand;
@@ -207,8 +223,10 @@ export class WavetableVoice {
   }
 
   /** A slide into `note`: the pitch glides there over Glide, the envelopes carry on (see Sig#slide). */
-  slideTo(note) {
+  slideTo(note, id = 0) {
     this.note = note;
+    this.id = id;
+    this.live.reset();
     this.targetHz = midiToHz(note);
     if (this.releasing) {
       this.releasing = false;
@@ -225,6 +243,7 @@ export class WavetableVoice {
   kill() {
     this.ampEnv.reset();
     this.note = -1;
+    this.id = 0;
     this.releasing = false;
     this.holds = 0;
   }
@@ -275,9 +294,13 @@ export class WavetableVoice {
     } else {
       this.currentHz = this.targetHz;
     }
+    // A held note's moved pitch (dsp/livepitch.mjs), read once a call as the glide is.
+    const live = this.live.value;
+    this.live.skip(count);
+    const hz = live !== 0 ? this.currentHz * Math.pow(2, live / 12) : this.currentHz;
     // A still bend moves the note; a moving one rides each oscillator's cents, per sample.
     const bendA = a.bend;
-    const baseHz = bendA === null && p.bend ? this.currentHz * Math.pow(2, p.bend / 12) : this.currentHz;
+    const baseHz = bendA === null && p.bend ? hz * Math.pow(2, p.bend / 12) : hz;
 
     const osc1 = this.osc1;
     const osc2 = this.osc2;
@@ -286,7 +309,7 @@ export class WavetableVoice {
     const on = this.character.on;
     const cv = this.cv;
     if (on) {
-      cv.skip(count, 69 + 12 * Math.log2(this.currentHz / 440) + p.bend);
+      cv.skip(count, 69 + 12 * Math.log2(this.currentHz / 440) + live + this.sweep + p.bend);
       const cents = cv.cents;
       for (let v = 0; v < MAX_UNISON; v++) {
         osc1.characterRatios[v] = Math.pow(2, cents[v] / 1200);
@@ -308,6 +331,8 @@ export class WavetableVoice {
       osc2.centsA = p.bendCents2;
       sub.centsA = p.bendCentsSub;
     }
+    // A sweep under way rides each oscillator's cents, per sample, on whatever they read already.
+    if (this.sweep !== 0) this._sweepBlock(osc1, osc2, sub, count, offset);
 
     const cross1 = crossModOf(p.osc1WarpMode);
     const cross2 = crossModOf(p.osc2WarpMode);
@@ -364,6 +389,29 @@ export class WavetableVoice {
       outL[i] += bufL[i] * g;
       outR[i] += bufR[i] * g;
     }
+  }
+
+  /** Each oscillator's cents for this piece with the sweep added, the sweep taken down as it goes. */
+  _sweepBlock(osc1, osc2, sub, count, offset) {
+    const end = offset + count;
+    if (this.sweepCents1.length < end) {
+      this.sweepCents1 = new Float32Array(end);
+      this.sweepCents2 = new Float32Array(end);
+      this.sweepCentsSub = new Float32Array(end);
+    }
+    const a1 = osc1.centsA; const c1 = osc1.cents;
+    const a2 = osc2.centsA; const c2 = osc2.cents;
+    const aSub = sub.centsA;
+    for (let j = offset; j < end; j++) {
+      const cents = this.sweep * 100;
+      this.sweepCents1[j] = (a1 === null ? c1 : a1[j]) + cents;
+      this.sweepCents2[j] = (a2 === null ? c2 : a2[j]) + cents;
+      this.sweepCentsSub[j] = (aSub === null ? 0 : aSub[j]) + cents;
+      this.sweep = sweepNext(this.sweep, this.sweepK);
+    }
+    osc1.centsA = this.sweepCents1;
+    osc2.centsA = this.sweepCents2;
+    sub.centsA = this.sweepCentsSub;
   }
 
   /** One sample of an oscillator bent by whatever its cross-mode names. */

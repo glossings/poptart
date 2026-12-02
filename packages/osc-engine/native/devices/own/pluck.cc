@@ -4,7 +4,9 @@
 // is where the memory comes from: each voice's lines are fixed arrays sized for the lowest note at
 // 96 kHz, and sized down from there with the browser's arithmetic.
 //
-// CHARACTER is own/dsp/character.h, applied as pluck.mjs says.
+// CHARACTER is own/dsp/character.h, applied as pluck.mjs says. The bend is read where each call
+// starts, as pluck.mjs reads it where each piece of its block starts; it takes the bend whole
+// (pd_bend_buffer) so the host does not cut a moving one into pieces the browser does not.
 
 #include "own/pd-own.h"
 #include "own/dsp/adsr.h"
@@ -130,6 +132,9 @@ struct PluckString {
 /** Every control for the block, in real units. */
 struct Params {
   double bend = 0;
+  /** The bend per sample while it moves (pd_bend_buffer), null while it holds still. */
+  const float* bendA = nullptr;
+  double bendAt(int i) const { return bendA ? static_cast<double>(bendA[i]) : bend; }
 };
 
 using Base = pd_own::Device<ids::kCount, 2>;
@@ -208,7 +213,8 @@ struct Voice {
 
   void process(float* outL, float* outR, int count, const Params& p, const Base& c) {
     const double sr = sampleRate;
-    const double pitch = note + p.bend;
+    // The bend where the call starts, once: pluck.mjs's bendAt(offset).
+    const double pitch = note + p.bendAt(0);
     const double detune = std::fmax(0.0, c.ctl(ids::detune, 0)) / 200;
     const double damping = c.ctl(ids::damping, 0);
     const double stretch = c.ctl(ids::stretch, 0);
@@ -296,6 +302,7 @@ struct Device : Base {
   }
 
   void pd_bend(float semitones) { params.bend = isPlayable(semitones) ? semitones : 0.0; }
+  void pd_bend_buffer(const float* values) { params.bendA = values; }
 
   void readParams() {
     // As many as asked for, room grown through the work round (see the Wavetable's).

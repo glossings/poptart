@@ -16,6 +16,7 @@
 #include "own/pd-own.h"
 #include "own/dsp/adsr.h"
 #include "own/dsp/character.h"
+#include "own/dsp/livepitch.h"
 #include "pd-own-ids.h"
 
 namespace pd_FM {
@@ -91,10 +92,14 @@ struct FmParams {
   Ramped<kOps> level;
   Ramped<1> depth;
   double glide = 0;
+  double sweep = 0, sweepTime = 0.05;  // Sweep (see own/dsp/livepitch.h)
   double out = 0.6;
   // The output level per sample while it is moving, else null.
   const float* outA = nullptr;
   double bend = 0;
+  /** While a bend moves (pd_bend_buffer): the frequency ratio it makes, per sample, else null. */
+  float bendRatio[kBlock] = { 0 };
+  const float* bendRatioA = nullptr;
 
   void init() {
     for (int o = 0; o < kOps; ++o) {
@@ -112,9 +117,12 @@ struct FmParams {
     level.init(0);
     depth.init(0.5);
     glide = 0;
+    sweep = 0;
+    sweepTime = 0.05;
     out = 0.6;
     outA = nullptr;
     bend = 0;
+    bendRatioA = nullptr;
   }
 
   /** Called once per block, with the whole block's length, before any voice renders. */
@@ -142,12 +150,15 @@ struct FmVoice {
   double lvl[kOps] = { 0 };
   double inc[kOps] = { 0 };
   Adsr envs[kOps];
+  LivePitch live;
+  double id = 0;
   double note = -1;
   double velocity = 1;
   long long age = 0;
   bool releasing = false;
   double targetHz = 440;
   double currentHz = 440;
+  double sweep = 0, sweepK = 1;  // how far from the note the voice still is (Sweep)
   const Character* character = nullptr;
   CharacterVoice<kOps> cv;
 
@@ -156,6 +167,8 @@ struct FmVoice {
     character = c;
     cv.bind(c, slot);
     for (auto& e : envs) e.init(sr);
+    live.init(sr);
+    id = 0;
     for (int o = 0; o < kOps; ++o) { phase[o] = 0; last[o] = 0; }
     note = -1;
     velocity = 1;
@@ -170,12 +183,16 @@ struct FmVoice {
     return false;
   }
 
-  void noteOn(double n, double vel, const FmParams& p, double glideFrom) {
+  void noteOn(double n, double vel, const FmParams& p, double glideFrom, double noteId = 0) {
     note = n;
+    id = noteId;
+    live.reset();
     velocity = vel;
     releasing = false;
     targetHz = midiToHz(n);
     currentHz = glideFrom > 0 && p.glide > 0 ? glideFrom : targetHz;
+    sweep = isPlayable(p.sweep) ? p.sweep : 0;
+    sweepK = sweepFactor(p.sweepTime, sampleRate);
     for (int o = 0; o < kOps; ++o) { phase[o] = 0; last[o] = 0; }
     if (character->on) {
       // Every note restarts the operators, so every note is a fresh start for character too.
@@ -187,8 +204,10 @@ struct FmVoice {
   }
 
   /** A slide into `n`: the pitch glides there over Glide, the envelopes carry on (see Sig#slide). */
-  void slideTo(double n) {
+  void slideTo(double n, double noteId = 0) {
     note = n;
+    id = noteId;
+    live.reset();
     targetHz = midiToHz(n);
     if (releasing) {
       releasing = false;
@@ -210,20 +229,25 @@ struct FmVoice {
     } else {
       currentHz = targetHz;
     }
+    // A held note's moved pitch, read once a call as the glide is (fmsynth.mjs).
+    const double livePitch = live.value;
+    live.skip(count);
+    const double hz = livePitch != 0 ? currentHz * std::pow(2.0, livePitch / 12) : currentHz;
     // Character: each operator's offset for this call, and its envelope's tolerance. A fixed
     // operator does not follow the keyboard, so the tracking share comes back off it.
     const bool on = character->on;
     double track = 0;
     if (on) {
-      const double playing = 69 + 12 * std::log2(currentHz / 440) + p.bend;
+      const double playing = 69 + 12 * std::log2(currentHz / 440) + livePitch + sweep + p.bend;
       cv.skip(count, playing);
       const double amount = character->tracking;
       track = amount > 0 ? amount * characterTrackCents(playing) : 0;
     }
     for (int o = 0; o < kOps; ++o) {
-      // A fixed operator holds its frequency; the rest follow the note, bent.
+      // A fixed operator holds its frequency; the rest follow the note, bent - by the call's bend
+      // while it is still, per sample below while it moves.
       const double base = p.fixed[o] ? 100.0
-                                     : currentHz * (p.bend ? std::pow(2.0, p.bend / 12.0) : 1.0);
+                                     : hz * (!p.bendRatioA && p.bend ? std::pow(2.0, p.bend / 12.0) : 1.0);
       // Off, the arithmetic is written exactly as it was without character, so the compiler
       // cannot arrange it any differently: this synth's matrix is chaotic, and a last bit counts.
       if (on) {
@@ -254,6 +278,12 @@ struct FmVoice {
       for (int r = 0; r < p.matrix.movingCount; ++r) matrix[p.matrix.moving[r]] = p.matrix.at(p.matrix.moving[r], t);
       for (int r = 0; r < p.level.movingCount; ++r) level[p.level.moving[r]] = p.level.at(p.level.moving[r], t);
       const double depth = (dMoving ? p.depth.at(0, t) : p.depth.value[0]) * 4;
+      double bent = p.bendRatioA ? static_cast<double>(p.bendRatioA[t]) : 1.0;
+      // A sweep under way, per sample, on the operators that follow the note (fmsynth.mjs).
+      if (sweep != 0) {
+        bent *= std::pow(2.0, sweep / 12);
+        sweep = sweepNext(sweep, sweepK);
+      }
 
       double sum = 0;
       for (int o = 0; o < kOps; ++o) {
@@ -267,7 +297,7 @@ struct FmVoice {
         }
         const double v = wave(p.waveShape[o], phase[o] + mod) * env;
         last[o] = v;
-        phase[o] += inc[o];
+        phase[o] += p.fixed[o] ? inc[o] : inc[o] * bent;
         if (phase[o] >= 1) phase[o] -= 1;
         sum += v * level[o];
       }
@@ -305,7 +335,9 @@ struct Device : pd_own::Device<ids::kCount, 2> {
   // Notes come with their offset into the block (pd-device.h's noteOnAt), because the matrix
   // ramps across the whole block: the block is cut at each note here, as the browser's process
   // cuts it, with the ramp read at the sample's place in the WHOLE block.
-  struct Event { int at; int kind; double note; double velocity; bool slide; };
+  struct Event { int at; int kind; double note; double velocity; bool slide; double id; };
+  /** The track's bend per sample while it moves (pd_bend_buffer), null while it holds still. */
+  const float* bendBuf = nullptr;
   Event events[64];
   int eventCount = 0;
 
@@ -326,11 +358,22 @@ struct Device : pd_own::Device<ids::kCount, 2> {
   void pd_note_off(float note) { pd_note_off_at(note, 0); }
 
   void pd_note_on_at(float note, float velocity, int offset) {
-    if (eventCount < 64) events[eventCount++] = { offset > 0 ? offset : 0, 1, note, velocity, false };
+    if (eventCount < 64) events[eventCount++] = { offset > 0 ? offset : 0, 1, note, velocity, false, 0 };
   }
   void pd_note_slide(float note, float velocity) { pd_note_slide_at(note, velocity, 0); }
   void pd_note_slide_at(float note, float velocity, int offset) {
-    if (eventCount < 64) events[eventCount++] = { offset > 0 ? offset : 0, 1, note, velocity, true };
+    if (eventCount < 64) events[eventCount++] = { offset > 0 ? offset : 0, 1, note, velocity, true, 0 };
+  }
+  /** A note with an id, its off, and a pitch it moves to (fmsynth.mjs's queueNoteOn with one). */
+  void pd_note_id_on_at(float note, float velocity, int slide, float id, int offset) {
+    if (eventCount < 64) events[eventCount++] = { offset > 0 ? offset : 0, 1, note, velocity, slide != 0, id };
+  }
+  void pd_note_id_off_at(float note, float id, int offset) {
+    if (note < 0) { pd_note_off_at(note, offset); return; }
+    if (eventCount < 64) events[eventCount++] = { offset > 0 ? offset : 0, 0, note, 0, false, id };
+  }
+  void pd_note_pitch_at(float id, float pitch, int offset) {
+    if (eventCount < 64) events[eventCount++] = { offset > 0 ? offset : 0, 2, pitch, 0, false, id };
   }
 
   void pd_note_off_at(float note, int offset) {
@@ -340,10 +383,11 @@ struct Device : pd_own::Device<ids::kCount, 2> {
       for (auto& v : voices) if (v.active()) v.noteOff();
       return;
     }
-    if (eventCount < 64) events[eventCount++] = { offset > 0 ? offset : 0, 0, note, 0, false };
+    if (eventCount < 64) events[eventCount++] = { offset > 0 ? offset : 0, 0, note, 0, false, 0 };
   }
 
   void pd_bend(float semitones) { params.bend = isPlayable(semitones) ? semitones : 0.0; }
+  void pd_bend_buffer(const float* values) { bendBuf = values; }
 
   /**
    * The controls, in real units, as the browser's setParams unpacks them.
@@ -377,6 +421,8 @@ struct Device : pd_own::Device<ids::kCount, 2> {
     }
     f.depth.aim(0, last(ids::depth, frames));
     f.glide = p[ids::glide];
+    f.sweep = p[ids::sweep];
+    f.sweepTime = p[ids::sweeptime];
     f.out = p[ids::level];
     f.outA = isMoving(ids::level) ? pb[ids::level] : nullptr;
     // As many as asked for, room grown through the work round (see the Wavetable's).
@@ -401,13 +447,13 @@ struct Device : pd_own::Device<ids::kCount, 2> {
   void pd_work_done() { voices.install(); }
   void pd_work_release() { voices.release(); }
 
-  FmVoice* allocate(double note) {
+  FmVoice* allocate(double note, double id = 0) {
     FmVoice* free = nullptr;
     FmVoice* oldestReleasing = nullptr;
     FmVoice* oldest = nullptr;
     for (int i = 0; i < voiceCount; ++i) {
       FmVoice& v = voices[i];
-      if (v.active() && v.note == note && !v.releasing) return &v;
+      if (id == 0 && v.active() && v.note == note && v.id == 0 && !v.releasing) return &v;
       if (!v.active()) { if (!free) free = &v; continue; }
       if (v.releasing && (!oldestReleasing || v.age < oldestReleasing->age)) oldestReleasing = &v;
       if (!oldest || v.age < oldest->age) oldest = &v;
@@ -428,27 +474,40 @@ struct Device : pd_own::Device<ids::kCount, 2> {
     return last;
   }
 
-  void startNote(double note, double velocity, bool slide = false) {
+  void startNote(double note, double velocity, bool slide = false, double id = 0) {
     FmVoice* carried = slide ? slideVoice() : nullptr;
     if (carried) {
-      carried->slideTo(note);
+      carried->slideTo(note, id);
       carried->age = clock++;
       return;
     }
-    FmVoice* voice = allocate(note);
+    FmVoice* voice = allocate(note, id);
     const double from = voice->active() && voice->note >= 0 ? midiToHz(voice->note) : -1;
     voice->age = clock++;
-    voice->noteOn(note, velocity, params, from);
+    voice->noteOn(note, velocity, params, from, id);
   }
 
-  void stopNote(double note) {
-    for (auto& v : voices) if (v.active() && v.note == note && !v.releasing) v.noteOff();
+  /** Ends `note`, or with an id the voice that note took and no other. */
+  void stopNote(double note, double id = 0) {
+    for (auto& v : voices) if (v.active() && !v.releasing && (id != 0 ? v.id == id : v.note == note && v.id == 0)) v.noteOff();
+  }
+
+  /** Moves the held note `id` to `pitch` (fmsynth.mjs's movePitch). */
+  void movePitch(double id, double pitch) {
+    for (auto& v : voices) if (v.active() && v.id == id) v.live.aim(pitch - v.note);
   }
 
   void pd_process(int frames) {
     readParams(frames);
     // The ramps are worked out for the WHOLE block and committed after it.
     params.beginBlock(frames);
+    // A moving bend as the ratio it makes, per sample (fmsynth.mjs's setBend).
+    if (bendBuf) {
+      for (int i = 0; i < frames; ++i) params.bendRatio[i] = static_cast<float>(std::pow(2.0, static_cast<double>(bendBuf[i]) / 12));
+      params.bendRatioA = params.bendRatio;
+    } else {
+      params.bendRatioA = nullptr;
+    }
     // In time order, ties in arrival order - a stable sort, as the browser's Array.sort is.
     for (int i = 1; i < eventCount; ++i) {
       const Event e = events[i];
@@ -465,8 +524,9 @@ struct Device : pd_own::Device<ids::kCount, 2> {
     while (at < frames) {
       while (next < eventCount && events[next].at <= at) {
         const Event& e = events[next++];
-        if (e.kind == 1) startNote(e.note, e.velocity, e.slide);
-        else stopNote(e.note);
+        if (e.kind == 1) startNote(e.note, e.velocity, e.slide, e.id);
+        else if (e.kind == 2) movePitch(e.id, e.note);
+        else stopNote(e.note, e.id);
       }
       const int until = next < eventCount && events[next].at < frames ? events[next].at : frames;
       const int n = until - at;

@@ -73,6 +73,11 @@ const PRESET_CATCH_UP_CYCLES = 64;
 // stops sounding, and 30ms is under a 64th note at any tempo anyone plays at.
 const PRESET_SWAP_LEAD_SEC = 0.03;
 const POLL_INTERVAL_MS = 30;
+// A held note's id runs to here and starts again at 1: an id travels as a float to the desktop,
+// which holds every whole number this far exactly.
+const LIVE_NOTE_ID_MAX = 1 << 24;
+// The smallest move of a held note's pitch worth sending, in semitones (a hundredth of a cent).
+const LIVE_PITCH_EPS = 1e-4;
 
 // Free-running Tier-2 LFOs execute on the audio device's sample clock, which ticks at a
 // slightly different rate than the wall clock the note grid is scheduled against (tens of ppm
@@ -854,6 +859,10 @@ export class Scheduler {
     this._presetWarned = new Set(); // "slot name" already complained about, so a bad name says it once
     this._earlyShiftWarned = false; // an over-early nudge says so once, not once per event
     this._bendWarned = false; // ...and a bend past the plugin's range, likewise once
+    // Held notes whose pitch keeps moving (a step's livePitch, see Sig#intone): id -> what the poll
+    // needs to send each one its pitch again while it sounds (see _pollLivePitches).
+    this._livePitches = new Map();
+    this._noteId = 0;
     this._presetHold = new Map(); // slot -> preset the editor is holding it on (see holdPreset)
     this._stateHold = new Set(); // slots being edited by hand right now (see holdPluginState)
     this._channelHold = new Map(); // channel control -> value a mixer control is holding it at (see holdChannel)
@@ -1900,6 +1909,7 @@ export class Scheduler {
     this._running = false;
     if (this._timer) clearInterval(this._timer);
     this._timer = null;
+    this._livePitches.clear();
     playsPads(this, false);
     // And its devices that it has stopped, now: a looper plays out the pass it is on.
     if (was && typeof this.engine.setTrackRunning === 'function') this.engine.setTrackRunning(this.trackId, false, null);
@@ -2034,6 +2044,7 @@ export class Scheduler {
 
       this._withNoteGate(() => {
         this._pollGenericParams(nowSec);
+        this._pollLivePitches(nowSec);
         this._syncBusSends(nowSec); // patterned .bus() names / signal send levels
         for (const m of this._activeModulators.values()) {
           if (m.dynamic) this._sendModulator(m, nowSec); // signal-valued .range() bounds
@@ -2311,9 +2322,20 @@ export class Scheduler {
         }
         // A note marked to slide (see Sig#slide) says so; an engine that can't slide plays it plainly.
         const slide = Number(channelAt('slide', step, this.pattern.noteChannels, gridSec, this.transport.cps, songStart)) > 0;
+        const offSec = Math.max(onsetSec + 0.001, offsetSec - NOTE_OFF_EARLY_SEC) - comp;
+        // A note whose pitch keeps moving goes with an id, so the engine can move its voice while
+        // it is held (see _pollLivePitches) and end that voice and no other.
+        if (typeof step.livePitch === 'function' && typeof this.engine.notePitch === 'function') {
+          this._noteId = this._noteId >= LIVE_NOTE_ID_MAX ? 1 : this._noteId + 1;
+          const id = this._noteId;
+          this.engine.noteOn(this.trackId, midiNote, Math.min(1, vel), onsetSec - comp, slide ? { slide: true, id } : { id });
+          this.engine.noteOff(this.trackId, midiNote, offSec, { id });
+          this._livePitches.set(id, { note: midiNote, sent: midiNote, livePitch: step.livePitch, onSec: onsetSec - comp, offSec });
+          continue;
+        }
         if (slide) this.engine.noteOn(this.trackId, midiNote, Math.min(1, vel), onsetSec - comp, { slide: true });
         else this.engine.noteOn(this.trackId, midiNote, Math.min(1, vel), onsetSec - comp);
-        this.engine.noteOff(this.trackId, midiNote, Math.max(onsetSec + 0.001, offsetSec - NOTE_OFF_EARLY_SEC) - comp);
+        this.engine.noteOff(this.trackId, midiNote, offSec);
       }
     }
   }
@@ -2892,6 +2914,33 @@ export class Scheduler {
       }
     }
     return handled;
+  }
+
+  /**
+   * Every held note whose pitch keeps moving (see _scheduleNoteEdges), sent its pitch again
+   * whenever it has changed: read where the poll's values are applied, a lookahead ahead, and
+   * sent to land then - early by the chain's compensation, as the note itself was. The voice
+   * glides there over the poll interval (web-engine's dsp/livepitch.mjs), so a knob turned while
+   * a chord is held moves each voice without starting it again. A note is forgotten once its off
+   * has been reached.
+   */
+  _pollLivePitches(nowSec) {
+    if (!this._livePitches.size) return;
+    const applySec = nowSec + DEFAULT_LOOKAHEAD_SEC;
+    const comp = this._comp?.[0] ?? 0;
+    const at = applySec - comp;
+    this._readAt(this.transport.cycleAt(applySec), (applyCycle) => {
+      for (const [id, n] of this._livePitches) {
+        if (at >= n.offSec) { this._livePitches.delete(id); continue; }
+        if (at <= n.onSec) continue;
+        const moved = n.livePitch(applySec, this.transport.cps, applyCycle);
+        if (moved == null || !Number.isFinite(moved)) continue;
+        const pitch = n.note + moved;
+        if (Math.abs(pitch - n.sent) < LIVE_PITCH_EPS) continue;
+        n.sent = pitch;
+        this.engine.notePitch(this.trackId, id, pitch, at);
+      }
+    });
   }
 
   _pollGenericParams(nowSec) {

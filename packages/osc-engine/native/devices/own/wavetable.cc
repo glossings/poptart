@@ -18,10 +18,14 @@
 //
 // CHARACTER is own/dsp/character.h, applied as wavetable.mjs says: every unison copy of both
 // oscillators and the sub an oscillator of its own, and the amplitude envelope's tolerance.
+//
+// SWEEP, A NOTE'S ID and a held voice's moving pitch (own/dsp/livepitch.h) are as wavetable.mjs and
+// voice.mjs say; so is a moving bend, read per sample through each oscillator's cents.
 
 #include "own/pd-own.h"
 #include "own/dsp/adsr.h"
 #include "own/dsp/character.h"
+#include "own/dsp/livepitch.h"
 #include "own/dsp/oscillator.h"
 #include "own/dsp/tables.h"
 #include "own/dsp/warp.h"
@@ -86,10 +90,16 @@ struct VoiceParams {
   double envAttackCurve = -4, envDecayCurve = -4, envReleaseCurve = -4, envScale = 1;
 
   double glide = 0;
+  double sweep = 0, sweepTime = 0.05;  // Sweep (see own/dsp/livepitch.h)
   int glideMode = 0;  // 0 legato (from a voice still sounding), 1 always - see Device
   double level = 0.7;
   /** Pitch bend in semitones, on every voice at once - the track's .bend(), not a knob. */
   double bend = 0;
+  /** While a bend moves (pd_bend_buffer): each oscillator's cents with it added, per sample. */
+  bool bendMoving = false;
+  float bendCents1[kBlock] = { 0 };
+  float bendCents2[kBlock] = { 0 };
+  float bendCentsSub[kBlock] = { 0 };
 };
 
 /** The device's base, which is where a voice reads a moving control from. */
@@ -102,8 +112,10 @@ struct Voice {
   WavetableOscillator sub;
   Noise noise;
   Adsr ampEnv;
+  LivePitch live;
 
   double note = -1;
+  double id = 0;
   double velocity = 1;
   long long age = 0;
   bool releasing = false;
@@ -111,6 +123,11 @@ struct Voice {
   unsigned claimMark = 0;  // which set of note-ons last took this voice (see Device::startNotes)
   double targetHz = 440;
   double currentHz = 440;
+  // Sweep: how far from the note the voice still is, and each oscillator's cents with it added.
+  double sweep = 0, sweepK = 1;
+  float sweepCents1[kBlock] = { 0 };
+  float sweepCents2[kBlock] = { 0 };
+  float sweepCentsSub[kBlock] = { 0 };
 
   // Scratch: the oscillators add into these and the level reads them.
   float bufL[kBlock] = { 0 };
@@ -126,7 +143,9 @@ struct Voice {
     osc2.init(sr);
     sub.init(sr);
     ampEnv.init(sr);
+    live.init(sr);
     note = -1;
+    id = 0;
     velocity = 1;
     age = 0;
     releasing = false;
@@ -135,12 +154,16 @@ struct Voice {
 
   bool active() const { return ampEnv.active(); }
 
-  void noteOn(double n, double vel, const VoiceParams& p, unsigned int seed, double glideFrom) {
+  void noteOn(double n, double vel, const VoiceParams& p, unsigned int seed, double glideFrom, double noteId = 0) {
     note = n;
+    id = noteId;
+    live.reset();
     velocity = vel;
     releasing = false;
     targetHz = midiToHz(n);
     currentHz = glideFrom > 0 && p.glide > 0 ? glideFrom : targetHz;
+    sweep = isPlayable(p.sweep) ? p.sweep : 0;
+    sweepK = sweepFactor(p.sweepTime, sampleRate);
 
     osc1.phaseRand = p.osc1PhaseRand;
     osc2.phaseRand = p.osc2PhaseRand;
@@ -171,8 +194,10 @@ struct Voice {
   }
 
   /** A slide into `n`: the pitch glides there over Glide, the envelope carries on (see Sig#slide). */
-  void slideTo(double n) {
+  void slideTo(double n, double noteId = 0) {
     note = n;
+    id = noteId;
+    live.reset();
     targetHz = midiToHz(n);
     if (releasing) {
       releasing = false;
@@ -189,6 +214,7 @@ struct Voice {
   void kill() {
     ampEnv.reset();
     note = -1;
+    id = 0;
     releasing = false;
     holds = 0;
   }
@@ -242,12 +268,17 @@ struct Voice {
     } else {
       currentHz = targetHz;
     }
-    const double baseHz = p.bend ? currentHz * std::pow(2.0, p.bend / 12.0) : currentHz;
+    // A held note's moved pitch, read once a call as the glide is.
+    const double livePitch = live.value;
+    live.skip(count);
+    const double hz = livePitch != 0 ? currentHz * std::pow(2.0, livePitch / 12) : currentHz;
+    // A still bend moves the note; a moving one rides each oscillator's cents, per sample.
+    const double baseHz = !p.bendMoving && p.bend ? hz * std::pow(2.0, p.bend / 12.0) : hz;
 
     // Character: every copy's offset for this call, as a ratio on its frequency.
     const bool on = character->on;
     if (on) {
-      cv.skip(count, 69 + 12 * std::log2(currentHz / 440) + p.bend);
+      cv.skip(count, 69 + 12 * std::log2(currentHz / 440) + livePitch + sweep + p.bend);
       for (int v = 0; v < kMaxUnison; ++v) {
         osc1.characterRatios[v] = std::pow(2.0, cv.cents[v] / 1200);
         osc2.characterRatios[v] = std::pow(2.0, cv.cents[kCharacterOsc2 + v] / 1200);
@@ -277,6 +308,27 @@ struct Voice {
     sub.levelA = arr(ids::sub_level);
     sub.positionA = nullptr;
     sub.centsA = nullptr;
+    if (p.bendMoving) {
+      osc1.centsA = p.bendCents1;
+      osc2.centsA = p.bendCents2;
+      sub.centsA = p.bendCentsSub;
+    }
+    // A sweep under way rides each oscillator's cents, per sample (voice.mjs's _sweepBlock).
+    if (sweep != 0) {
+      const float* a1 = osc1.centsA; const double c1 = osc1.cents;
+      const float* a2 = osc2.centsA; const double c2 = osc2.cents;
+      const float* aSub = sub.centsA;
+      for (int i = 0; i < count; ++i) {
+        const double cents = sweep * 100;
+        sweepCents1[i] = static_cast<float>((a1 ? static_cast<double>(a1[i]) : c1) + cents);
+        sweepCents2[i] = static_cast<float>((a2 ? static_cast<double>(a2[i]) : c2) + cents);
+        sweepCentsSub[i] = static_cast<float>((aSub ? static_cast<double>(aSub[i]) : 0.0) + cents);
+        sweep = sweepNext(sweep, sweepK);
+      }
+      osc1.centsA = sweepCents1;
+      osc2.centsA = sweepCents2;
+      sub.centsA = sweepCentsSub;
+    }
 
     const CrossMod cross1 = crossModOf(p.osc1WarpMode);
     const CrossMod cross2 = crossModOf(p.osc2WarpMode);
@@ -339,7 +391,9 @@ struct Device : Base {
   unsigned claimSerial = 0;
   long long clock = 0;       // bumped per note, so "oldest" has a meaning
   unsigned int seed = 1;
-  struct Event { int kind; double note; double velocity; bool slide; };
+  struct Event { int kind; double note; double velocity; bool slide; double id; };
+  /** The track's bend per sample while it moves (pd_bend_buffer), null while it holds still. */
+  const float* bendBuf = nullptr;
   Event events[64];
   int eventCount = 0;
 
@@ -384,11 +438,30 @@ struct Device : Base {
   }
 
   void pd_note_on(float note, float velocity) {
-    if (eventCount < 64) events[eventCount++] = { 1, note, velocity, false };
+    if (eventCount < 64) events[eventCount++] = { 1, note, velocity, false, 0 };
   }
 
   void pd_note_slide(float note, float velocity) {
-    if (eventCount < 64) events[eventCount++] = { 1, note, velocity, true };
+    if (eventCount < 64) events[eventCount++] = { 1, note, velocity, true, 0 };
+  }
+
+  /**
+   * A note with an id, its off and a pitch it moves to (wavetable.mjs's queueNoteOn with one,
+   * queueNoteOff, queueNotePitch). The host cuts the render where each lands, so the offset is
+   * always the start of the coming call.
+   */
+  void pd_note_id_on_at(float note, float velocity, int slide, float id, int offset) {
+    (void)offset;
+    if (eventCount < 64) events[eventCount++] = { 1, note, velocity, slide != 0, id };
+  }
+  void pd_note_id_off_at(float note, float id, int offset) {
+    (void)offset;
+    if (note < 0) { pd_note_off(note); return; }
+    if (eventCount < 64) events[eventCount++] = { 0, note, 0, false, id };
+  }
+  void pd_note_pitch_at(float id, float pitch, int offset) {
+    (void)offset;
+    if (eventCount < 64) events[eventCount++] = { 2, pitch, 0, false, id };
   }
 
   void pd_note_off(float note) {
@@ -400,10 +473,26 @@ struct Device : Base {
       }
       return;
     }
-    if (eventCount < 64) events[eventCount++] = { 0, note, 0, false };
+    if (eventCount < 64) events[eventCount++] = { 0, note, 0, false, 0 };
   }
 
   void pd_bend(float semitones) { params.bend = isPlayable(semitones) ? semitones : 0.0; }
+  void pd_bend_buffer(const float* values) { bendBuf = values; }
+
+  /** A moving bend added to each oscillator's cents, per sample (wavetable.mjs's _bendBlock). */
+  void bendBlock(int count) {
+    VoiceParams& v = params;
+    const double c1 = v.osc1Cents;
+    const double c2 = v.osc2Cents;
+    const float* c1A = isMoving(ids::osc1_cents) ? pb[ids::osc1_cents] : nullptr;
+    const float* c2A = isMoving(ids::osc2_cents) ? pb[ids::osc2_cents] : nullptr;
+    for (int i = 0; i < count; ++i) {
+      const double cents = static_cast<double>(bendBuf[i]) * 100;
+      v.bendCents1[i] = static_cast<float>((c1A ? static_cast<double>(c1A[i]) : c1) + cents);
+      v.bendCents2[i] = static_cast<float>((c2A ? static_cast<double>(c2A[i]) : c2) + cents);
+      v.bendCentsSub[i] = static_cast<float>(cents);
+    }
+  }
 
   /** The table an index names; a slot nothing has been loaded into plays the first table. */
   const Table* tableFor(int index) {
@@ -529,6 +618,8 @@ struct Device : Base {
     v.envScale = p[ids::env_scale];
 
     v.glide = p[ids::glide];
+    v.sweep = p[ids::sweep];
+    v.sweepTime = p[ids::sweeptime];
     v.glideMode = static_cast<int>(jsRound(p[ids::glide_mode]));
     v.level = p[ids::level];
     // As many as asked for: past the room there is, room is asked for and the voices made so far
@@ -546,13 +637,13 @@ struct Device : Base {
    * Stealing the oldest RELEASING voice before any held one is what keeps a held chord intact
    * while a fast part runs over the top of it.
    */
-  Voice* allocate(double note) {
+  Voice* allocate(double note, double id = 0) {
     Voice* free = nullptr;
     Voice* oldestReleasing = nullptr;
     Voice* oldest = nullptr;
     for (int i = 0; i < voiceCount; ++i) {
       Voice& v = voices[i];
-      if (v.active() && v.note == note && !v.releasing) return &v;
+      if (id == 0 && v.active() && v.note == note && v.id == 0 && !v.releasing) return &v;
       if (!v.active()) { if (!free) free = &v; continue; }
       if (v.releasing && (!oldestReleasing || v.age < oldestReleasing->age)) oldestReleasing = &v;
       if (!oldest || v.age < oldest->age) oldest = &v;
@@ -573,29 +664,34 @@ struct Device : Base {
     return last;
   }
 
-  void startNote(double note, double velocity, bool slide = false) {
+  void startNote(double note, double velocity, bool slide = false, double id = 0) {
     Voice* carried = slide ? slideVoice() : nullptr;
     if (carried) {
-      carried->slideTo(note);
+      carried->slideTo(note, id);
       carried->holds = 1;
       carried->age = clock++;
       return;
     }
-    Voice* voice = allocate(note);
+    Voice* voice = allocate(note, id);
     // Glide slides from whatever this voice was last playing, which is how a monophonic lead
     // with one voice glides between its notes.
     const double from = voice->active() && voice->note >= 0 ? midiToHz(voice->note) : -1;
-    play(voice, note, velocity, from);
+    play(voice, note, velocity, from, id);
   }
 
   /** Starts `note` on `voice`, counting it as one more hold when the voice already held it. */
-  void play(Voice* voice, double note, double velocity, double from) {
-    const int holds = voice->active() && voice->note == note && !voice->releasing ? voice->holds + 1 : 1;
+  void play(Voice* voice, double note, double velocity, double from, double id = 0) {
+    const int holds = id == 0 && voice->active() && voice->note == note && voice->id == 0 && !voice->releasing ? voice->holds + 1 : 1;
     voice->setTables(tableFor(params.osc1Table), tableFor(params.osc2Table), &subTable());
     voice->age = clock++;
     seed = static_cast<unsigned int>(seed * 1664525u + 1013904223u);
-    voice->noteOn(note, velocity, params, seed, from);
+    voice->noteOn(note, velocity, params, seed, from, id);
     voice->holds = holds;
+  }
+
+  /** Moves the held note `id` to `pitch` (wavetable.mjs's movePitch). */
+  void movePitch(double id, double pitch) {
+    for (auto& v : voices) if (v.active() && v.id == id) v.live.aim(pitch - v.note);
   }
 
   /**
@@ -610,14 +706,14 @@ struct Device : Base {
     bool anySlide = false;
     for (int i = from; i < to; ++i) if (events[i].slide) { anySlide = true; break; }
     if (anySlide) {
-      for (int i = from; i < to; ++i) if (events[i].slide) startNote(events[i].note, events[i].velocity, true);
+      for (int i = from; i < to; ++i) if (events[i].slide) startNote(events[i].note, events[i].velocity, true, events[i].id);
       int kept = from;
       for (int i = from; i < to; ++i) if (!events[i].slide) events[kept++] = events[i];
       to = kept;
       if (to == from) return;
     }
     if (params.glideMode < 1) {
-      for (int i = from; i < to; ++i) startNote(events[i].note, events[i].velocity);
+      for (int i = from; i < to; ++i) startNote(events[i].note, events[i].velocity, false, events[i].id);
       return;
     }
     const int limit = voiceCount;
@@ -628,13 +724,14 @@ struct Device : Base {
     int laterCount = 0;
     for (int i = from; i < to; ++i) {
       Voice* own = nullptr;
-      for (int k = 0; k < limit && !own; ++k) {
+      // A note with an id never takes a voice for its pitch: it is dealt with the rest.
+      for (int k = 0; k < limit && !own && events[i].id == 0; ++k) {
         Voice& v = voices[k];
-        if (v.note == events[i].note && v.claimMark != mark) own = &v;  // held, releasing or just quiet
+        if (v.note == events[i].note && v.id == 0 && v.claimMark != mark) own = &v;  // held, releasing or just quiet
       }
       if (!own) { later[laterCount++] = i; continue; }
       own->claimMark = mark;
-      play(own, events[i].note, events[i].velocity, -1);
+      play(own, events[i].note, events[i].velocity, -1, 0);
     }
     for (int j = 0; j < laterCount; ++j) {
       const Event& e = events[later[j]];
@@ -651,18 +748,19 @@ struct Device : Base {
         if (d < best) { best = d; source = &v; sourceIndex = k; }
       }
       const bool reuse = source && sourceIndex < limit && !(source->active() && !source->releasing);
-      Voice* voice = reuse ? source : allocate(e.note);
+      Voice* voice = reuse ? source : allocate(e.note, e.id);
       const double glideFrom = source ? midiToHz(source->note)
                                       : (voice->active() && voice->note >= 0 ? midiToHz(voice->note) : -1);
       if (source) source->claimMark = mark;
       voice->claimMark = mark;
-      play(voice, e.note, e.velocity, glideFrom);
+      play(voice, e.note, e.velocity, glideFrom, e.id);
     }
   }
 
-  void stopNote(double note) {
+  /** Ends `note`, or with an id the voice that note took and no other. */
+  void stopNote(double note, double id = 0) {
     for (auto& v : voices) {
-      if (!(v.active() && v.note == note && !v.releasing)) continue;
+      if (!(v.active() && !v.releasing && (id != 0 ? v.id == id : v.note == note && v.id == 0))) continue;
       if (--v.holds > 0) continue;  // an earlier note on this pitch ending: a later one still holds it
       v.holds = 0;
       v.noteOff();
@@ -680,8 +778,11 @@ struct Device : Base {
       if (v.osc1.table != t1) v.osc1.setTable(t1);
       if (v.osc2.table != t2) v.osc2.setTable(t2);
     }
+    params.bendMoving = bendBuf != nullptr;
+    if (bendBuf) bendBlock(frames);
     for (int i = 0; i < eventCount;) {
-      if (events[i].kind != 1) { stopNote(events[i].note); ++i; continue; }
+      if (events[i].kind == 2) { movePitch(events[i].id, events[i].note); ++i; continue; }
+      if (events[i].kind != 1) { stopNote(events[i].note, events[i].id); ++i; continue; }
       // A run of note-ons in one block is one set (a chord), started together.
       int end = i + 1;
       while (end < eventCount && events[end].kind == 1) ++end;

@@ -124,6 +124,10 @@ export const WAVETABLE = defineDevice({
     { id: 'env.scale', name: 'Env Scale', min: 0.05, max: 20, default: 1, curve: 'exp', unit: 'x', rate: 'k', group: 'Amp Env', amp: 'scale',
       description: 'Multiplies every envelope time at once.' },
 
+    { id: 'sweep', name: 'Sweep', min: -48, max: 48, default: 0, unit: 'st', group: 'Voice',
+      description: 'How far from its pitch each note starts, in semitones: above it, or below it under zero. It glides there over Sweep time.' },
+    { id: 'sweeptime', name: 'Sweep time', min: 0.001, max: 2, default: 0.05, unit: 's', curve: 'pow', curveExp: 3, group: 'Voice',
+      description: 'How long a note takes to sweep onto its pitch.' },
     { id: 'glide', name: 'Glide', min: 0, max: 5, default: 0, unit: 's', curve: 'pow', curveExp: 3, group: 'Voice' },
     { id: 'glide.mode', name: 'Glide Mode', default: 0, options: ['legato', 'always'], rate: 'k', group: 'Voice',
       description: 'Legato slides only when a note takes over a voice that is still sounding. Always slides every note in from the nearest pitch last played, so a chord change moves each changed note to its new one.' },
@@ -227,7 +231,7 @@ export const PARAM_FIELDS = Object.freeze({
   'ampenv.release': 'ampRelease',
 
   'env.acurve': 'envAttackCurve', 'env.dcurve': 'envDecayCurve', 'env.rcurve': 'envReleaseCurve', 'env.scale': 'envScale',
-  'glide': 'glide', 'glide.mode': 'glideMode', 'level': 'level',
+  'glide': 'glide', 'glide.mode': 'glideMode', 'level': 'level', 'sweep': 'sweep', 'sweeptime': 'sweepTime',
 });
 
 /** The sub oscillator's own two-frame table: a sine and a square, band-limited like any other. */
@@ -354,12 +358,26 @@ export class WavetableSynth {
    * or late by up to a block and the groove walks. The engine converts an absolute time into an
    * offset; the synth splits its block wherever one falls.
    */
-  queueNoteOn(note, velocity, offset = 0, slide = false) {
-    this.events.push({ at: Math.max(0, offset | 0), kind: 1, note, velocity, slide });
+  queueNoteOn(note, velocity, offset = 0, slide = false, id = 0) {
+    this.events.push({ at: Math.max(0, offset | 0), kind: 1, note, velocity, slide, id });
   }
 
-  queueNoteOff(note, offset = 0) {
-    this.events.push({ at: Math.max(0, offset | 0), kind: 0, note, velocity: 0 });
+  queueNoteOff(note, offset = 0, id = 0) {
+    this.events.push({ at: Math.max(0, offset | 0), kind: 0, note, velocity: 0, slide: false, id });
+  }
+
+  /**
+   * The held note `id` moves to `pitch`, without starting again (see dsp/livepitch.mjs). A note
+   * with an id (queueNoteOn's last argument, not 0) takes a voice of its own whatever its pitch
+   * and is ended by its own off.
+   */
+  queueNotePitch(id, pitch, offset = 0) {
+    this.events.push({ at: Math.max(0, offset | 0), kind: 2, note: pitch, velocity: 0, slide: false, id });
+  }
+
+  /** Moves the held note `id` to `pitch`, from wherever its voice has got to. */
+  movePitch(id, pitch) {
+    for (const v of this.voices) if (v.active && v.id === id) v.live.aim(pitch - v.note);
   }
 
   /**
@@ -417,16 +435,16 @@ export class WavetableSynth {
    * sounding voice.
    *
    * Stealing the oldest RELEASING voice before any held one is what keeps a held chord intact
-   * while a fast part runs over the top of it.
+   * while a fast part runs over the top of it. A note with an id never shares a voice.
    */
-  allocate(note) {
+  allocate(note, id = 0) {
     let free = null;
     let oldestReleasing = null;
     let oldest = null;
     const limit = this.voiceCount;
     for (let i = 0; i < limit; i++) {
       const v = this.voices[i];
-      if (v.active && v.note === note && !v.releasing) return v;
+      if (id === 0 && v.active && v.note === note && v.id === 0 && !v.releasing) return v;
       if (!v.active) { if (!free) free = v; continue; }
       if (v.releasing) { if (!oldestReleasing || v.age < oldestReleasing.age) oldestReleasing = v; }
       if (!oldest || v.age < oldest.age) oldest = v;
@@ -444,27 +462,27 @@ export class WavetableSynth {
     return last;
   }
 
-  startNote(note, velocity, slide = false) {
+  startNote(note, velocity, slide = false, id = 0) {
     const carried = slide ? this._slideVoice() : null;
     if (carried) {
-      carried.slideTo(note);
+      carried.slideTo(note, id);
       carried.holds = 1;
       carried.age = this.clock++;
       return;
     }
-    const voice = this.allocate(note);
+    const voice = this.allocate(note, id);
     // Glide slides from whatever this voice was last playing, which is how a monophonic lead
     // with one voice glides between its notes.
     const from = voice.active && voice.note >= 0 ? midiToHz(voice.note) : null;
-    this._play(voice, note, velocity, from);
+    this._play(voice, note, velocity, from, id);
   }
 
   /** Starts `note` on `voice`, counting it as one more hold when the voice already held it. */
-  _play(voice, note, velocity, from) {
-    const holds = voice.active && voice.note === note && !voice.releasing ? voice.holds + 1 : 1;
+  _play(voice, note, velocity, from, id = 0) {
+    const holds = id === 0 && voice.active && voice.note === note && voice.id === 0 && !voice.releasing ? voice.holds + 1 : 1;
     voice.setTables(this.tableFor(this.params.osc1Table), this.tableFor(this.params.osc2Table), this.subTable);
     voice.age = this.clock++;
-    voice.noteOn(note, velocity, this.params, (this.seed = (this.seed * 1664525 + 1013904223) >>> 0), from);
+    voice.noteOn(note, velocity, this.params, (this.seed = (this.seed * 1664525 + 1013904223) >>> 0), from, id);
     voice.holds = holds;
   }
 
@@ -476,12 +494,12 @@ export class WavetableSynth {
   startNotes(ons) {
     // A slide carries the voice that sounded last on, whatever the glide mode.
     if (ons.some((e) => e.slide)) {
-      for (const e of ons) if (e.slide) this.startNote(e.note, e.velocity, true);
+      for (const e of ons) if (e.slide) this.startNote(e.note, e.velocity, true, e.id);
       ons = ons.filter((e) => !e.slide);
       if (!ons.length) return;
     }
     if (this.params.glideMode < 0.5) {
-      for (const e of ons) this.startNote(e.note, e.velocity);
+      for (const e of ons) this.startNote(e.note, e.velocity, false, e.id);
       return;
     }
     const limit = this.voiceCount;
@@ -490,13 +508,14 @@ export class WavetableSynth {
     const later = [];
     for (const e of ons) {
       let own = null;
-      for (let i = 0; i < limit && !own; i++) {
+      // A note with an id never takes a voice for its pitch: it is dealt with the rest.
+      for (let i = 0; i < limit && !own && !e.id; i++) {
         const v = this.voices[i];
-        if (v.note === e.note && !claimed.includes(v)) own = v; // held, releasing or just quiet
+        if (v.note === e.note && v.id === 0 && !claimed.includes(v)) own = v; // held, releasing or just quiet
       }
       if (!own) { later.push(e); continue; }
       claimed.push(own);
-      this._play(own, e.note, e.velocity, null);
+      this._play(own, e.note, e.velocity, null, 0);
     }
     for (const e of later) {
       let source = null;
@@ -508,17 +527,18 @@ export class WavetableSynth {
       }
       const index = source ? this.voices.indexOf(source) : -1;
       const reuse = source && index < limit && !(source.active && !source.releasing);
-      const voice = reuse ? source : this.allocate(e.note);
+      const voice = reuse ? source : this.allocate(e.note, e.id);
       const from = source ? midiToHz(source.note) : (voice.active && voice.note >= 0 ? midiToHz(voice.note) : null);
       if (source) claimed.push(source);
       claimed.push(voice);
-      this._play(voice, e.note, e.velocity, from);
+      this._play(voice, e.note, e.velocity, from, e.id);
     }
   }
 
-  stopNote(note) {
+  /** Ends `note`, or with an id the voice that note took and no other. */
+  stopNote(note, id = 0) {
     for (const v of this.voices) {
-      if (!(v.active && v.note === note && !v.releasing)) continue;
+      if (!(v.active && !v.releasing && (id !== 0 ? v.id === id : v.note === note && v.id === 0))) continue;
       if (--v.holds > 0) continue; // an earlier note on this pitch ending: a later one still holds it
       v.holds = 0;
       v.noteOff();
@@ -552,7 +572,8 @@ export class WavetableSynth {
     while (at < count) {
       while (next < events.length && events[next].at <= at) {
         const e = events[next++];
-        if (e.kind !== 1) { this.stopNote(e.note); continue; }
+        if (e.kind === 2) { this.movePitch(e.id, e.note); continue; }
+        if (e.kind !== 1) { this.stopNote(e.note, e.id); continue; }
         // A run of note-ons at one instant is one set (a chord), started together.
         const ons = [e];
         while (next < events.length && events[next].at <= at && events[next].kind === 1) ons.push(events[next++]);

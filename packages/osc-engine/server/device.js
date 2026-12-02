@@ -50,6 +50,11 @@ class DeviceMidiProxy {
   /** A note marked to slide (pattern-core's Sig#slide): /noteOn's third number. */
   noteSlide(chan, note, veloc = 64) { this.owner.sendMsg('/noteOn', f32(note), f32(veloc / 127), f32(1)); }
   noteOff(chan, note) { this.owner.sendMsg('/noteOff', f32(note)); }
+  // A note with an id (a note whose pitch may move while it is held): /noteOn's fourth number,
+  // /noteOff's second, and /notePitch to move it - poptart.scd's PoptartDeviceMIDIProxy.
+  noteIdOn(note, veloc, slide, id) { this.owner.sendMsg('/noteOn', f32(note), f32(veloc / 127), f32(slide ? 1 : 0), f32(id)); }
+  noteIdOff(note, id) { this.owner.sendMsg('/noteOff', f32(note), f32(id)); }
+  notePitch(id, pitch) { this.owner.sendMsg('/notePitch', f32(id), f32(pitch)); }
   noteOffMsg(chan, note) { return this.owner.msgFor('/noteOff', f32(note)); }
   allNotesOff() { this.owner.sendMsg('/allNotesOff'); }
   // The track's bend reaches a device as a signal on the UGen's bend input, not as a message, so

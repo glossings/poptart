@@ -6,7 +6,7 @@
 // own/pd-own.h).
 //
 // CHARACTER is own/dsp/character.h, applied as hat.mjs says: spread alone, one slot, on the
-// squares' tuning and on Decay.
+// squares' tuning and on Decay. A moving bend retunes the squares per sample, as hat.mjs's does.
 
 #include "own/pd-own.h"
 #include "own/dsp/filters.h"
@@ -293,6 +293,8 @@ struct Device : Base {
   unsigned int seed = 1;
   double note = kRootNote;
   double bend = 0;
+  /** The bend per sample while it moves (pd_bend_buffer), null while it holds still. */
+  const float* bendBuf = nullptr;
   struct Event { double note; double velocity; };
   Event events[64];
   int eventCount = 0;
@@ -309,6 +311,7 @@ struct Device : Base {
     seed = 1;
     note = kRootNote;
     bend = 0;
+    bendBuf = nullptr;
     eventCount = 0;
   }
 
@@ -330,6 +333,7 @@ struct Device : Base {
   }
 
   void pd_bend(float semitones) { bend = isPlayable(semitones) ? semitones : 0.0; }
+  void pd_bend_buffer(const float* values) { bendBuf = values; }
 
   void startNote(double n, double velocity) {
     Voice* voice = nullptr;
@@ -361,7 +365,8 @@ struct Device : Base {
     Voice& b = voices[1];
     for (int i = 0; i < frames; ++i) {
       if (!a.active && !b.active) break;
-      const double ratio = std::pow(2.0, (note + bend + tune - kRootNote) / 12);
+      const double bent = bendBuf ? static_cast<double>(bendBuf[i]) : bend;
+      const double ratio = std::pow(2.0, (note + bent + tune - kRootNote) / 12);
       const int src = static_cast<int>(clamp(jsRound(ctl(ids::source, i)), 0.0, kSources - 1.0));
       const double noise = clamp(ctl(ids::noise, i), 0.0, 1.0);
       const double lf = clamp(ctl(ids::lofi, i), 0.0, 1.0);

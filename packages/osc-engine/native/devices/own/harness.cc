@@ -11,6 +11,7 @@
 //   harness <device> <sampleRate> <frames> <blockSize> [bpm] [-k 0|1] [-n frame:note:vel ...]
 //            [-S control:slot:rate:channels:frameLength:file ...] [-H control:slot:file ...]
 //            [-A control:file ...] [-R file] [-r frame:0|1 ...] [-C seed:drift:spread:tracking]
+//            [-p frame:id:pitch ...] [-B file]
 //
 // stdin, little-endian: the parameter values in REAL UNITS (the position-to-value conversion is
 // pd_denormalize's job and is tested separately), then the input as interleaved stereo floats.
@@ -19,7 +20,11 @@
 // `-n frame:note:velocity[:slide]` for an instrument (slide 1 = a note marked to slide, as
 // /noteOn's third number says), and land ON THEIR FRAME: the run is cut there and
 // the note made between the two pieces, as PoptartDevice cuts its render at a note's offset into
-// the block. `-k 0` says that nothing is routed into the slot's key input (the default for a
+// the block. A fifth number on a note is its id (PdAny::noteIdOnAt), and `-p frame:id:pitch`
+// moves the held note with that id to a new pitch at a frame (PdAny::notePitchAt). `-B file` is
+// the track's bend, one value a frame in semitones (raw 32-bit floats), handed over as
+// PoptartDevice hands it: the value at the start of each piece, and for a device that reads it per
+// sample the piece's values whole while they move (PdAny::bendBuffer). `-k 0` says that nothing is routed into the slot's key input (the default for a
 // sidechained device is that something is).
 //
 // `-S` is a FILE for a device that plays one - a granulator's sample, a convolver's impulse
@@ -56,6 +61,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -70,7 +76,8 @@
 
 namespace {
 
-struct Note { int frame; float note; float velocity; bool slide; };
+/** A note edge (kind 0, on or off by its velocity) or a held note's new pitch (kind 3). */
+struct Note { int frame; float note; float velocity; bool slide; float id; int kind; };
 struct Loaded {
   int param; int slot; double rate; int channels; int frameLength;
   std::vector<float> frames; std::vector<float> mono;
@@ -125,7 +132,18 @@ int main(int argc, char** argv) {
   int workDelay = 0;
   std::vector<Change> changes;
   std::vector<Timed> timed;
+  std::vector<float> bendValues;
   for (int i = 5; i < argc; ++i) {
+    if (std::strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
+      int frame = 0;
+      float id = 0, pitch = 60;
+      if (std::sscanf(argv[++i], "%d:%f:%f", &frame, &id, &pitch) == 3) notes.push_back({ frame, pitch, 0.f, false, id, 3 });
+      continue;
+    }
+    if (std::strcmp(argv[i], "-B") == 0 && i + 1 < argc) {
+      bendValues = readFloats(argv[++i]);
+      continue;
+    }
     if (std::strcmp(argv[i], "-W") == 0 && i + 1 < argc) {
       workDelay = std::atoi(argv[++i]);
       continue;
@@ -215,9 +233,34 @@ int main(int argc, char** argv) {
     int frame = 0;
     float note = 60, velocity = 1;
     int slide = 0;
-    std::sscanf(argv[++i], "%d:%f:%f:%d", &frame, &note, &velocity, &slide);
-    notes.push_back({ frame, note, velocity, slide != 0 });
+    float id = 0;
+    std::sscanf(argv[++i], "%d:%f:%f:%d:%f", &frame, &note, &velocity, &slide, &id);
+    notes.push_back({ frame, note, velocity, slide != 0, id, 0 });
   }
+  // In time order, the order given among events on one frame.
+  std::stable_sort(notes.begin(), notes.end(), [](const Note& a, const Note& b) { return a.frame < b.frame; });
+  // One note edge to the device, as PoptartDevice's playNote hands one over: at `offset` into the
+  // piece, or between pieces at -1.
+  const auto play = [](PdAny* device, const Note& one, int offset) {
+    if (one.id != 0.f && device->takesNoteIds()) {
+      const int at = offset < 0 ? 0 : offset;
+      if (one.kind == 3) device->notePitchAt(one.id, one.note, at);
+      else if (one.velocity > 0) device->noteIdOnAt(one.note, one.velocity, one.slide, one.id, at);
+      else device->noteIdOffAt(one.note, one.id, at);
+      return;
+    }
+    if (one.kind == 3) return;
+    if (offset < 0) {
+      if (one.velocity > 0 && one.slide) device->noteSlide(one.note, one.velocity);
+      else if (one.velocity > 0) device->noteOn(one.note, one.velocity);
+      else device->noteOff(one.note);
+      return;
+    }
+    if (one.velocity > 0 && one.slide) device->noteSlideAt(one.note, one.velocity, offset);
+    else if (one.velocity > 0) device->noteOnAt(one.note, one.velocity, offset);
+    else device->noteOffAt(one.note, offset);
+  };
+  std::vector<float> bendPiece;
 
   const PdDeviceInfo* info = pd_find_device(name);
   if (!info) {
@@ -291,18 +334,12 @@ int main(int argc, char** argv) {
       // Every note in the piece, with its place in it: the device cuts its own block.
       while (nextNote < notes.size() && notes[nextNote].frame < until) {
         const Note& one = notes[nextNote++];
-        const int offset = one.frame > at ? one.frame - at : 0;
-        if (one.velocity > 0 && one.slide) device->noteSlideAt(one.note, one.velocity, offset);
-        else if (one.velocity > 0) device->noteOnAt(one.note, one.velocity, offset);
-        else device->noteOffAt(one.note, offset);
+        play(device, one, one.frame > at ? one.frame - at : 0);
       }
     } else {
       // The notes due on this frame, then a piece up to the next note or the end of the block.
       while (nextNote < notes.size() && notes[nextNote].frame <= at) {
-        const Note& one = notes[nextNote++];
-        if (one.velocity > 0 && one.slide) device->noteSlide(one.note, one.velocity);
-        else if (one.velocity > 0) device->noteOn(one.note, one.velocity);
-        else device->noteOff(one.note);
+        play(device, notes[nextNote++], -1);
       }
       if (nextNote < notes.size() && notes[nextNote].frame < until) until = notes[nextNote].frame;
     }
@@ -353,6 +390,19 @@ int main(int argc, char** argv) {
     device->running(running);
     device->character(characterSeed, characterDrift, characterSpread, characterTracking);
     device->loop(loopSec);
+    if (!bendValues.empty()) {
+      const auto bendAt = [&](int frame) {
+        return bendValues[static_cast<size_t>(frame) < bendValues.size() ? static_cast<size_t>(frame) : bendValues.size() - 1];
+      };
+      bendPiece.resize(static_cast<size_t>(n > 0 ? n : 1));
+      bool moves = false;
+      for (int i = 0; i < n; ++i) {
+        bendPiece[static_cast<size_t>(i)] = bendAt(at + i);
+        if (bendPiece[static_cast<size_t>(i)] != bendPiece[0]) moves = true;
+      }
+      device->bend(bendAt(at));
+      device->bendBuffer(moves ? bendPiece.data() : nullptr);
+    }
     for (int ch = 0; ch < inChannels; ++ch) {
       for (int i = 0; i < n; ++i) {
         devIn[ch * stride + i] = input[static_cast<size_t>(at + i) * inChannels + ch];

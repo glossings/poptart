@@ -41,6 +41,8 @@ import { SongPlayer } from './song-player.mjs';
 import { RouteGraph } from './route-graph.mjs';
 
 const keyOf = (slot, name) => `${slot}:${name}`;
+/** A note's id (see notePitch): a positive whole number, or 0 for a note without one. */
+const noteIdOf = (opts) => (Number.isInteger(opts?.id) && opts.id > 0 ? opts.id : 0);
 
 /** character()'s output keys: the finish's controls, by id. */
 const FINISH_KEYS = CHARACTER_DEVICE.params.map((p) => p.id);
@@ -824,13 +826,13 @@ export class WebAudioEngine {
    * up to a block - so the conversion happens here, once, rather than in every device.
    */
   noteOn(trackId, note, velocity, atTime, opts = undefined) {
-    this._playNote(trackId, note, velocity, atTime, opts?.slide === true);
+    this._playNote(trackId, note, velocity, atTime, opts?.slide === true, noteIdOf(opts));
     // Then onward, to every track and effect this one's notes are routed into.
     if (this.midiRoutes.size) this.midiRoutes.noteEdge(trackId, note, velocity, atTime, true);
   }
 
-  noteOff(trackId, note, atTime) {
-    this._stopNote(trackId, note, atTime);
+  noteOff(trackId, note, atTime, opts = undefined) {
+    this._stopNote(trackId, note, atTime, noteIdOf(opts));
     if (this.midiRoutes.size) this.midiRoutes.noteEdge(trackId, note, 0, atTime, false);
   }
 
@@ -841,19 +843,35 @@ export class WebAudioEngine {
    * closes when the last one ends, so a chord does not start releasing at its first note-off.
    * The note-gated lfo() shapes restart on every note.
    */
-  _playNote(trackId, note, velocity, atTime, slide = false) {
+  _playNote(trackId, note, velocity, atTime, slide = false, id = 0) {
     const source = this.tracks.get(trackId)?.source;
-    // A slide (see pattern-core's Sig#slide) goes to the synth with its note.
-    if (source?.node?.port) source.node.port.postMessage(slide ? { kind: 'noteOn', note, velocity, time: atTime, slide: true } : { kind: 'noteOn', note, velocity, time: atTime });
+    // A slide (see pattern-core's Sig#slide) goes to the synth with its note, and so does an id.
+    if (source?.node?.port) {
+      const message = { kind: 'noteOn', note, velocity, time: atTime };
+      if (slide) message.slide = true;
+      if (id) message.id = id;
+      source.node.port.postMessage(message);
+    }
     this._markSounding(trackId, 0, note, Infinity);
     this._gateOn(trackId, velocity, atTime);
   }
 
-  _stopNote(trackId, note, atTime) {
+  _stopNote(trackId, note, atTime, id = 0) {
     const source = this.tracks.get(trackId)?.source;
-    if (source?.node?.port) source.node.port.postMessage({ kind: 'noteOff', note, time: atTime });
+    if (source?.node?.port) source.node.port.postMessage(id ? { kind: 'noteOff', note, time: atTime, id } : { kind: 'noteOff', note, time: atTime });
     this._markSounding(trackId, 0, note, atTime);
     this._gateOff(trackId, atTime);
+  }
+
+  /**
+   * A held note's new pitch (pattern-core's Sig#intone with a moving amount): the note that went
+   * with id `id` glides to `pitch` at `atTime` without starting again. Only the track's own
+   * instrument hears it; one of poptart's synths moves that voice, anything else ignores it.
+   */
+  notePitch(trackId, id, pitch, atTime) {
+    if (!id || !Number.isFinite(pitch)) return;
+    const source = this.tracks.get(trackId)?.source;
+    try { source?.node?.port?.postMessage({ kind: 'notePitch', id, pitch, time: atTime }); } catch { /* no port */ }
   }
 
   // A note or a sample starting, as the track's modulators hear it: the held count goes up, the

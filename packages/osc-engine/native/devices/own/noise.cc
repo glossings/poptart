@@ -10,6 +10,7 @@
 // in whole steps of 2^-32 of a cycle so no engine rounds a phase (see kCycle).
 //
 // CHARACTER is own/dsp/character.h, applied as noise.mjs says: the clocked colors' two clocks.
+// A moving bend moves the clocks per sample, as noise.mjs's does.
 
 #include "own/pd-own.h"
 #include "own/dsp/adsr.h"
@@ -240,6 +241,9 @@ struct Params {
   double acurve = -4, dcurve = -4, rcurve = -4;
   double level = 0.5;
   double bend = 0;
+  /** The bend per sample while it moves (pd_bend_buffer), null while it holds still. */
+  const float* bendA = nullptr;
+  double bendAt(int i) const { return bendA ? static_cast<double>(bendA[i]) : bend; }
   double ring = 0, brownK = 0;
 };
 
@@ -303,24 +307,24 @@ struct Voice {
   void process(float* outL, float* outR, int count, const Params& p, const Base& c) {
     const double sr = sampleRate;
     env.setStages(p.attack, p.decay, p.sustain, p.release, p.acurve, p.dcurve, p.rcurve);
-    const bool pitchMoving = c.isMoving(ids::pitch);
+    const bool pitchMoving = c.isMoving(ids::pitch) || p.bendA;
     const bool on = character->on;
     double ca = 0;
     double cb = 0;
     if (on) {
-      cv.skip(count, note + c.ctl(ids::pitch, 0) + p.bend);
+      cv.skip(count, note + c.ctl(ids::pitch, 0) + p.bendAt(0));
       ca = cv.cents[0] / 100;
       cb = cv.cents[1] / 100;
     }
-    double clock = toGrid(std::fmin(0.5, std::fmax(0.1 / sr, midiToHz(note + c.ctl(ids::pitch, 0) + p.bend + ca) / sr)));
-    double clockB = on ? toGrid(std::fmin(0.5, std::fmax(0.1 / sr, midiToHz(note + c.ctl(ids::pitch, 0) + p.bend + cb) / sr))) : clock;
+    double clock = toGrid(std::fmin(0.5, std::fmax(0.1 / sr, midiToHz(note + c.ctl(ids::pitch, 0) + p.bendAt(0) + ca) / sr)));
+    double clockB = on ? toGrid(std::fmin(0.5, std::fmax(0.1 / sr, midiToHz(note + c.ctl(ids::pitch, 0) + p.bendAt(0) + cb) / sr))) : clock;
     const double dcR = 1 - (2 * kPi * kDcHz) / sr;
     double lastTone = -1;
     double toneK = 1;
     for (int i = 0; i < count; ++i) {
       if (pitchMoving && i > 0) {
-        clock = toGrid(std::fmin(0.5, std::fmax(0.1 / sr, midiToHz(note + c.ctl(ids::pitch, i) + p.bend + ca) / sr)));
-        clockB = on ? toGrid(std::fmin(0.5, std::fmax(0.1 / sr, midiToHz(note + c.ctl(ids::pitch, i) + p.bend + cb) / sr))) : clock;
+        clock = toGrid(std::fmin(0.5, std::fmax(0.1 / sr, midiToHz(note + c.ctl(ids::pitch, i) + p.bendAt(i) + ca) / sr)));
+        clockB = on ? toGrid(std::fmin(0.5, std::fmax(0.1 / sr, midiToHz(note + c.ctl(ids::pitch, i) + p.bendAt(i) + cb) / sr))) : clock;
       }
       const double character = std::fmin(1.0, std::fmax(0.0, c.ctl(ids::character, i)));
       const double span = std::pow(1000.0, character);
@@ -400,6 +404,7 @@ struct Device : Base {
   }
 
   void pd_bend(float semitones) { params.bend = isPlayable(semitones) ? semitones : 0.0; }
+  void pd_bend_buffer(const float* values) { params.bendA = values; }
 
   void readParams() {
     Params& v = params;
@@ -462,7 +467,7 @@ struct Device : Base {
     voice->age = clock++;
     seed = static_cast<unsigned int>(seed * 1664525u + 1013904223u);
     voice->noteOn(note, velocity, seed);
-    if (character.on) voice->cv.noteOn(note + ctl(ids::pitch, 0) + params.bend);
+    if (character.on) voice->cv.noteOn(note + ctl(ids::pitch, 0) + params.bendAt(0));
     voice->holds = holds;
   }
 

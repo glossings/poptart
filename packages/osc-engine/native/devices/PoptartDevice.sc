@@ -497,6 +497,20 @@ PoptartDeviceMIDIProxy {
         owner.sendMsg('/noteOff', note.asFloat);
     }
 
+    // A note with an id (a note whose pitch may move while it is held): /noteOn's fourth number,
+    // /noteOff's second, and /notePitch to move it. The note as written, not a MIDI key.
+    noteIdOn { |note, veloc, slide, id|
+        owner.sendMsg('/noteOn', note.asFloat, (veloc / 127).asFloat, if (slide) { 1.0 } { 0.0 }, id.asFloat);
+    }
+
+    noteIdOff { |note, id|
+        owner.sendMsg('/noteOff', note.asFloat, id.asFloat);
+    }
+
+    notePitch { |id, pitch|
+        owner.sendMsg('/notePitch', id.asFloat, pitch.asFloat);
+    }
+
     allNotesOff { |chan|
         owner.sendMsg('/allNotesOff');
     }

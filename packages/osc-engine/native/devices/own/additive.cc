@@ -10,6 +10,7 @@
 // partials on a rising edge, for every voice.
 //
 // CHARACTER is own/dsp/character.h, applied as additive.mjs says: the bank is one oscillator.
+// A moving bend rides every partial's phase step per sample, as additive.mjs's does.
 
 #include "own/pd-own.h"
 #include "own/dsp/adsr.h"
@@ -75,6 +76,11 @@ struct Params {
   double level = 0.7;
   const float* levelA = nullptr;
   double bend = 0;
+  /** While a bend moves (pd_bend_buffer): the frequency ratio it makes, per sample, else null. */
+  double bendRatio[kBlock] = { 0 };
+  const double* bendRatioA = nullptr;
+  /** The ratio where the block ends, which the partials' Nyquist fade is aimed at; 1 while still. */
+  double bendEnd = 1;
 };
 
 struct Voice {
@@ -159,14 +165,15 @@ struct Voice {
     } else {
       currentHz = targetHz;
     }
-    const double played = p.bend ? currentHz * std::pow(2.0, p.bend / 12.0) : currentHz;
+    // A still bend moves the note; a moving one rides the phase steps per sample.
+    const double played = !p.bendRatioA && p.bend ? currentHz * std::pow(2.0, p.bend / 12.0) : currentHz;
     double tune = 1;
     if (character->on) {
       cv.skip(count, 69 + 12 * std::log2(played / 440));
       tune = std::pow(2.0, cv.cents[0] / 1200);
     }
     const double hz = played * tune;
-    const double heard = hz;
+    const double heard = hz * p.bendEnd;
 
     double power = 0;
     for (int k = 0; k < kPartials; ++k) {
@@ -200,8 +207,10 @@ struct Voice {
     env.setStages(p.attack * ae, p.decay * ae, p.sustain, p.release * ae, p.acurve, p.dcurve, p.rcurve);
     const double* sine = kSine.v;
     const double vel = velocity * kVoiceGain;
+    const double* bendA = p.bendRatioA;
     for (int i = 0; i < count; ++i) {
       const int t = offset + i;
+      const double bent = bendA ? bendA[t] : 1.0;
       double sum = 0;
       for (int k = 0; k < top; ++k) {
         const double d = damp[k];
@@ -212,7 +221,7 @@ struct Voice {
         const int j = static_cast<int>(x);
         const double s = sine[j];
         sum += (s + (sine[j + 1] - s) * (x - j)) * a;
-        ph += inc[k] + incStep[k] * i;
+        ph += (inc[k] + incStep[k] * i) * bent;
         if (ph >= 1) ph -= std::floor(ph);
         phase[k] = ph;
       }
@@ -246,6 +255,8 @@ struct Device : pd_own::Device<ids::kCount, 2> {
   bool locks[kPartials];
   bool lockHeld = false;
   bool clearHeld = false;
+  /** The track's bend per sample while it moves (pd_bend_buffer), null while it holds still. */
+  const float* bendBuf = nullptr;
 
   void pd_init(double sr) {
     sampleRate = sr;
@@ -258,6 +269,7 @@ struct Device : pd_own::Device<ids::kCount, 2> {
     for (auto& v : voices) v.init(sr, &character, slot++);
     voiceCount = 8;
     clock = 0;
+    bendBuf = nullptr;
     seed = 1;
     eventCount = 0;
     for (int k = 0; k < kPartials; ++k) locks[k] = false;
@@ -290,6 +302,7 @@ struct Device : pd_own::Device<ids::kCount, 2> {
   }
 
   void pd_bend(float semitones) { params.bend = isPlayable(semitones) ? semitones : 0.0; }
+  void pd_bend_buffer(const float* values) { bendBuf = values; }
 
   bool pd_shape(int param, int slot, const float* table, int count) {
     if (param != ids::spectrum || slot < 0 || !table || count <= 0) return true;
@@ -379,6 +392,14 @@ struct Device : pd_own::Device<ids::kCount, 2> {
     q.glide = last(ids::glide, frames);
     q.level = p[ids::level];
     q.levelA = isMoving(ids::level) ? pb[ids::level] : nullptr;
+    // A moving bend as the ratio it makes, per sample (additive.mjs's setBend).
+    if (bendBuf) {
+      for (int i = 0; i < frames; ++i) q.bendRatio[i] = std::pow(2.0, static_cast<double>(bendBuf[i]) / 12);
+      q.bendRatioA = q.bendRatio;
+    } else {
+      q.bendRatioA = nullptr;
+    }
+    q.bendEnd = q.bendRatioA ? q.bendRatioA[frames - 1] : 1;
     // As many as asked for, room grown through the work round (see the Wavetable's).
     const double want = jsRound(last(ids::voices, frames));
     const int asked = want < 1 ? 1 : (want > 1e6 ? 1000000 : static_cast<int>(want));

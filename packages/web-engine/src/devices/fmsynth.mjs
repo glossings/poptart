@@ -23,6 +23,7 @@ import { defineDevice } from '../descriptor.mjs';
 import { Adsr } from '../dsp/adsr.mjs';
 import { midiToHz } from '../dsp/voice.mjs';
 import { Character, CharacterVoice, characterTrackCents } from '../dsp/character.mjs';
+import { LivePitch, sweepFactor, sweepNext } from '../dsp/livepitch.mjs';
 
 export const OPS = 8;
 /** How far the Voices knob reaches, which is no most (see the Wavetable's VOICES_KNOB). It stopped at 12 before. */
@@ -116,6 +117,10 @@ export const FMSYNTH = defineDevice({
     ...matrixParams(),
     { id: 'depth', name: 'Depth', min: 0, max: 1, default: 0.5, group: 'Voice',
       description: 'Scales the whole matrix at once: how hard everything modulates.' },
+    { id: 'sweep', name: 'Sweep', min: -48, max: 48, default: 0, unit: 'st', group: 'Voice',
+      description: 'How far from its pitch each note starts, in semitones: above it, or below it under zero. It glides there over Sweep time. A fixed operator holds its frequency.' },
+    { id: 'sweeptime', name: 'Sweep time', min: 0.001, max: 2, default: 0.05, unit: 's', curve: 'pow', curveExp: 3, group: 'Voice',
+      description: 'How long a note takes to sweep onto its pitch.' },
     { id: 'glide', name: 'Glide', min: 0, max: 5, default: 0, unit: 's', curve: 'pow', curveExp: 3, group: 'Voice' },
     { id: 'level', name: 'Level', min: 0, max: 1, default: 0.6, group: 'Voice' },
     { id: 'voices', name: 'Voices', min: 1, open: true, uiMax: FM_VOICES_KNOB, legacyMax: 12, default: 8, step: 1, rate: 'k', ui: 'number', group: 'Voice' },
@@ -219,6 +224,8 @@ class FmParams {
     this.level = new Ramped(OPS);
     this.depth = new Ramped(1, 0.5);
     this.glide = 0;
+    this.sweep = 0;       // Sweep (see dsp/livepitch.mjs)
+    this.sweepTime = 0.05;
     this.out = 0.6;
     this.outA = null;
     // The track's bend in semitones, and while it moves, the frequency ratio it makes per sample
@@ -257,22 +264,30 @@ class FmVoice {
     this.lvl = new Float64Array(OPS);
     this.inc = new Float64Array(OPS);    // each operator's phase step this block
     this.envs = Array.from({ length: OPS }, () => new Adsr(sampleRate));
+    this.live = new LivePitch(sampleRate);
+    this.id = 0; // the id the note came with (see dsp/livepitch.mjs), or 0
     this.note = -1;
     this.velocity = 1;
     this.age = 0;
     this.releasing = false;
     this.targetHz = 440;
     this.currentHz = 440;
+    this.sweep = 0;      // how far from the note the voice still is, in semitones (Sweep)
+    this.sweepK = 1;
   }
 
   get active() { return this.envs.some((e) => e.active); }
 
-  noteOn(note, velocity, p, glideFrom) {
+  noteOn(note, velocity, p, glideFrom, id = 0) {
     this.note = note;
+    this.id = id;
+    this.live.reset();
     this.velocity = velocity;
     this.releasing = false;
     this.targetHz = midiToHz(note);
     this.currentHz = glideFrom != null && p.glide > 0 ? glideFrom : this.targetHz;
+    this.sweep = Number.isFinite(p.sweep) ? p.sweep : 0;
+    this.sweepK = sweepFactor(p.sweepTime, this.sampleRate);
     this.phase.fill(0);
     this.last.fill(0);
     if (this.character.on) {
@@ -285,8 +300,10 @@ class FmVoice {
   }
 
   /** A slide into `note`: the pitch glides there over Glide, the envelopes carry on (see Sig#slide). */
-  slideTo(note) {
+  slideTo(note, id = 0) {
     this.note = note;
+    this.id = id;
+    this.live.reset();
     this.targetHz = midiToHz(note);
     if (this.releasing) {
       this.releasing = false;
@@ -308,6 +325,10 @@ class FmVoice {
     } else {
       this.currentHz = this.targetHz;
     }
+    // A held note's moved pitch (dsp/livepitch.mjs), read once a call as the glide is.
+    const live = this.live.value;
+    this.live.skip(count);
+    const hz = live !== 0 ? this.currentHz * Math.pow(2, live / 12) : this.currentHz;
     const inc = this.inc;
     // Character: each operator's offset for this call, and its envelope's tolerance. A fixed
     // operator does not follow the keyboard, so the tracking share comes back off it.
@@ -315,7 +336,7 @@ class FmVoice {
     const cv = this.cv;
     let track = 0;
     if (on) {
-      const playing = 69 + 12 * Math.log2(this.currentHz / 440) + p.bend;
+      const playing = 69 + 12 * Math.log2(this.currentHz / 440) + live + this.sweep + p.bend;
       cv.skip(count, playing);
       const amount = this.character.tracking;
       track = amount > 0 ? amount * characterTrackCents(playing) : 0;
@@ -323,7 +344,7 @@ class FmVoice {
     for (let o = 0; o < OPS; o++) {
       // A fixed operator holds its frequency; the rest follow the note, bent - by the block's
       // bend while it is still, per sample below while it moves.
-      const base = p.fixed[o] ? 100 : this.currentHz * (p.bendRatioA === null && p.bend ? Math.pow(2, p.bend / 12) : 1);
+      const base = p.fixed[o] ? 100 : hz * (p.bendRatioA === null && p.bend ? Math.pow(2, p.bend / 12) : 1);
       // Off, the arithmetic is written exactly as it was without character (see fm.cc, where the
       // compiler would otherwise be free to arrange it differently).
       if (on) {
@@ -357,7 +378,12 @@ class FmVoice {
       for (let r = 0; r < mMoving.length; r++) matrix[mMoving[r]] = p.matrix.at(mMoving[r], t);
       for (let r = 0; r < lMoving.length; r++) level[lMoving[r]] = p.level.at(lMoving[r], t);
       const depth = (dMoving ? p.depth.at(0, t) : p.depth.value[0]) * 4;
-      const bent = bendRatioA === null ? 1 : bendRatioA[t];
+      let bent = bendRatioA === null ? 1 : bendRatioA[t];
+      // A sweep under way, per sample, on the operators that follow the note.
+      if (this.sweep !== 0) {
+        bent *= Math.pow(2, this.sweep / 12);
+        this.sweep = sweepNext(this.sweep, this.sweepK);
+      }
 
       let sum = 0;
       for (let o = 0; o < OPS; o++) {
@@ -416,6 +442,8 @@ export class FmSynth {
     }
     p.depth.aim(0, last(values.depth));
     const glide = num(values.glide); if (Number.isFinite(glide)) p.glide = glide;
+    const sweep = num(values.sweep); if (Number.isFinite(sweep)) p.sweep = sweep;
+    const sweepTime = num(values.sweeptime); if (Number.isFinite(sweepTime)) p.sweepTime = sweepTime;
     const level = values.level;
     if (typeof level === 'number') { p.out = level; p.outA = null; } else if (level?.length > 1) { p.out = level[0]; p.outA = level; } else if (level?.length === 1) { p.out = level[0]; p.outA = null; }
     const voices = num(values.voices);
@@ -428,8 +456,16 @@ export class FmSynth {
   /** character()'s voice half: the engine's seed for this device, and the three amounts. */
   setCharacter(seed, drift, spread, tracking) { this.character.set(seed, drift, spread, tracking); }
 
-  queueNoteOn(note, velocity, offset = 0, slide = false) { this.events.push({ at: Math.max(0, offset | 0), kind: 1, note, velocity, slide }); }
-  queueNoteOff(note, offset = 0) { this.events.push({ at: Math.max(0, offset | 0), kind: 0, note }); }
+  /** A note edge `offset` samples into the next block. `id` (not 0) is a note that may be moved while held. */
+  queueNoteOn(note, velocity, offset = 0, slide = false, id = 0) { this.events.push({ at: Math.max(0, offset | 0), kind: 1, note, velocity, slide, id }); }
+  queueNoteOff(note, offset = 0, id = 0) { this.events.push({ at: Math.max(0, offset | 0), kind: 0, note, velocity: 0, slide: false, id }); }
+  /** The held note `id` moves to `pitch` (see dsp/livepitch.mjs). */
+  queueNotePitch(id, pitch, offset = 0) { this.events.push({ at: Math.max(0, offset | 0), kind: 2, note: pitch, velocity: 0, slide: false, id }); }
+
+  /** Moves the held note `id` to `pitch`, from wherever its voice has got to. */
+  movePitch(id, pitch) {
+    for (const v of this.voices) if (v.active && v.id === id) v.live.aim(pitch - v.note);
+  }
 
   /**
    * The track's .bend(), in semitones: a number while it is still, a block of values while
@@ -455,11 +491,12 @@ export class FmSynth {
 
   get activeVoices() { return this.voices.filter((v) => v.active).length; }
 
-  allocate(note) {
+  /** The voice already on this note, a free one, the oldest releasing one, or the oldest. A note with an id never shares. */
+  allocate(note, id = 0) {
     let free = null; let oldestReleasing = null; let oldest = null;
     for (let i = 0; i < this.voiceCount; i++) {
       const v = this.voices[i];
-      if (v.active && v.note === note && !v.releasing) return v;
+      if (id === 0 && v.active && v.note === note && v.id === 0 && !v.releasing) return v;
       if (!v.active) { if (!free) free = v; continue; }
       if (v.releasing && (!oldestReleasing || v.age < oldestReleasing.age)) oldestReleasing = v;
       if (!oldest || v.age < oldest.age) oldest = v;
@@ -477,22 +514,23 @@ export class FmSynth {
     return last;
   }
 
-  startNote(note, velocity, slide = false) {
+  startNote(note, velocity, slide = false, id = 0) {
     const carried = slide ? this._slideVoice() : null;
     if (carried) {
-      carried.slideTo(note);
+      carried.slideTo(note, id);
       carried.holds = 1;
       carried.age = this.clock++;
       return;
     }
-    const voice = this.allocate(note);
+    const voice = this.allocate(note, id);
     const from = voice.active && voice.note >= 0 ? midiToHz(voice.note) : null;
     voice.age = this.clock++;
-    voice.noteOn(note, velocity, this.params, from);
+    voice.noteOn(note, velocity, this.params, from, id);
   }
 
-  stopNote(note) {
-    for (const v of this.voices) if (v.active && v.note === note && !v.releasing) v.noteOff();
+  /** Ends `note`, or with an id the voice that note took and no other. */
+  stopNote(note, id = 0) {
+    for (const v of this.voices) if (v.active && !v.releasing && (id !== 0 ? v.id === id : v.note === note && v.id === 0)) v.noteOff();
   }
 
   process(outL, outR, count) {
@@ -506,7 +544,9 @@ export class FmSynth {
     while (at < count) {
       while (next < events.length && events[next].at <= at) {
         const e = events[next++];
-        if (e.kind === 1) this.startNote(e.note, e.velocity, e.slide); else this.stopNote(e.note);
+        if (e.kind === 1) this.startNote(e.note, e.velocity, e.slide, e.id);
+        else if (e.kind === 2) this.movePitch(e.id, e.note);
+        else this.stopNote(e.note, e.id);
       }
       const until = next < events.length ? Math.min(count, events[next].at) : count;
       const n = until - at;

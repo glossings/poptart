@@ -3819,6 +3819,59 @@ export class Sig {
   }
 
   /**
+   * Turns each note into a stack of `voices` notes spread by frequency RATIO from it: voice k (k = 0
+   * for the note itself) at 1 + k x amount times its frequency for an amount above 0 - toward the
+   * harmonic series, so `note("c2").intone(1)` is harmonics 1 to 6 - and at 1 / (1 + k x |amount|)
+   * of it below 0, the subharmonics. At 0 every voice sounds the note. A chord is stacked note by
+   * note, each its own stack, so a triad at six voices is eighteen notes. Both are patternable and
+   * read at each note's onset; `voices` is held to 1..INTONE_MOST_VOICES, and a change takes effect
+   * from the next note. A moving amount (a knob, an lfo) also moves the voices of a note already
+   * held, each gliding to its new pitch without starting again on poptart's own synths. The notes
+   * come out between the keys, which poptart's own instruments play exactly and a plugin plays at
+   * the nearest key.
+   */
+  intone(amount, voices = 6) {
+    const refusal = this._chordRefusal('intone', 'note("c2").intone(1)');
+    if (refusal) return refusal;
+    const amountSig = toSignal(amount);
+    const voicesSig = toSignal(voices);
+    const still = amountSig.constVal !== undefined;
+    const base = this.stepsForCycle;
+    const stepsForCycle = (cycle) => {
+      const out = [];
+      for (const step of base(cycle)) {
+        const root = step.value == null ? NaN : stepMidi(step.value);
+        if (!Number.isFinite(root)) {
+          out.push(step);
+          continue;
+        }
+        const pos = cycle + step.start;
+        const ev = chordArgAt(amountSig, pos);
+        const a0 = Number(ev.value);
+        const count = Number(chordArgAt(voicesSig, pos).value);
+        if (!Number.isFinite(a0) || !Number.isFinite(count)) {
+          out.push(step);
+          continue;
+        }
+        const n = Math.min(INTONE_MOST_VOICES, Math.max(1, Math.round(count)));
+        for (let k = 0; k < n; k++) {
+          const st = { ...withoutChord(step), value: root + intoneSemitones(k, a0) };
+          // A moving amount: how far this voice has moved since its onset, at any later moment.
+          if (!still && k > 0) {
+            st.livePitch = (t, cps, at) => {
+              const a = Number(amountSig.sample(t, cps, at));
+              return Number.isFinite(a) ? intoneSemitones(k, a) - intoneSemitones(k, a0) : null;
+            };
+          }
+          out.push(withLocs(st, ev.locs));
+        }
+      }
+      return out;
+    };
+    return new Sig((t, cps, pos) => sampleViaSteps(stepsForCycle, t, cps, pos), { stepsForCycle, ...this._meta() });
+  }
+
+  /**
    * Voice leading: each chord takes the inversion and octave that moves its notes least from the
    * chord before, kept near `anchor` (a note, e.g. "c4"; patternable) or, without one, near where
    * the chord was written. Voicings keep their shape - only inversions and octaves are chosen - so
@@ -5861,6 +5914,17 @@ function revoiceSteps(steps, fn) {
     });
   }
   return out.sort((a, b) => a.start - b.start);
+}
+
+// The most voices .intone() stacks on one note: past this a stack is more notes than any of
+// poptart's synths has voices for by default, many times over.
+const INTONE_MOST_VOICES = 16;
+
+// Voice k's distance from its note under .intone(amount), in semitones: the ratio 1 + k x amount
+// above it, or 1 / (1 + k x |amount|) below it.
+function intoneSemitones(k, amount) {
+  const ratio = amount >= 0 ? 1 + k * amount : 1 / (1 + k * -amount);
+  return 12 * Math.log2(ratio);
 }
 
 // A chord method's argument at one onset, `{ value, locs }` - a literal without a reading.

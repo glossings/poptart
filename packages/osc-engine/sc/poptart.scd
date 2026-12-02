@@ -4679,6 +4679,9 @@ OSCdef(\poptartNoteOn, { |msg|
     // A fifth number, nonzero, marks the note to slide (pattern-core's Sig#slide): a device of
     // ours glides into it, a plugin plays it plainly.
     var slide = (msg[5] ? 0).asFloat != 0;
+    // A sixth, nonzero, is the note's id: a note whose pitch may be moved while it is held (see
+    // the notePitch OSCdef). A device of ours tells it apart by it; a plugin plays it plainly.
+    var id = (msg[6] ? 0).asFloat;
     var track = tracks[key];
     var ctl = if (track.isKindOf(Event)) { track[\controllers][0] };
     var fire;
@@ -4686,7 +4689,11 @@ OSCdef(\poptartNoteOn, { |msg|
         fire = { |lat|
             bundleNow.(lat, {
                 if (slotLive.(track, 0)) {
-                    if (slide and: { ctl.midi.class.name == \PoptartDeviceMIDIProxy }) {
+                    case
+                    { (id > 0) and: { ctl.midi.class.name == \PoptartDeviceMIDIProxy } } {
+                        ctl.midi.noteIdOn(note, (veloc * 127).round.asInteger, slide, id)
+                    }
+                    { slide and: { ctl.midi.class.name == \PoptartDeviceMIDIProxy } } {
                         ctl.midi.noteSlide(0, noteKey.(ctl, note), (veloc * 127).round.asInteger)
                     } {
                         ctl.midi.noteOn(0, noteKey.(ctl, note), (veloc * 127).round.asInteger)
@@ -4714,13 +4721,20 @@ OSCdef(\poptartNoteOn, { |msg|
 
 OSCdef(\poptartNoteOff, { |msg|
     var key = msg[1].asSymbol, note = msg[2].asFloat, latency = msg[3].asFloat;
+    var id = (msg[4] ? 0).asFloat;   // the note's id, as its note-on had it
     var track = tracks[key];
     var ctl = if (track.isKindOf(Event)) { track[\controllers][0] };
     var fire;
     if (ctl.notNil) {
         fire = { |lat|
             bundleNow.(lat, {
-                if (slotLive.(track, 0)) { ctl.midi.noteOff(0, noteKey.(ctl, note), 0) };
+                if (slotLive.(track, 0)) {
+                    if ((id > 0) and: { ctl.midi.class.name == \PoptartDeviceMIDIProxy }) {
+                        ctl.midi.noteIdOff(note, id)
+                    } {
+                        ctl.midi.noteOff(0, noteKey.(ctl, note), 0)
+                    };
+                };
                 if (track[\held] == 0) { track[\envs].do { |e| e[\synth].set(\gate, 0) } };
             });
         };
@@ -4730,6 +4744,21 @@ OSCdef(\poptartNoteOff, { |msg|
         if (waitForLoad.(key, 0, Main.elapsedTime + latency, fire).not) { fire.(latency) };
     };
 }, '/poptart/noteOff');
+
+// A held note's new pitch (pattern-core's Sig#intone with a moving amount): the note that went
+// with `id` glides there without starting again. Only one of our own devices can move one voice
+// of a chord; a plugin hears nothing. In the same timestamped way as the notes, behind a program
+// load as they are.
+OSCdef(\poptartNotePitch, { |msg|
+    var key = msg[1].asSymbol, id = msg[2].asFloat, pitch = msg[3].asFloat, latency = msg[4].asFloat;
+    var track = tracks[key];
+    var ctl = if (track.isKindOf(Event)) { track[\controllers][0] };
+    var fire;
+    if (ctl.notNil and: { id > 0 } and: { ctl.midi.class.name == \PoptartDeviceMIDIProxy }) {
+        fire = { |lat| bundleNow.(lat, { if (slotLive.(track, 0)) { ctl.midi.notePitch(id, pitch) } }) };
+        if (waitForLoad.(key, 0, Main.elapsedTime + latency, fire).not) { fire.(latency) };
+    };
+}, '/poptart/notePitch');
 }.value;
 
 // --- hush: release everything a track is sounding, now ---

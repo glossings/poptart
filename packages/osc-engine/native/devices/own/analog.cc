@@ -7,7 +7,8 @@
 // the parity test holds the two together. The continuous controls are read per sample (see
 // own/pd-own.h); the switches and the envelopes once a call, where it ends.
 //
-// CHARACTER is own/dsp/character.h, applied as analog.mjs says.
+// CHARACTER is own/dsp/character.h, applied as analog.mjs says. FM, Sweep, a note's id and a held
+// voice's moving pitch (own/dsp/livepitch.h) are as analog.mjs says too.
 //
 // THE FILTER is a circuit model from own/dsp/analog.h, the same ones the Filter device's analog
 // modes run, one per voice, with its own saturation and oversampling.
@@ -18,6 +19,7 @@
 #include "own/dsp/analog.h"
 #include "own/dsp/filters.h"
 #include "own/dsp/character.h"
+#include "own/dsp/livepitch.h"
 #include "pd-own-ids.h"
 
 #include <cmath>
@@ -118,10 +120,14 @@ struct Shared {
   int shape1 = 0, shape2 = 0, type = 0;
   bool sync = false;
   double glideK = 1, driftK = 0;
+  double sweep = 0, sweepTime = 0.05;
   int driftStep = 1;
   double attack = 0.005, decay = 0.1, sustain = 0.8, release = 0.15, acurve = -4, dcurve = -4, rcurve = -4;
   double fattack = 0.002, fdecay = 0.3, fsustain = 0.3, frelease = 0.2, facurve = -4, fdcurve = -4, frcurve = -4;
   double bend = 0;
+  /** The bend per sample while it moves (pd_bend_buffer), null while it holds still. */
+  const float* bendBuf = nullptr;
+  double bendAt(int j) const { return bendBuf ? static_cast<double>(bendBuf[j]) : bend; }
 };
 
 using Base = pd_own::Device<ids::kCount, 2>;
@@ -134,11 +140,15 @@ struct Voice {
   Adsr filterEnv;
   AnalogRandom random;
   AnalogRandom noise;
+  LivePitch live;
   double note = -1;
+  double id = 0;
   double velocity = 1;
   long long age = 0;
   bool releasing = false;
   int holds = 0;
+  double fmIn = 0;
+  double sweep = 0, sweepK = 1;
   double target = 60;
   double pitch = 60;
   double phase1 = 0, phase2 = 0, sub = 1;
@@ -155,7 +165,9 @@ struct Voice {
     filter.init(sr);
     ampEnv.init(sr);
     filterEnv.init(sr);
-    note = -1; velocity = 1; age = 0; releasing = false; holds = 0;
+    live.init(sr);
+    note = -1; id = 0; velocity = 1; age = 0; releasing = false; holds = 0; fmIn = 0;
+    sweep = 0; sweepK = 1;
     target = 60; pitch = 60;
     phase1 = 0; phase2 = 0; sub = 1;
     drift1 = drift2 = drift1To = drift2To = 0;
@@ -165,11 +177,12 @@ struct Voice {
   bool active() const { return ampEnv.active(); }
 
   /** Starts a note, sliding from `glideFrom` (a note) when it is not negative infinity. */
-  void noteOn(double n, double vel, unsigned int seed, bool glides, double glideFrom) {
+  void noteOn(double n, double vel, unsigned int seed, bool glides, double glideFrom, double noteId = 0) {
     const bool wasIdle = !ampEnv.active();
     if (wasIdle) {
       line.reset();
       filter.reset();
+      fmIn = 0;
       random.seed(seed);
       noise.seed(seed ^ 0x9e3779b9u);
       phase1 = (random.white() + 1) * 0.5;
@@ -190,6 +203,8 @@ struct Voice {
       }
     }
     note = n;
+    id = noteId;
+    live.reset();
     velocity = vel;
     releasing = false;
     target = n;
@@ -198,14 +213,22 @@ struct Voice {
     filterEnv.gateOn(true);
   }
 
-  void slide(double n) {
+  /** Starts the note `amount` semitones off, gliding onto it over `seconds` (analog.mjs's startSweep). */
+  void startSweep(double amount, double seconds) {
+    sweep = isPlayable(amount) ? amount : 0;
+    sweepK = sweepFactor(seconds, sampleRate);
+  }
+
+  void slide(double n, double noteId = 0) {
     note = n;
+    id = noteId;
+    live.reset();
     target = n;
   }
 
   /** A slide into `n` (see Sig#slide): as legato, and a voice letting go is taken back up. */
-  void slideTo(double n) {
-    slide(n);
+  void slideTo(double n, double noteId = 0) {
+    slide(n, noteId);
     if (releasing) {
       releasing = false;
       ampEnv.resume();
@@ -243,7 +266,8 @@ struct Voice {
           pitch += (target - pitch) * glideK;
           if (std::fabs(target - pitch) < kGlideLand) pitch = target;
         }
-        const double nt = pitch + s.bend;
+        const double nt = pitch + live.next() + sweep + s.bendAt(j);
+        if (sweep != 0) sweep = sweepNext(sweep, sweepK);
 
         if (--driftLeft <= 0) {
           driftLeft = s.driftStep;
@@ -260,7 +284,9 @@ struct Voice {
           c1 = cv.cents[0] / 100;
           c2 = cv.cents[1] / 100;
         }
-        const double dt1 = std::fmin(kTop, midiToHz(nt + wander * drift1 + c1) / sr);
+        const double fm = c.ctl(ids::fm, j);
+        const double hz1 = midiToHz(nt + wander * drift1 + c1) / sr;
+        const double dt1 = std::fmin(kTop, fm != 0 ? std::fmax(0.0, hz1 * (1 + fm * fmIn)) : hz1);
         const double tune2 = c.ctl(ids::osc2_semi, j) + c.ctl(ids::osc2_detune, j) / 100;
         const double dt2 = std::fmin(kTop, midiToHz(nt + tune2 + wander * drift2 + c2) / sr);
         const double w1 = std::fmin(1 - kMinWidth, std::fmax(kMinWidth, c.ctl(ids::osc1_width, j)));
@@ -287,7 +313,9 @@ struct Voice {
         } else {
           phase2 = travel(line, shape2, w2, g2, phase2, phase2 + dt2, dt2, 0);
         }
-        const double plain = g1 * wave(shape1, phase1, w1) + g2 * wave(shape2, phase2, w2)
+        const double wave2 = wave(shape2, phase2, w2);
+        fmIn = wave2;
+        const double plain = g1 * wave(shape1, phase1, w1) + g2 * wave2
           + gs * sub + c.ctl(ids::noise, j) * noise.white();
         const double x = line.push(plain);
 
@@ -322,7 +350,7 @@ struct Device : Base {
   int voiceCount = 8;
   long long clock = 0;
   unsigned int seed = 1;
-  struct Event { int at; int kind; double note; double velocity; bool slide; };
+  struct Event { int at; int kind; double note; double velocity; bool slide; double id; };
   Event events[64];
   int eventCount = 0;
   double held[kHeld];
@@ -349,11 +377,22 @@ struct Device : Base {
   void pd_note_off(float note) { pd_note_off_at(note, 0); }
 
   void pd_note_on_at(float note, float velocity, int offset) {
-    if (eventCount < 64) events[eventCount++] = { offset > 0 ? offset : 0, 1, note, velocity, false };
+    if (eventCount < 64) events[eventCount++] = { offset > 0 ? offset : 0, 1, note, velocity, false, 0 };
   }
   void pd_note_slide(float note, float velocity) { pd_note_slide_at(note, velocity, 0); }
   void pd_note_slide_at(float note, float velocity, int offset) {
-    if (eventCount < 64) events[eventCount++] = { offset > 0 ? offset : 0, 1, note, velocity, true };
+    if (eventCount < 64) events[eventCount++] = { offset > 0 ? offset : 0, 1, note, velocity, true, 0 };
+  }
+  /** A note with an id (analog.mjs's queueNoteOn with one), its off, and a pitch it moves to. */
+  void pd_note_id_on_at(float note, float velocity, int slide, float id, int offset) {
+    if (eventCount < 64) events[eventCount++] = { offset > 0 ? offset : 0, 1, note, velocity, slide != 0, id };
+  }
+  void pd_note_id_off_at(float note, float id, int offset) {
+    if (note < 0) { pd_note_off_at(note, offset); return; }
+    if (eventCount < 64) events[eventCount++] = { offset > 0 ? offset : 0, 0, note, 0, false, id };
+  }
+  void pd_note_pitch_at(float id, float pitch, int offset) {
+    if (eventCount < 64) events[eventCount++] = { offset > 0 ? offset : 0, 2, pitch, 0, false, id };
   }
 
   void pd_note_off_at(float note, int offset) {
@@ -367,10 +406,11 @@ struct Device : Base {
       }
       return;
     }
-    if (eventCount < 64) events[eventCount++] = { offset > 0 ? offset : 0, 0, note, 0, false };
+    if (eventCount < 64) events[eventCount++] = { offset > 0 ? offset : 0, 0, note, 0, false, 0 };
   }
 
   void pd_bend(float semitones) { shared.bend = isPlayable(semitones) ? semitones : 0.0; }
+  void pd_bend_buffer(const float* values) { shared.bendBuf = values; }
 
   bool pd_work_wanted() { return voices.wanted(); }
   void pd_work() {
@@ -400,6 +440,8 @@ struct Device : Base {
     s.type = static_cast<int>(std::fmin(kFilterTypes - 1, std::fmax(0.0, jsRound(last(ids::filter_type, frames)))));
     const double glide = last(ids::glide, frames);
     s.glideK = glide > 0 ? 1 - std::exp(-1 / (glide * sampleRate)) : 1;
+    s.sweep = last(ids::sweep, frames);
+    s.sweepTime = last(ids::sweeptime, frames);
     s.attack = last(ids::ampenv_attack, frames);
     s.decay = last(ids::ampenv_decay, frames);
     s.sustain = last(ids::ampenv_sustain, frames);
@@ -423,13 +465,13 @@ struct Device : Base {
     voiceCount = next;
   }
 
-  Voice* allocate(double note) {
+  Voice* allocate(double note, double id = 0) {
     Voice* free = nullptr;
     Voice* oldestReleasing = nullptr;
     Voice* oldest = nullptr;
     for (int i = 0; i < voiceCount; ++i) {
       Voice& v = voices[i];
-      if (v.active() && v.note == note && !v.releasing) return &v;
+      if (id == 0 && v.active() && v.note == note && v.id == 0 && !v.releasing) return &v;
       if (!v.active()) { if (!free) free = &v; continue; }
       if (v.releasing && (!oldestReleasing || v.age < oldestReleasing->age)) oldestReleasing = &v;
       if (!oldest || v.age < oldest->age) oldest = &v;
@@ -450,7 +492,7 @@ struct Device : Base {
     return last;
   }
 
-  void startNote(double note, double velocity, bool slide = false) {
+  void startNote(double note, double velocity, bool slide = false, double id = 0) {
     seed = static_cast<unsigned int>(seed * 1664525u + 1013904223u);
     Voice* carried = slide ? slideVoice() : nullptr;
     if (carried) {
@@ -461,7 +503,7 @@ struct Device : Base {
         }
         held[heldCount++] = note;
       }
-      carried->slideTo(note);
+      carried->slideTo(note, id);
       carried->holds = 1;
       carried->age = clock++;
       return;
@@ -477,28 +519,30 @@ struct Device : Base {
       // One hold on the voice, so the note's off still ends it if Voices goes up before it comes.
       voice.holds = 1;
       if (legato) {
-        voice.slide(note);
+        voice.slide(note, id);
         return;
       }
       voice.age = clock++;
-      voice.noteOn(note, velocity, seed, false, 0);
+      voice.noteOn(note, velocity, seed, false, 0, id);
+      voice.startSweep(shared.sweep, shared.sweepTime);
       return;
     }
-    Voice* voice = allocate(note);
+    Voice* voice = allocate(note, id);
     const bool glides = shared.glideK < 1 && voice->active();
     const double from = voice->pitch;
-    const int holds = voice->active() && voice->note == note && !voice->releasing ? voice->holds + 1 : 1;
+    const int holds = id == 0 && voice->active() && voice->note == note && voice->id == 0 && !voice->releasing ? voice->holds + 1 : 1;
     voice->age = clock++;
-    voice->noteOn(note, velocity, seed, glides, from);
+    voice->noteOn(note, velocity, seed, glides, from, id);
+    voice->startSweep(shared.sweep, shared.sweepTime);
     voice->holds = holds;
   }
 
-  void stopNote(double note) {
+  void stopNote(double note, double id = 0) {
     if (voiceCount == 1) {
       int k = -1;
       for (int i = heldCount - 1; i >= 0; --i) if (held[i] == note) { k = i; break; }
       // Not one the monosynth took: a note started while there were more voices (analog.mjs).
-      if (k < 0) { release(note); return; }
+      if (k < 0) { release(note, id); return; }
       for (int i = k + 1; i < heldCount; ++i) held[i - 1] = held[i];
       --heldCount;
       Voice& voice = voices[0];
@@ -508,17 +552,22 @@ struct Device : Base {
       if (top != voice.note) voice.slide(top);
       return;
     }
-    release(note);
+    release(note, id);
   }
 
   /** Releases every voice sounding `note`, but for a pitch held twice (analog.mjs's _release). */
-  void release(double note) {
+  void release(double note, double id = 0) {
     for (auto& v : voices) {
-      if (!(v.active() && v.note == note && !v.releasing)) continue;
+      if (!(v.active() && !v.releasing && (id != 0 ? v.id == id : v.note == note && v.id == 0))) continue;
       if (--v.holds > 0) continue;
       v.holds = 0;
       v.noteOff();
     }
+  }
+
+  /** Moves the held note `id` to `pitch` (analog.mjs's movePitch). */
+  void movePitch(double id, double pitch) {
+    for (auto& v : voices) if (v.active() && v.id == id) v.live.aim(pitch - v.note);
   }
 
   void pd_process(int frames) {
@@ -539,8 +588,9 @@ struct Device : Base {
     while (at < frames) {
       while (next < eventCount && events[next].at <= at) {
         const Event& e = events[next++];
-        if (e.kind == 1) startNote(e.note, e.velocity, e.slide);
-        else stopNote(e.note);
+        if (e.kind == 1) startNote(e.note, e.velocity, e.slide, e.id);
+        else if (e.kind == 2) movePitch(e.id, e.note);
+        else stopNote(e.note, e.id);
       }
       const int until = next < eventCount && events[next].at < frames ? events[next].at : frames;
       const int n = until - at;
