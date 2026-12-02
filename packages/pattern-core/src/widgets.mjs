@@ -249,7 +249,8 @@ export function onControlRead(fn) {
 function liveSig(read, control = null) {
   const sig = new Sig((t, cps, pos) => {
     noteLiveRead();
-    if (control && controlReadHook) controlReadHook(control, pos);
+    // A pattern reading its argument at a moment names no position: it is t * cps.
+    if (control && controlReadHook) controlReadHook(control, Number.isFinite(pos) ? pos : t * cps);
     return read();
   });
   sig.widgetLive = true;
@@ -257,9 +258,10 @@ function liveSig(read, control = null) {
 }
 
 // What the read hook is told about a drawn control: its key, where its call is, its value now as
-// one number per axis, and the curve each axis turns on (null for linear).
-function controlOf(key, at, kind, ranges, read, curves = ranges.map(() => null)) {
-  return { key, deck: currentDeck, at, kind, ranges, curves, axes: ranges.length > 1 ? ['-x', '-y'] : [''], read };
+// one number per axis, the curve each axis turns on (null for linear), and the step each moves by
+// (null for none).
+function controlOf(key, at, kind, ranges, read, curves = ranges.map(() => null), steps = ranges.map(() => null)) {
+  return { key, deck: currentDeck, at, kind, ranges, curves, steps, axes: ranges.length > 1 ? ['-x', '-y'] : [''], read };
 }
 
 // Each deck's live sources, as its last evaluation that went through wrote them (see _at).
@@ -561,8 +563,9 @@ function rangedWidget(kind, where, [value, min, max, step]) {
   const key = seed(where.at, v);
   const entry = { input: true, kind, at: where.at, value: v, min: lo, max: hi, step: st, opts };
   register(entry);
-  const sig = liveSig(() => values.get(key) ?? v, controlOf(key, where.at, kind, [[lo, hi]], () => [Number(values.get(key) ?? v)], [curve]));
-  sig.motionSource = { key, range: [lo, hi], curve }; // what .record() records (see motion.mjs)
+  const by = st > 0 ? st : null;
+  const sig = liveSig(() => values.get(key) ?? v, controlOf(key, where.at, kind, [[lo, hi]], () => [Number(values.get(key) ?? v)], [curve], [by]));
+  sig.motionSource = { key, range: [lo, hi], curve, step: by }; // what .record() records (see motion.mjs)
   sig.widgetAt = where.at; // which call it is, for an option that reads it (see rowOption)
   // Handed straight to a control that picks from a list, its value is an option's index: the
   // control's options travel with it, so the editor can say "ladder" rather than "10" (Sig#param).

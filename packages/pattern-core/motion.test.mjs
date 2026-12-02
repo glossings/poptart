@@ -660,3 +660,168 @@ test('a take keeps its own length: a longer .record() pads it with its last valu
   takeWidgets();
   close(poll(sig, 1.5), 0.5); close(poll(sig, 3.5), 1); close(poll(sig, 5.5), 0.5);
 });
+
+// ------------------------------------------------------------------------------- read by the pattern
+
+// A control a pattern reads as an argument - `note("c3*4").add(knob(0, 0, 7, 1))`, `.ply(knob())` -
+// is read while the scheduler works out the steps it sends, not by its parameter poll. What is
+// heard there is what is kept, and a take of it plays the same notes back.
+
+// A track on a clock that moves only when told: `turn(cycle)` sets the knob at `at` before each
+// tick, and every note sent comes back as `[cycle, note]`, at the cycle it sounds.
+function playTrack(pattern, at, toCycle, turn = () => undefined) {
+  const { Transport } = core;
+  let now = 100;
+  const sent = [];
+  const engine = new Proxy({ getTime: () => now }, {
+    get: (t, p) => (p in t ? t[p] : p === 'noteOn' ? (tid, nt, vel, when) => sent.push([(when - 100) * CPS, nt]) : () => {}),
+  });
+  const transport = new Transport(() => now, { cps: CPS, paused: true });
+  transport.stop();
+  transport.start();
+  const sched = new Scheduler(engine, { transport, trackId: 't' });
+  sched.setPattern(pattern);
+  sched.start(0);
+  clearInterval(sched._timer); // ticked by hand below
+  for (; now < 100 + toCycle / CPS; now += 0.03) {
+    const v = turn(transport.cycleAt(now));
+    if (v !== undefined) setWidgetValue('a', at, v);
+    sched._tick();
+  }
+  sched.stop();
+  transport.dispose();
+  return sent;
+}
+
+// The notes from `from` for `cycles` cycles, as `phase:note` where phase is the cycle mod `cycles`.
+const notesIn = (sent, from, cycles) => sent
+  .filter(([c]) => c >= from - 1e-6 && c < from + cycles - 1e-6)
+  .map(([c, nt]) => `${(Math.round((c - from) * 1000) / 1000)}:${nt}`);
+
+// Captures a stepped knob turned while `build(knob)` plays, then plays the take back from the code
+// the editor would write - the knob, `.record({ cycles, take })` on it, and the take's definition.
+function captureAndReplay(build, { value, min, max, step, turn, at }) {
+  clearCaptureHistory();
+  clearRolls();
+  beginWidgets('a');
+  const knob = _input([at, -1], 'knob', value, min, max, step);
+  takeWidgets();
+  const heard = playTrack(build(knob), at, 12, turn);
+  const takes = captureMotion();
+  assert.equal(takes.length, 1, 'the knob read as an argument is captured');
+  const [t] = takes;
+  assert.equal(t.at, at);
+  beginWidgets('a');
+  _shape('arg-take', t.shapes[0], { cycles: t.cycles });
+  const recorded = _input([at, -1], 'knob', value, min, max, step)._record(at + 40, { cycles: t.cycles, take: 'arg-take' });
+  takeWidgets();
+  const replay = playTrack(build(recorded), at, 12);
+  return { t, heard, replay };
+}
+
+test('capture: a stepped knob read as a pattern argument comes back as a take that plays the notes heard', () => {
+  const { t, heard, replay } = captureAndReplay((k) => note(core.mini('48*4', 0)).add(k).synth('W'), {
+    at: 4000, value: 0, min: 0, max: 7, step: 1,
+    turn: (c) => (c < 2 ? undefined : c < 2.3 ? 2 : c < 2.6 ? 5 : c < 3.1 ? 3 : c < 4 ? 7 : undefined),
+  });
+  assert.equal(t.cycles, 2, 'the two cycles it was turned through');
+  const start = 2;
+  const want = notesIn(heard, start, t.cycles);
+  assert.deepEqual(want, ['0:48', '0.25:50', '0.5:53', '0.75:51', '1:51', '1.25:55', '1.5:55', '1.75:55'], 'what was heard');
+  // The take loops in step with the transport from its start: every pass plays those notes.
+  for (const from of [start, start + t.cycles, start + 2 * t.cycles]) assert.deepEqual(notesIn(replay, from, t.cycles), want, `the pass from ${from}`);
+  assert.ok(replay.every(([, nt]) => Number.isInteger(nt)), 'a stepped knob\'s take plays whole steps');
+});
+
+test('capture: a take that does not start on a multiple of its length plays its first step on its first position', () => {
+  // Turned through cycles 2, 3 and 4: a three-cycle take from cycle 2, which loops from 2, 5, 8 - so
+  // the window's start sits inside the stored shape, and the read at exactly that position (cycle
+  // 5.0, 8.0, ...: .struct() reads its value at each step's start) is the window's first value, not
+  // its last.
+  const { t, heard, replay } = captureAndReplay((k) => core.n(k).struct(core.mini('x*4', 0)).synth('W'), {
+    at: 4050, value: 0, min: 0, max: 7, step: 1,
+    turn: (c) => (c < 2 ? undefined : c < 2.6 ? 2 : c < 3.6 ? 5 : c < 4.3 ? 3 : c < 5 ? 6 : undefined),
+  });
+  assert.equal(t.cycles, 3);
+  const want = notesIn(heard, 2, 3);
+  assert.equal(want[0], '0:0', 'cycle 2 starts on the value it held');
+  assert.equal(want[want.length - 1], '2.75:6', 'and ends somewhere else');
+  for (const from of [5, 8]) assert.deepEqual(notesIn(replay, from, 3), want, `the pass from ${from}`);
+});
+
+test('capture: a knob read once a cycle by .fast() keeps the cycle it was heard in, and plays it back', () => {
+  const { t, heard, replay } = captureAndReplay((k) => note(core.mini('60 62', 0)).fast(k).synth('W'), {
+    at: 4100, value: 1, min: 1, max: 4, step: 1,
+    turn: (c) => (c < 2 ? undefined : c < 2.3 ? 2 : c < 3.6 ? 3 : c < 4 ? 4 : undefined),
+  });
+  // Read at each cycle's start: 3 is first heard at cycle 3 and 4 at cycle 4, so the take holds both.
+  const counts = (sent, c) => sent.filter(([p]) => p >= c - 1e-6 && p < c + 1 - 1e-6).length;
+  assert.equal(counts(heard, 4), 8, 'fast 4 in cycle 4');
+  // The take loops in step with the transport: each cycle plays what the cycle of the take at its
+  // place heard - cycle 3's fast 3 on odd cycles, cycle 4's fast 4 on even ones.
+  assert.equal(t.cycles, 2);
+  for (let c = 6; c < 12; c++) assert.equal(counts(replay, c), counts(heard, c % 2 === 0 ? 4 : 3), `cycle ${c}`);
+});
+
+test('a read by the pattern for a step that is not sent is not kept: only the steps the clock reaches are heard', () => {
+  const { withStepReads, createStepReads, stepHeard } = core;
+  clearCaptureHistory();
+  beginWidgets('a');
+  const knob = _input([4200, -1], 'knob', 0, 0, 7, 1);
+  takeWidgets();
+  const state = createStepReads();
+  // A whole cycle read ahead, each tick, with a step sent only at its start: the reads at the other
+  // positions - ahead of the clock, and read again by later ticks - are not kept.
+  for (let tick = 0; tick < 40; tick++) {
+    const from = tick * 0.25;
+    if (tick === 20) setWidgetValue('a', 4200, 5);
+    withStepReads(state, from, () => {
+      for (const p of [0, 0.25, 0.5, 0.75]) knob.sample(0, 1, Math.floor(from) + p);
+      stepHeard(from, from + 0.25, 0);
+    });
+  }
+  for (let tick = 40; tick < 60; tick++) withStepReads(state, tick * 0.25, () => {});
+  const [t] = captureMotion();
+  // Turned at tick 20 (cycle 5): heard from there, in a take that starts at cycle 5.
+  assert.equal(t.cycles, 1);
+  close(shapeAt(t.shapes[0], 5, 1), 5 / 7, 0.002);
+  // Reads with nobody sending a step keep nothing.
+  clearCaptureHistory();
+  withStepReads(createStepReads(), 0, () => knob.sample(0, 1, 0.5));
+  assert.deepEqual(captureMotion(), []);
+});
+
+test('.record() on a knob read by the pattern records what the steps heard', () => {
+  clearCaptureHistory();
+  clearRolls();
+  takeMotionTakes();
+  beginWidgets('a');
+  const k = _input([4300, -1], 'knob', 0, 0, 7, 1)._record(4340, { cycles: 1 });
+  takeWidgets();
+  playTrack(note(core.mini('48*4', 0)).add(k).synth('W'), 4300, 8, (c) => (c >= 3 && c < 3.5 ? 4 : undefined));
+  const out = takeMotionTakes();
+  assert.equal(out.length, 1, 'a take, from the steps alone - nothing polls this knob');
+  assert.equal(out[0].at, 4340);
+  // .add() reads its argument in the middle of each step. The step at 3.0 was sent before the knob
+  // turned, so 4 is first heard by the read at 3.375: the take is cycle 3, 0 up to just before that
+  // read and 4 from it - a step, not a glide.
+  const pts = parseShapePoints(out[0].shapes[0]);
+  const v = (x) => sampleShape(pts, x) * 7;
+  close(v(0.125), 0, 0.01);
+  close(v(0.36), 0, 0.01);
+  close(v(0.375), 4, 0.01);
+  close(v(0.875), 4, 0.01);
+  // Played back where the pattern reads it, each step plays what it played.
+  assert.deepEqual([3.125, 3.375, 3.625, 3.875].map((c) => k.sample(c / CPS, CPS, c)), [0, 4, 4, 4]);
+});
+
+test('a stepped knob\'s take plays whole steps even where its shape glides', () => {
+  clearRolls();
+  beginWidgets('a');
+  _shape('glide', '0,0 1,1');
+  const sig = _input([4400, -1], 'knob', 0, 0, 7, 1)._record(4440, { cycles: 1, take: 'glide' });
+  takeWidgets();
+  assert.deepEqual([0, 0.2, 0.5, 0.64, 0.99].map((p) => at(sig, p)), [0, 1, 4, 4, 7]);
+  // ...and read with no position, as a pattern reading its argument at a moment does: t * cps.
+  assert.equal(sig.sample(0.5, 1), 4);
+});

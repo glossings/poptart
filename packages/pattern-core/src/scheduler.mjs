@@ -31,7 +31,7 @@ import { scalePitchClasses, parseScaleName, degreeToMidi, quantizeToScale, globa
 import { songSteps, stepsUnderShift, withClipShift } from './arrange.mjs';
 import { sliceSetIsEmpty } from './slices.mjs';
 import { resolveInputChannels } from './audio-inputs.mjs';
-import { withLiveReads } from './motion.mjs';
+import { withLiveReads, withoutHearing, createStepReads, withStepReads, stepHeard } from './motion.mjs';
 import { withPressWindow } from './triggers.mjs';
 import { playsPads, withPadsNow, padPlayed } from './pads.mjs';
 import { probedRows, withRowProbe, rowStep } from './row-probe.mjs';
@@ -783,6 +783,18 @@ export function scaleList(name, who = '') {
   }
 }
 
+// Steps walked as a look ahead that sends nothing (the note gate's): a control a step reads on the
+// way is not heard there (see motion.mjs's withoutHearing). Each step is still handed over inside
+// the walk, so a binding the walk holds around it (see _songSteps) holds for the caller too.
+function* unheardSteps(steps) {
+  const it = steps[Symbol.iterator]();
+  for (;;) {
+    const r = withoutHearing(() => it.next());
+    if (r.done) return;
+    yield r.value;
+  }
+}
+
 export class Scheduler {
   constructor(engine, { cps = 0.5, trackId = 'default', label = null, transport = null, deck = 'a' } = {}) {
     this.engine = engine;
@@ -1355,7 +1367,8 @@ export class Scheduler {
     // the time the notes actually sounded in - see _withNoteGate for how a song-time read finds them.
     const since = this._noteGate?.since ?? -Infinity; // a re-eval mid-play keeps where playback began
     this._noteGate = sig.stepsForCycle
-      ? noteGateFromGrid((cycle) => this._songSteps(sig.stepsForCycle, cycle, cycle + 1), (e) => this._soundingSpan(e))
+      // A look ahead at a whole cycle, which sends nothing: a control it reads is not heard there.
+      ? noteGateFromGrid((cycle) => unheardSteps(this._songSteps(sig.stepsForCycle, cycle, cycle + 1)), (e) => withoutHearing(() => this._soundingSpan(e)))
       : null;
     if (this._noteGate) this._noteGate.since = since;
     // ...and filed by block, for a read the editor makes outside the poll (see setTrackGate).
@@ -1995,7 +2008,9 @@ export class Scheduler {
         // still news when the note at its onset has been committed to play straight through it,
         // which is exactly the note that was being eaten (see poptart.scd's waitForLoad).
         this._schedulePresetSwaps(this._scheduledUntilCycle, targetCycle);
-        this._scheduleNoteEdges(this._scheduledUntilCycle, targetCycle, nowSec);
+        // The controls the steps read as they are sent are heard there (see motion.mjs's withStepReads).
+        this._stepReads ??= createStepReads();
+        withStepReads(this._stepReads, this._scheduledUntilCycle, () => this._scheduleNoteEdges(this._scheduledUntilCycle, targetCycle, nowSec));
         this._probeRows(this._scheduledUntilCycle, targetCycle);
         this._scheduleShapeSwaps(this._scheduledUntilCycle, targetCycle);
         this._scheduleRateChanges(this._scheduledUntilCycle, targetCycle);
@@ -2063,7 +2078,8 @@ export class Scheduler {
       if (e.op !== 'scale') return e;
       return e.names ? { names: e.names, keys: e.keys } : resolve(e.name, e.keys);
     });
-    return (noteIn, sec) => this._readAt(this.transport.cycleAt(sec), (cycle) => {
+    // Read as the note arrives, which is when it is heard: a control read here records (see motion.mjs).
+    return (noteIn, sec) => withLiveReads(() => this._readAt(this.transport.cycleAt(sec), (cycle) => {
       let v = noteIn;
       for (let e of resolved) {
         if (e.names) {
@@ -2095,7 +2111,7 @@ export class Scheduler {
       // Kept to a thousandth of a semitone, as roll data is: poptart's own instruments play a pitch
       // between the keys exactly, and the engine rounds it for a plugin.
       return Number.isFinite(v) ? Math.min(127, Math.max(0, Math.round(v * 1000) / 1000)) : null;
-    });
+    }));
   }
 
   // `nowSec` is the tick's own clock reading, passed in so every event of one tick is measured
@@ -2176,6 +2192,7 @@ export class Scheduler {
     // `given`: the steps of a pad hit played now (see playNow), read already.
     const steps = given ?? withPressWindow(window, () => this._songSteps(this.pattern.stepsForCycle, fromCycle, toCycle));
     for (const { step, cycle, delta } of steps) {
+      stepHeard(cycle + step.start, cycle + step.end, delta); // what was read for it is what is heard
       if (step.value == null) continue; // rest
       if (step.cont) continue; // tie/hold: the sounding event's onset was in an earlier step
 

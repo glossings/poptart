@@ -1230,6 +1230,56 @@ test('capture: a knob moved while playing comes back as a take, from the schedul
   shutdown(rig);
 });
 
+test('capture: a stepped knob read as a pattern argument comes back as a take that plays the notes it played', async () => {
+  patternCore.clearCaptureHistory();
+  const rig = makeHost();
+  const code = 'pad: note("c3*4").add(knob(0, 0, 7, 1)).synth("Wavetable")';
+  await rig.host.call('POST', '/api/evaluate', { code, start: true });
+  const at = code.indexOf('knob(');
+  const notes = [];
+  const { noteOn } = rig.engine;
+  rig.engine.noteOn = (tid, note, vel, when, ...rest) => {
+    notes.push([rig.transport.cycleAt(when), note]);
+    return noteOn.call(rig.engine, tid, note, vel, when, ...rest);
+  };
+  const tick = (sec) => {
+    rig.ctx.advance(sec);
+    for (const s of rig.evaluator.schedulers.values()) s._tick();
+  };
+  const cycle = () => rig.transport.cycleAt(rig.engine.getTime());
+  const until = async (c, value) => {
+    if (value !== undefined) assert.equal((await rig.host.call('POST', '/api/widgets/set', { deck: 'a', at, value })).ok, true);
+    while (cycle() < c) tick(0.03);
+  };
+  // Played by turning it: held at 0 for two cycles, then 2, 5, 3 and 7 through two more, then still.
+  const start = Math.ceil(cycle()) + 2;
+  await until(start);
+  await until(start + 0.3, 2);
+  await until(start + 0.6, 5);
+  await until(start + 1.1, 3);
+  await until(start + 2, 7);
+  await until(start + 8);
+  const { takes } = await rig.host.call('POST', '/api/captureMotion', {});
+  assert.equal(takes.length, 1, 'the knob read by .add() is captured');
+  const [t] = takes;
+  assert.equal(t.at, at, 'the key of the knob\'s call, which the editor finds it by');
+  assert.equal(t.kind, 'knob');
+  assert.equal(t.cycles, 2);
+  const phrase = (list, from) => list.filter(([c]) => c >= from - 1e-6 && c < from + t.cycles - 1e-6)
+    .map(([c, nt]) => `${Math.round((c - from) * 1000) / 1000}:${nt}`);
+  const heard = phrase(notes, start);
+  assert.deepEqual(heard.map((x) => Number(x.split(':')[1]) - 60), [0, 2, 5, 3, 3, 7, 7, 7], `what was played: ${heard}`);
+  // The code the editor writes: the take on the knob, its shape defined below. It loops in step
+  // with the transport from where it was played, so each pass from there plays those notes again.
+  const written = `pad: note("c3*4").add(knob(7, 0, 7, 1).record({ cycles: ${t.cycles}, take: "pad-take" })).synth("Wavetable")\n\n_shape("pad-take", "${t.shapes[0]}", { cycles: ${t.cycles} })`;
+  await rig.host.call('POST', '/api/evaluate', { code: written, start: true });
+  notes.length = 0;
+  const from = Math.ceil(cycle() / t.cycles) * t.cycles + start % t.cycles + t.cycles;
+  await until(from + t.cycles + 0.5);
+  assert.deepEqual(phrase(notes, from), heard, 'the take plays what was played');
+  shutdown(rig);
+});
+
 test('capture: a hardware knob\'s moves are kept as they arrive and come back as a take on the cc() that reads it', async () => {
   patternCore.clearCaptureHistory();
   const rig = makeHost();

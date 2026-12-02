@@ -23,8 +23,9 @@
 // the take plays from here.
 //
 // What is recorded is what is HEARD: the scheduler's polls read the control at the position the
-// value is applied (see withLiveReads), and the take is filed at that position. Reads from
-// anywhere else - a display, a highlight window - do not record.
+// value is applied (see withLiveReads), the steps it sends read a control the pattern takes as an
+// argument where each step reads it (see withStepReads), and the take is filed at that position.
+// Reads from anywhere else - a display, a highlight window - do not record.
 
 import { Sig, warnPattern } from './signal.mjs';
 import { defScope, lookupShape } from './rolls.mjs';
@@ -55,7 +56,7 @@ const CURVE_EPS = 0.002;
 
 let liveReads = 0;
 
-/** Runs `fn` as a poll of the controls the scheduler applies - the only reads that record. */
+/** Runs `fn` as a poll of the controls the scheduler applies - reads that record as they happen. */
 export function withLiveReads(fn) {
   liveReads++;
   try {
@@ -63,6 +64,113 @@ export function withLiveReads(fn) {
   } finally {
     liveReads--;
   }
+}
+
+// A control read as a pattern's argument - `n(knob(0, 0, 7, 1))`, `.fast(knob(1, 1, 4, 1))`,
+// `.degrade(knob())` - is read while the scheduler works out the steps it sends, and those reads
+// are not what is heard as they happen: a pattern is worked out a whole cycle at a time, every
+// tick, so the same positions are read again and again, ahead of the clock, and only the steps in
+// the window just sent keep what was read for them. So such a read is held (see withStepReads):
+// kept when it falls inside a step that was sent, replaced by the read of a later tick that sends
+// another step over the same position, and handed on - in order - once the clock has passed every
+// step that could still read it there.
+let stepReads = null; // { reads: [{ who, pos, fn }], spans: [[start, end, delta]] } while steps are read
+
+/** Whether a read now is one the scheduler applies (a poll, or the steps it sends). */
+function hearing() {
+  return liveReads > 0 || stepReads !== null;
+}
+
+// `fn` - what a read at `pos` keeps - run now for a poll, or held for `who` (a control's history, a
+// recorder) while the scheduler reads its steps; `fn(true)` says it was held. Anything else reads
+// without keeping.
+function heard(who, pos, fn) {
+  if (liveReads > 0) fn(false);
+  else if (stepReads && Number.isFinite(pos)) stepReads.reads.push({ who, pos, fn });
+}
+
+/** Runs `fn` as a read nobody hears - a look ahead at a pattern's steps that sends nothing. */
+export function withoutHearing(fn) {
+  const [live, steps] = [liveReads, stepReads];
+  liveReads = 0;
+  stepReads = null;
+  try {
+    return fn();
+  } finally {
+    liveReads = live;
+    stepReads = steps;
+  }
+}
+
+/** A track's held step reads (see withStepReads): one per scheduler. */
+export function createStepReads() {
+  return { pending: new Map() }; // who -> Map(pos key -> { pos, due, fn })
+}
+
+// Hands on, in the order they are heard, the held reads no step still to be sent can read again.
+function settle(state, before) {
+  for (const [who, held] of state.pending) {
+    const due = [...held.values()].filter((r) => r.due < before - 1e-9).sort((a, b) => a.due - b.due);
+    for (const r of due) {
+      held.delete(Math.round(r.pos * 1e9));
+      r.fn(true);
+    }
+    if (!held.size) state.pending.delete(who);
+  }
+}
+
+/**
+ * Runs `fn` as the scheduler reading the steps it sends over the window starting at transport
+ * cycle `from`, each of which it names with stepHeard. A control read in there keeps the read made
+ * for a step that was sent - the last such, when several ticks send steps over its position - and
+ * hands it on once the window has moved past it. `state` is the track's (createStepReads).
+ */
+export function withStepReads(state, from, fn) {
+  settle(state, from);
+  const outer = stepReads;
+  const mine = { reads: [], spans: [] };
+  stepReads = mine;
+  try {
+    return fn();
+  } finally {
+    stepReads = outer;
+    for (const r of mine.reads) {
+      // The step sent over this position: the latest one to start there, when they overlap.
+      let span = null;
+      for (const s of mine.spans) if (r.pos >= s[0] - 1e-9 && r.pos < s[1] - 1e-9 && (!span || s[0] > span[0])) span = s;
+      if (!span) continue;
+      let held = state.pending.get(r.who);
+      if (!held) state.pending.set(r.who, (held = new Map()));
+      held.set(Math.round(r.pos * 1e9), { pos: r.pos, due: r.pos - span[2], fn: r.fn });
+    }
+  }
+}
+
+/** A step sent from song position `start` to `end`, played `delta` cycles off the transport (see withStepReads). */
+export function stepHeard(start, end, delta = 0) {
+  if (stepReads) stepReads.spans.push([start, Math.max(end, start + 1e-6), delta]);
+}
+
+// A stepped control jumps from one value to the next: held up to just before the read that heard
+// the new value, then the new one - so a take of it plays its steps where they were heard, rather
+// than gliding through the values between. Just before is STEP_EDGE, or halfway back to the read
+// that last heard the old value when that is closer: a read the pattern makes in between (one no
+// step that was sent kept) plays the old value, and the edge stays on the right side of the read
+// once a take's points are written to a thousandth of its length.
+const STEP_EDGE = 0.01;
+
+function stepEdge(samples, lastPos, lastVals, pos, vals) {
+  if (!(pos - lastPos > 4e-6)) return;
+  const edge = pos - Math.min(STEP_EDGE, (pos - lastPos) / 2);
+  samples.push([edge - 1e-6, ...lastVals], [edge, ...vals]);
+}
+
+/** `v` snapped to `step` counted from the range's low end, as a stepped control's own value is. */
+function snapStep(v, [lo, hi], step) {
+  if (!(step > 0) || !Number.isFinite(v)) return v;
+  const a = Math.min(lo, hi);
+  const b = Math.max(lo, hi);
+  return Math.min(b, Math.max(a, a + Math.round((v - a) / step) * step));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -128,9 +236,15 @@ export function takePoints(samples, start, cycles, range = [0, 1], dim = 0, curv
     points[points.length - 1].y = at(end - 1e-9);
   } else {
     const seam = (start - wrap + cycles) / cycles; // where the window's start lands, 0..1
-    const after = [wrap, ...inner.filter((q) => q > wrap), end].map((q) => ({ x: (q - wrap) / cycles, y: at(q) }));
-    after[after.length - 1] = { x: seam, y: at(end - 1e-9) };
+    // ...written at or just before it, never after: a take is stored to a thousandth (see
+    // serializeShapePoints), and a seam rounded up past its place would play the window's last value
+    // at the window's first position - which is exactly where a pattern reading its argument once a
+    // cycle reads it.
+    const edge = Math.floor(seam * 1000 + 1e-6) / 1000;
+    const after = [wrap, ...inner.filter((q) => q > wrap), end].map((q) => ({ x: Math.min(edge, (q - wrap) / cycles), y: at(q) }));
+    after[after.length - 1] = { x: edge, y: at(end - 1e-9) };
     const before = [start, ...inner.filter((q) => q < wrap), wrap].map((q) => ({ x: seam + (q - start) / cycles, y: at(q) }));
+    before[0].x = edge;
     before[before.length - 1] = { x: 1, y: at(wrap - 1e-9) };
     points = [...after, ...before];
   }
@@ -215,7 +329,8 @@ function thin(points) {
  * `existing(dim)` is the take already playing (breakpoints over 0..1), or null: a touch shorter
  * than the loop punches into it (see punchPoints) rather than replacing it.
  */
-export function createMotionRecorder({ cycles = MOTION_DEFAULT_CYCLES, ranges = [[0, 1]], curves = null, idle = MOTION_IDLE_CYCLES, existing = () => null } = {}) {
+export function createMotionRecorder({ cycles = MOTION_DEFAULT_CYCLES, ranges = [[0, 1]], curves = null, steps = null, idle = MOTION_IDLE_CYCLES, existing = () => null } = {}) {
+  const stepped = !!steps?.some((st) => st > 0);
   let lastPos = null;
   let lastVals = null;
   let rec = null; // { samples, first, lastMove } while recording
@@ -250,12 +365,17 @@ export function createMotionRecorder({ cycles = MOTION_DEFAULT_CYCLES, ranges = 
       if (!rec) {
         if (moved) {
           // The value it had before the hand arrived, just before the first one that moved.
-          rec = { samples: [[Math.min(lastPos, pos - 1e-6), ...lastVals], [pos, ...vals]], first: pos, lastMove: pos };
+          rec = { samples: [[Math.min(lastPos, pos - 1e-6), ...lastVals]], first: pos, lastMove: pos };
+          if (stepped) stepEdge(rec.samples, lastPos, lastVals, pos, vals);
+          rec.samples.push([pos, ...vals]);
         }
       } else {
         const tail = rec.samples[rec.samples.length - 1];
         if (pos - tail[0] < 1e-9) rec.samples[rec.samples.length - 1] = [tail[0], ...vals];
-        else rec.samples.push([pos, ...vals]);
+        else {
+          if (moved && stepped) stepEdge(rec.samples, lastPos, lastVals, pos, vals);
+          rec.samples.push([pos, ...vals]);
+        }
         if (moved) rec.lastMove = pos;
         // A movement longer than the take keeps only what its window can still reach.
         const reach = Math.floor(pos) - cycles - 2;
@@ -339,7 +459,7 @@ export function releaseWidget(deck, at) {
 //
 // The header's capture button is .record() after the fact. Every drawn control - a knob(),
 // slider(), toggle(), button() or xy() - keeps the last CAPTURE_KEEP_CYCLES of how it moved, from
-// the same reads a .record() records (the scheduler's polls). Capture picks the latest phrase of
+// the same reads a .record() records (the scheduler's polls, and the steps it sends). Capture picks the latest phrase of
 // movement on each deck, the way the piano roll's capture picks the latest phrase of notes
 // (record.mjs's captureWindow), and hands back one take per control that moved in it, all one
 // length, for the editor to write in as `.record({ cycles, take })`.
@@ -354,9 +474,14 @@ const history = new Map(); // control key -> { control, samples, runs, lastPos, 
 
 function observeControl(control, pos) {
   if (control.kind === 'button') return; // kept from its presses instead (see pressHistory)
-  if (liveReads <= 0 || !Number.isFinite(pos)) return;
+  if (!hearing() || !Number.isFinite(pos)) return;
   const vals = control.read();
   if (!vals.every(Number.isFinite)) return;
+  heard(control.key, pos, (held) => keepControl(control, pos, vals, held));
+}
+
+// `held`: read for a step that was sent (see withStepReads), so a move is heard exactly at `pos`.
+function keepControl(control, pos, vals, held = false) {
   let h = history.get(control.key);
   if (!h) {
     history.set(control.key, { control, samples: [], runs: [], lastPos: pos, lastVals: vals });
@@ -374,12 +499,13 @@ function observeControl(control, pos) {
     const tail = h.samples[h.samples.length - 1];
     // The value it held up to here, then the one it moved to.
     if (!tail || tail[0] < h.lastPos - 1e-9) h.samples.push([h.lastPos, ...h.lastVals]);
+    if (control.steps?.some((st) => st > 0)) stepEdge(h.samples, h.lastPos, h.lastVals, pos, vals);
     const now = h.samples[h.samples.length - 1];
     if (pos - now[0] < 1e-9) h.samples[h.samples.length - 1] = [now[0], ...vals];
     else h.samples.push([pos, ...vals]);
     const run = h.runs[h.runs.length - 1];
-    if (run && pos - run.end <= RUN_GAP) run.end = pos;
-    else h.runs.push({ start: pos, end: pos });
+    if (run && pos - run.end <= RUN_GAP) Object.assign(run, { end: pos, exact: held });
+    else h.runs.push({ start: pos, end: pos, exact: held });
   }
   h.lastPos = pos;
   h.lastVals = vals;
@@ -425,9 +551,11 @@ function motionCaptureWindow(runs, maxCycles = CAPTURE_KEEP_CYCLES) {
   while (i > 0 && sorted[i].start - ends[i] < PHRASE_CYCLES) i--;
   const phrase = sorted.slice(i);
   const first = phrase[0].start;
-  const lastEnd = Math.max(...phrase.map((r) => r.end));
+  // A move a poll saw just past a cycle's end is the tail of a gesture in the cycle before; a move
+  // a step heard there (see keepControl) is heard in that cycle, which the take has to hold.
+  const lastEnd = Math.max(...phrase.map((r) => (r.exact ? Math.floor(r.end) + 1 : Math.ceil(r.end - CAPTURE_EDGE_TOL))));
   const from = Math.floor(first + CAPTURE_EDGE_TOL);
-  const to = Math.max(from + 1, Math.ceil(lastEnd - CAPTURE_EDGE_TOL));
+  const to = Math.max(from + 1, lastEnd);
   const cycles = Math.min(maxCycles, to - from);
   const start = Math.max(from, to - cycles); // longer than the cap: its end
   return { start, end: start + cycles, cycles };
@@ -744,7 +872,8 @@ export function recordMotion(src, opts = {}, at = null) {
   // What the hand punches into: this recorder's last take, or the one the code names.
   // Pads keep their hits as a row of the pads' indices (see recordPads).
   if (ms.pads) return recordPads(src, ms, { cycles, takeName, takeRow, deck, at });
-  const recorder = createMotionRecorder({ cycles, ranges, curves, existing: (dim) => recorder.take?.points[dim] ?? stored(dim) });
+  const steps = ms.pad ? ms.pad.map((s) => s.motionSource?.step ?? null) : [ms.step ?? null];
+  const recorder = createMotionRecorder({ cycles, ranges, curves, steps, existing: (dim) => recorder.take?.points[dim] ?? stored(dim) });
   if (ms.key && !ms.button) {
     let set = recorders.get(ms.key);
     if (!set) recorders.set(ms.key, (set = new Set()));
@@ -772,7 +901,7 @@ export function recordMotion(src, opts = {}, at = null) {
     // Said only from a poll: a buffer's definitions are built in document order, so a probe of
     // this signal while its block is built - is the value steady? - comes before a `_shape(...)`
     // written below it, and that is not a missing shape.
-    if (!points && !warnedMissing && liveReads > 0) {
+    if (!points && !warnedMissing && hearing()) {
       warnedMissing = true;
       warnPattern(`[signal] no shape called ${JSON.stringify(`${takeName.trim()}${axes[dim]}`)} - .record() plays the control until it records a new take`);
     }
@@ -782,26 +911,33 @@ export function recordMotion(src, opts = {}, at = null) {
   if (ms.button) return recordPresses(src, ms, { cycles, takeName, takeRow, deck, at, stored });
   if (takeRow) warnPattern('[signal] .record() take: steps(...) is a button\'s take - a control\'s take is the name of a shape, like take: "sweep"');
   const readAll = (t, cps, pos) => sources.map((s) => s.sample(t, cps, pos));
-  const sampleDim = (dim) => (t, cps, pos) => {
+  // The value it plays at phase `x` of the loop: a stepped control's take plays its steps.
+  const played = (dim, points, x) => snapStep(scale(dim, sampleShape(points, x)), ranges[dim], steps[dim]);
+  const shown = sources.map(() => ({})); // what each axis shows the editor, as held reads see it
+  const sampleDim = (dim) => (t, cps, given) => {
+    // A pattern reading its argument at a moment rather than a poll names no position: it is t * cps.
+    const pos = Number.isFinite(given) ? given : t * cps;
     const live = readAll(t, cps, pos);
-    if (liveReads > 0) {
-      const nums = live.map(Number);
+    const nums = live.map(Number);
+    heard(recorder, pos, () => {
       const take = recorder.observe(pos, nums);
       if (take) {
         outbox.push({ deck, at: Number.isFinite(at) ? at : null, take: takeName, axes, shapes: take.shapes, cycles });
       }
-    }
+    });
     if (recorder.recording) {
-      if (ms.key && liveReads > 0) playing.delete(ms.key); // the hand is on it: nothing is played
+      if (ms.key) heard(shown[dim], pos, () => playing.delete(ms.key)); // the hand is on it: nothing is played
       return live[dim];
     }
     const points = recorder.take ? recorder.take.points[dim] : stored(dim);
     if (!points) return live[dim];
-    const v = scale(dim, sampleShape(points, phaseOf(pos)));
-    if (ms.key && liveReads > 0) {
-      let vals = playing.get(ms.key);
-      if (!vals || vals.length !== sources.length) playing.set(ms.key, (vals = sources.map(() => null)));
-      vals[dim] = v;
+    const v = played(dim, points, phaseOf(pos));
+    if (ms.key) {
+      heard(shown[dim], pos, () => {
+        let vals = playing.get(ms.key);
+        if (!vals || vals.length !== sources.length) playing.set(ms.key, (vals = sources.map(() => null)));
+        vals[dim] = v;
+      });
     }
     return v;
   };
@@ -983,10 +1119,12 @@ function recordPresses(src, ms, { cycles, takeName, takeRow, deck, at, stored })
     }
     return edgesOf(recorder.state(), from, to);
   };
-  const sig = new Sig((t, cps, pos) => {
+  const shown = {}; // what it shows the editor, as held reads see it
+  const sig = new Sig((t, cps, given) => {
+    const pos = Number.isFinite(given) ? given : t * cps; // read at a moment: see recordMotion
     const live = src.sample(t, cps, pos);
     if (Number(live) >= 0.5) {
-      if (liveReads > 0) playing.delete(key);
+      heard(shown, pos, () => playing.delete(key));
       return live;
     }
     const phase = mod(pos, cycles) / cycles;
@@ -1002,7 +1140,7 @@ function recordPresses(src, ms, { cycles, takeName, takeRow, deck, at, stored })
       if (!pts) return live;
       v = sampleShape(pts, phase);
     }
-    if (liveReads > 0) playing.set(key, [v]);
+    heard(shown, pos, () => playing.set(key, [v]));
     return v;
   });
   sig.widgetLive = true;
