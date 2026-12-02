@@ -12,7 +12,7 @@ import { warningWhere } from './eval-errors.mjs';
 import { parseMini, getStepsForCycle, warpSteps, stepLocs, joinLocs, withLocs, DIVISION_LABEL } from './mini.mjs';
 import {
   parseNoteValue, noteToMidi, degreeToMidi, midiToDegree, parseScaleName, quantizeToScale,
-  globalScale, scaleAtOctave, scaleParts, DEFAULT_SCALE, DEFAULT_SCALE_OCTAVE,
+  globalScale, scaleAtOctave, scaleParts, DEFAULT_SCALE, DEFAULT_SCALE_OCTAVE, ARP_ORDERS,
 } from './notes.mjs';
 import { parseShapePoints, serializeShapePoints, SHAPE_PRESETS, sampleShape, parseAutoPoints, sampleAutoPoints, parseBendPoints, sampleBendPoints, bendIsFlat, smoothShape } from './shape.mjs';
 import { grooveRef, resolveGroove, grooveTimeAt, grooveVelAt, grooveNameLike, looksLikeGrooveData, parseGroove, serializeGroove, setSessionGroove, sessionGroove, GROOVE_NAMES } from './groove.mjs';
@@ -191,6 +191,12 @@ export class Sig {
     // control they must be read per onset rather than imposing that grid. Everything else is read
     // off the step covering the position, where value and spans already travel together.
     this.eventAt = opts.eventAt ?? null;
+    // Reads this signal as the event an OUTSIDE pattern's onset strikes: `(cyclePos, k)`, k being
+    // which onset of that pattern it is, counted from cycle 0. Present only on a named-order .arp()
+    // and what is built from it by value maps and arithmetic: the stack plays one of its values per
+    // onset of whatever reads it - .struct(), a control like .clip(), an operator - and which one
+    // depends on how many onsets came before. Returns { value, locs, step }. See Sig#arp.
+    this.pickAt = opts.pickAt ?? null;
     // How this signal meets a pattern it is an OPERAND of: null (mix - its own triggers cut the
     // events), 'in' or 'squeeze'. Set only on the copy a binop modifier makes of its argument -
     // `.add.in(x)` - see binopModes and operandSteps.
@@ -488,7 +494,7 @@ export class Sig {
         const v = this.sample(t, cps, pos);
         return v == null ? null : fn(v);
       },
-      { stepsForCycle: mappedStepsForCycle, eventAt: mapEventAt(this, fn), ...this._meta() },
+      { stepsForCycle: mappedStepsForCycle, eventAt: mapEventAt(this, fn), pickAt: mapPickAt(this, fn), ...this._meta() },
     );
   }
 
@@ -739,6 +745,7 @@ export class Sig {
         ? new Sig((t, cps, pos) => sig.sample(srcTime(t), cps, pos == null ? undefined : srcTime(pos)), {
             stepsForCycle: warpSteps(sig.stepsForCycle, f),
             ...(sig.eventAt ? { eventAt: (cyclePos) => sig.eventAt(srcTime(cyclePos)) } : {}),
+            ...(sig.pickAt ? { pickAt: (cyclePos, k) => sig.pickAt(srcTime(cyclePos), k) } : {}),
             ...sig._meta(),
           })
         : sig;
@@ -1966,9 +1973,12 @@ export class Sig {
     // sampled in cycle-time (t=cyclePos, cps=1) - exact for mini/constant operands, approximate
     // for an LFO operand inside a note pattern. The continuous sample() path below stays in
     // real time, so param-signal math is always exact.
+    // An operand arpeggiated in a named order ("up") plays one of its values per event here (see Sig#pickAt).
+    const hostK = otherSig.pickAt && !otherSig.how && this.stepsForCycle ? hostOnsetCounter(this.stepsForCycle) : null;
     const stepsForCycle = this.stepsForCycle
       ? (cycle) => {
           const cycleSteps = mixableSteps(otherSig, cycle);
+          const kOf = hostK ? hostK(cycle) : null;
           const out = [];
           for (const s of this.stepsForCycle(cycle)) {
             if (s.value == null) {
@@ -2014,7 +2024,8 @@ export class Sig {
               // with no grid, under .in, is read at the event's onset.
               // A per-onset operand (choose/irand) with no layer here is read once, value and lit
               // atom together, as crossMerge reads one - so `.sub(choose("24", "0"))` lights its pick.
-              const picked = !otherSig.how && !layers.length && otherSig.eventAt ? readEvent(otherSig, cycle + at) : null;
+              const picked = kOf ? otherSig.pickAt(cycle + s.start, kOf(s))
+                : !otherSig.how && !layers.length && otherSig.eventAt ? readEvent(otherSig, cycle + at) : null;
               const b = picked ? picked.value
                 : !otherSig.how ? otherSig.sample(cycle + at, 1)
                 : otherSteps ? layers[0]?.value ?? null
@@ -2050,6 +2061,17 @@ export class Sig {
           return { value: fnAtPos(fn, cyclePos)(numericValue(a.value), numericValue(b.value)), locs: joinLocs(a, b) };
         }
       : null;
+    // A left side arpeggiated in a named order keeps playing one value per outside onset.
+    const pickAt = this.pickAt
+      ? (cyclePos, k) => {
+          const a = this.pickAt(cyclePos, k);
+          if (a.value == null) return a;
+          const b = otherSig.pickAt ? otherSig.pickAt(cyclePos, k) : readEvent(otherSig, cyclePos);
+          if (b.value == null) return { value: null, locs: joinLocs(a, b), step: null };
+          const value = fnAtPos(fn, cyclePos)(numericValue(a.value), numericValue(b.value));
+          return { value, locs: joinLocs(a, b), step: a.step ? { ...a.step, value } : null };
+        }
+      : null;
     return new Sig(
       (t, cps, pos) => {
         const a = this.sample(t, cps, pos);
@@ -2057,7 +2079,7 @@ export class Sig {
         const b = otherSig.sample(t, cps, pos);
         return b == null ? null : fn(numericValue(a), numericValue(b));
       },
-      { stepsForCycle, eventAt, ...this._meta() },
+      { stepsForCycle, eventAt, pickAt, ...this._meta() },
     );
   }
 
@@ -2953,7 +2975,22 @@ export class Sig {
   struct(bool, grid) {
     const triggers = triggerSource(bool, grid);
     const base = this.stepsForCycle;
+    const pickAt = this.pickAt;
     const stepsForCycle = (cycle) => {
+      // A chord arpeggiated in a named order ("up") plays one tone per trigger, in turn (see Sig#arp).
+      if (pickAt) {
+        const out = [];
+        for (const t of triggers.counted(cycle)) {
+          const ev = pickAt(cycle + t.start, t.k);
+          if (ev.value == null) continue;
+          const step = { ...(ev.step ?? {}), start: t.start, end: t.end, value: ev.value, cont: undefined };
+          const locs = joinLocs(ev, t);
+          if (locs.length) step.locs = locs;
+          else delete step.locs;
+          out.push(step);
+        }
+        return out;
+      }
       const srcSteps = base ? base(cycle) : null;
       const out = [];
       for (const t of triggers.steps(cycle)) {
@@ -3028,6 +3065,81 @@ export class Sig {
       return out;
     };
     return new Sig((t, cps, pos) => sampleViaSteps(stepsForCycle, t, cps, pos), { stepsForCycle, ...this._meta() });
+  }
+
+  // The named orders of .arp() ("up", "climb", "<up walk>" - see ARP_ORDERS): one tone of each
+  // stack per onset of whatever plays it, counted from cycle 0. A number in the pattern is a fixed
+  // index, as in an index arp. Read by an outside pattern through Sig#pickAt.
+  _arpOrder(name, text) {
+    // One name written out ("climb", or the mini() the editor wraps it in) is checked now; anything
+    // else is a pattern, read at each onset.
+    const fixedName = /^\s*[a-z]+\s*$/i.test(text) ? arpOrderName(text, true) : null;
+    const nameSig = fixedName ? null : toSignal(name);
+    const seed = nextAutoSeed();
+    const walk = walkPositions(seed);
+    const base = this.stepsForCycle;
+    const before = createTriggerCounter((c) => stackGroups(base(c)).filter((g) => !g.cont).length);
+    // Which onset a group is: a tie belongs to the onset before it.
+    const kOf = (cycle, groups, g) => before(cycle) + groups.filter((x) => !x.cont && x.start <= g.start + MIX_EPS).length - 1;
+    // Where the onset a tied group belongs to began, so it keeps the value that onset chose.
+    const onsetPos = (cycle, groups, g) => {
+      if (!g.cont) return cycle + g.start;
+      const earlier = groups.filter((x) => !x.cont && x.start < g.start - MIX_EPS);
+      if (earlier.length) return cycle + earlier[earlier.length - 1].start;
+      const prev = stackGroups(base(cycle - 1)).filter((x) => !x.cont);
+      return prev.length ? cycle - 1 + prev[prev.length - 1].start : cycle + g.start;
+    };
+    // One layer of `layers`, the k-th onset's in the order in force at `pos`.
+    const choose = (layers, k, pos) => {
+      const ev = fixedName ? { value: fixedName, locs: [] } : readEvent(nameSig, pos);
+      if (ev.value == null) return null; // a rest in the order pattern
+      const tones = stackOrder(layers);
+      const len = tones.length;
+      let step;
+      const index = Number(ev.value);
+      if (typeof ev.value === 'number' || (String(ev.value).trim() !== '' && Number.isFinite(index))) {
+        // A number among the names: that tone, every onset, wrapping by octaves as an index arp does.
+        const i = Math.round(index);
+        const tone = tones[wrapIndex(i, len)];
+        const pitch = pitchOf(tone.value);
+        step = withoutChord({ ...tone, value: Number.isFinite(pitch) ? pitch + 12 * Math.floor(i / len) : tone.value });
+      } else {
+        const order = arpOrderName(ev.value);
+        const cycle = Math.floor(pos);
+        step = withoutChord({ ...tones[arpOrderIndex(order, k, len, () => rngAtPos(cycle, pos - cycle, seed), walk)] });
+      }
+      const locs = joinLocs(step, ev);
+      if (locs.length) step.locs = locs;
+      return step;
+    };
+    const stepsForCycle = (cycle) => {
+      const groups = stackGroups(base(cycle));
+      const out = [];
+      for (const g of groups) {
+        const step = choose(g.layers, kOf(cycle, groups, g), onsetPos(cycle, groups, g));
+        if (step) out.push(step);
+      }
+      return out;
+    };
+    // Read by an outside onset: the stack sounding there, and the k-th of ITS onsets (or, asked
+    // with no count, this stack's own).
+    const pickAt = (cyclePos, k) => {
+      const cycle = Math.floor(cyclePos);
+      const cover = coveringSteps(base(cycle), cyclePos - cycle);
+      if (!cover.length) return { value: null, locs: [], step: null };
+      const top = cover.reduce((a, b) => (b.start > a.start ? b : a));
+      const layers = cover.filter((st) => Math.abs(st.start - top.start) < MIX_EPS);
+      let at = cyclePos;
+      if (k == null) {
+        const groups = stackGroups(base(cycle));
+        const g = groups.find((x) => Math.abs(x.start - top.start) < MIX_EPS) ?? { start: top.start, cont: false };
+        k = kOf(cycle, groups, g);
+        at = onsetPos(cycle, groups, g);
+      }
+      const step = choose(layers, k, at);
+      return step ? { value: step.value, locs: stepLocs(step), step } : { value: null, locs: [], step: null };
+    };
+    return new Sig((t, cps, pos) => sampleViaSteps(stepsForCycle, t, cps, pos), { stepsForCycle, pickAt, ...this._meta() });
   }
 
   /**
@@ -3226,6 +3338,17 @@ export class Sig {
    *
    * Octaves are MIDI octaves (+12), so on a DEGREE pattern apply `.scale()` first -
    * `n("[0,2,4]").scale("F minor").arp("0 1 2 3")` - or the wrap lands 12 scale steps up.
+   *
+   * NAMED ORDERS. `.arp("up")` walks each chord instead, one tone per onset, and carries on from
+   * cycle to cycle: "up", "down", "updown" (up then back down, the ends once), "downup", "climb"
+   * (two forward, one back), "climbupdown" (climbing up, then down), "random" (a seeded draw per
+   * onset) and "walk" (a random step to a neighbor each time). The onsets are those of whatever
+   * plays the chord - its own (`n("[0,2,4,6]*8").arp("updown")`), the pulses of a .struct() after
+   * it (`note("c3,e3,g3,b3").arp("climb").struct("x.e(5,8)")`), the events of the pattern it is a
+   * control or an operand of (`s("hh*8").clip("0.25,0.5,1,2".arp("random"))`) - counted from
+   * cycle 0, so a cycle always plays the same tones. The name may be a pattern, `"<up walk>"`; a
+   * number in it is that index every onset (`"<up 0>"`, a bar walking up and a bar on the root).
+   * A chord is walked low to high; values that aren't pitches keep the order they were written in.
    */
   arp(indices) {
     if (!this.stepsForCycle) {
@@ -3233,6 +3356,14 @@ export class Sig {
     }
     if (this.sampler) {
       throw new Error('[signal] .arp() reads the pattern\'s own notes - arpeggiate before .s(), e.g. note("[c3,e3,g3]").arp("0 1 2").s("pluck")');
+    }
+    // A named order anywhere in what was written makes it a walk (see _arpOrder); a single word
+    // that names none is a typo, said now rather than played as silence.
+    const text = typeof indices === 'string' ? indices : indices instanceof Sig ? (indices.constVal ?? indices.miniText) : null;
+    if (typeof text === 'string') {
+      const words = text.match(/[a-z]+/gi) ?? [];
+      if (words.some((w) => ARP_ORDERS.includes(w.toLowerCase()))) return this._arpOrder(indices, text);
+      if (/^\s*[a-z]+\s*$/i.test(text)) arpOrderName(text, true);
     }
     const idxSig = toSignal(indices);
     const base = this.stepsForCycle;
@@ -4734,7 +4865,7 @@ function mixedCont(step, other, start) {
 // A number, an LFO, or a within-cycle signal like irand()/choose() (whose stepsForCycle is only the
 // phase-0 draw, hence `eventAt`) has no triggers of its own - it is read per event instead.
 function mixableSteps(sig, cycle) {
-  return sig.stepsForCycle && !sig.eventAt ? seamedSteps(sig.stepsForCycle, cycle) : null;
+  return sig.stepsForCycle && !sig.eventAt && !sig.pickAt ? seamedSteps(sig.stepsForCycle, cycle) : null;
 }
 
 // An operand's steps as they meet ONE event of the pattern it's applied to - `base`, a step of
@@ -5140,6 +5271,124 @@ function readEvent(sig, cyclePos) {
   return { value: sig.sample(cyclePos, 1, cyclePos), locs: [] };
 }
 
+// Carries a named-order arp's reader (Sig#pickAt) through a value mapping, as mapEventAt below.
+function mapPickAt(sig, fn) {
+  if (!sig.pickAt) return null;
+  return (cyclePos, k) => {
+    const ev = sig.pickAt(cyclePos, k);
+    if (ev.value == null) return ev;
+    const value = fn(ev.value);
+    return { value, locs: ev.locs, step: ev.step ? { ...ev.step, value } : null };
+  };
+}
+
+// Which onset of the pattern `stepsFor` each of its steps belongs to, counted from cycle 0: an
+// onset is everything starting together (a chord is one), and a tie belongs to the onset it ties
+// from. What a named-order arp read by this pattern counts by (see Sig#pickAt).
+function hostOnsetCounter(stepsFor) {
+  const startsOf = (cycle) => {
+    const starts = [];
+    for (const st of stepsFor(cycle)) {
+      if (st.value == null || st.cont || st.start < 0 || st.start >= 1) continue;
+      if (!starts.some((t) => Math.abs(t - st.start) < MIX_EPS)) starts.push(st.start);
+    }
+    return starts;
+  };
+  const before = createTriggerCounter((c) => startsOf(c).length);
+  return (cycle) => {
+    const k0 = before(cycle);
+    const starts = startsOf(cycle);
+    return (st) => k0 + starts.filter((t) => t <= st.start + MIX_EPS).length - 1;
+  };
+}
+
+// The position in a chord of `n` each of .arp()'s named orders (ARP_ORDERS) takes at the k-th onset.
+const warnedOrders = new Set();
+
+// An order name as written, or (unknown) an error at evaluation for a fixed one and a warning and
+// "up" for one a pattern reaches.
+function arpOrderName(v, fixed = false) {
+  const name = String(v).trim().toLowerCase();
+  if (ARP_ORDERS.includes(name)) return name;
+  const msg = `[signal] .arp("${String(v).trim()}") - an arp takes indices ("0 1 2") or an order: ${ARP_ORDERS.join(', ')}`;
+  if (fixed) throw new Error(msg);
+  if (!warnedOrders.has(name)) {
+    warnedOrders.add(name);
+    warnUser(`${msg}. Playing "up".`);
+  }
+  return 'up';
+}
+
+// A value's pitch, or NaN when it isn't one.
+function pitchOf(v) {
+  try {
+    return parseNoteValue(v);
+  } catch {
+    return NaN;
+  }
+}
+
+const wrapIndex = (a, n) => ((a % n) + n) % n;
+// Up to the top and back down, the ends played once: 0 1 2 3 2 1 0 1 ...
+const bounceIndex = (j, n) => {
+  const p = 2 * n - 2;
+  const m = wrapIndex(j, p);
+  return m < n ? m : p - m;
+};
+// Two forward, one back: 0 1 2, 1 2 3, 2 3 4, ...
+const climbIndex = (k) => Math.floor(k / 3) + wrapIndex(k, 3);
+
+function arpOrderIndex(name, k, n, draw, walk) {
+  if (n <= 1) return 0;
+  switch (name) {
+    case 'down': return n - 1 - wrapIndex(k, n);
+    case 'updown': return bounceIndex(k, n);
+    case 'downup': return n - 1 - bounceIndex(k, n);
+    case 'climb': return wrapIndex(climbIndex(k), n);
+    case 'climbupdown': return bounceIndex(climbIndex(k), n);
+    case 'random': return Math.min(n - 1, Math.floor(draw() * n));
+    case 'walk': return bounceIndex(walk(k), n);
+    default: return wrapIndex(k, n);
+  }
+}
+
+// "walk"'s position at onset k: a seeded step of one either way per onset from 0, remembered as
+// it is worked out.
+function walkPositions(seed) {
+  const up = [0];
+  const down = [0];
+  const stepAt = (i) => (rngAtPos(i, 0, seed) < 0.5 ? -1 : 1);
+  return (k) => {
+    if (k >= 0) {
+      while (up.length <= k) up.push(up[up.length - 1] + stepAt(up.length));
+      return up[k];
+    }
+    while (down.length <= -k) down.push(down[down.length - 1] - stepAt(-down.length));
+    return down[-k];
+  };
+}
+
+// A cycle's steps as stacks: everything starting together, in time order. `cont` when every layer
+// is a tie from before.
+function stackGroups(steps) {
+  const groups = [];
+  const sounding = steps.filter((st) => st.value != null && st.start >= 0 && st.start < 1).sort((a, b) => a.start - b.start);
+  for (const st of sounding) {
+    const last = groups[groups.length - 1];
+    if (last && Math.abs(last.start - st.start) < MIX_EPS) last.layers.push(st);
+    else groups.push({ start: st.start, layers: [st] });
+  }
+  for (const g of groups) g.cont = g.layers.every((st) => st.cont);
+  return groups;
+}
+
+// A stack low to high, as .arp() reads a chord; written order when its values aren't all pitches.
+function stackOrder(layers) {
+  const keyed = layers.map((st) => ({ st, key: pitchOf(st.value) }));
+  if (keyed.some((x) => !Number.isFinite(x.key))) return layers;
+  return keyed.sort((a, b) => a.key - b.key).map((x) => x.st);
+}
+
 // Carries a per-onset reader (Sig#eventAt) through a value mapping, so a signal with no honest
 // grid stays readable per event after .mapValue()/note()/n() have transformed it. Null - the
 // common case - when the source has no reader of its own to carry.
@@ -5343,7 +5592,17 @@ function placeDegreeChords(sig, apply, names, scaleName) {
     if (root == null) return { ...st, value: null, chord: shape };
     return rerootChordStep({ ...st, chord: { ...shape, key: root.name } }, root.midi, 'note') ?? { ...st, value: null, chord: shape };
   });
-  return new Sig((t, cps, pos) => sampleViaSteps(stepsForCycle, t, cps, pos), { stepsForCycle, ...mapped._meta() });
+  // A chord arpeggiated in a named order is still read one tone per outside onset, placed in the key.
+  const pickAt = sig.pickAt
+    ? (cyclePos, k) => {
+        const ev = sig.pickAt(cyclePos, k);
+        if (ev.value == null) return ev;
+        const placed = toMidi(Number(ev.value), cyclePos);
+        const value = placed ? placed.midi : null;
+        return { value, locs: ev.locs, step: ev.step && value != null ? withoutChord({ ...ev.step, value }) : null };
+      }
+    : null;
+  return new Sig((t, cps, pos) => sampleViaSteps(stepsForCycle, t, cps, pos), { stepsForCycle, pickAt, ...mapped._meta() });
 }
 
 // A step with no chord on it - what the chord-shaping methods leave once they have fixed the notes.
@@ -6002,7 +6261,26 @@ function crossMerge(baseStepsForCycle, ctlSig, stamp = null) {
   // LFO) has nothing to cross-product, and even a patterned one leaves an event untouched where its
   // own value is a rest or non-numeric. `.speed("1 2").speed(0.5)` is 0.5 twice, not 1 then 2.
   const clear = stamp?.clear ?? ((step) => step);
-  if (!ctlSig?.stepsForCycle) return (cycle) => baseStepsForCycle(cycle).map(clear);
+  if (!ctlSig?.stepsForCycle && !ctlSig?.pickAt) return (cycle) => baseStepsForCycle(cycle).map(clear);
+  // A control arpeggiated in a named order ("up") plays one of its values per event, in turn (see Sig#pickAt).
+  if (ctlSig.pickAt) {
+    const hostK = hostOnsetCounter(baseStepsForCycle);
+    return (cycle) => {
+      const kOf = hostK(cycle);
+      const out = [];
+      for (const s of baseStepsForCycle(cycle)) {
+        if (s.value == null) continue;
+        const ev = ctlSig.pickAt(cycle + s.start, kOf(s));
+        if (ev.value == null) continue;
+        const step = clear({ ...s });
+        const locs = joinLocs(s, ev);
+        if (locs.length) step.locs = locs;
+        if (stamp) stamp(step, ev.value);
+        out.push(step);
+      }
+      return out;
+    };
+  }
   // A control that varies within the cycle (choose/irand) has no honest grid to cross-product -
   // its stepsForCycle is only the phase-0 draw - so the base keeps its own structure and the
   // control is read at each onset instead, exactly as a continuous control is. Both the merged

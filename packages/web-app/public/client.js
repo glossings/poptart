@@ -3857,6 +3857,15 @@ function scaleNameHints(cur, typed) {
 }
 
 // The keys argument of .scale(name, " / .sc(octave, " - how live MIDI keys map into a tuning.
+// Inside .arp(" → the named orders. The string is mini notation ("<up walk>"), so only the word
+// under the cursor is completed; indices need no list.
+function arpOrderHints(cur, typed) {
+  const token = typed.match(/[A-Za-z]*$/)[0];
+  const pool = (notesMod?.ARP_ORDER_INFO ?? []).map((o) => ({ key: o.name, label: `${o.name} · ${o.desc}` }));
+  const matches = token ? rankedMatches(pool, token, pool.length) : pool;
+  return hintResult(cur, token, matches.map((item) => ({ text: item.key, displayText: item.label })));
+}
+
 function scaleKeysHints(cur, typed) {
   const pool = [
     { key: 'steps', label: 'steps · each key the next step of the tuning' },
@@ -4057,6 +4066,10 @@ function poptartHint(editor) {
   // mini notation (`.preset("<init growl>")`), so only the word under the cursor is completed.
   m = before.match(/\.\s*preset\s*\(\s*["']([^"']*)$/);
   if (m) return presetNameHints(cur, m[1], before.length, editor);
+
+  // Inside the string of .arp(" → its named orders.
+  m = before.match(/\.arp\s*\(\s*["']([^"']*)$/);
+  if (m) return arpOrderHints(cur, m[1]);
 
   // Inside the preset string of character(" → its presets.
   m = before.match(/(?<![\w$.])character\s*\(\s*["']([^"']*)$/);

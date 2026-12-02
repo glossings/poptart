@@ -1,5 +1,5 @@
 // An option with a space in its name, written bare: `.param("Osc 2 Warp Mode", "fm osc")`,
-// `.param("Length", "4 bars")`, `.param("Scale", "D hirajoshi")`. Read as mini notation each was
+// `.param("Length", "4 bars")`, `.param("Scale", "D notascale")`. Read as mini notation each was
 // two steps - "fm" then "osc", "lowpass" then option 24 - so the device got the wrong value, at
 // times with nothing said. A string that names an option whole is that option; plain words that
 // are each an option are still the pattern they spell; anything else reaches the engine as written,
@@ -89,17 +89,17 @@ test('a scale with a space in it is one scale, unquoted', () => {
     assert.equal(lists.length, 1);
     assert.equal(lists[0].label, 'D dorian');
     assert.equal(lists[0].list[0], 62, 'rooted on D');
-    // Without the engine's list path it is still one name, never "D" then "hirajoshi".
+    // Without the engine's list path it is still one name, never "D" then "dorian".
     assert.deepEqual(uniq(sent('note("c").fx("Resonator").param("Scale", "D dorian")', 'Scale')), ['D dorian']);
     // A scale that is no scale is still one name, so the line about it says what was written.
     const said = [];
     core.setPatternWarn((m) => said.push(m));
     try {
-      sent('note("c").fx("Resonator").param("Scale", "D hirajoshi")', 'scale', { listParams });
+      sent('note("c").fx("Resonator").param("Scale", "D notascale")', 'scale', { listParams });
     } finally {
       core.setPatternWarn(null);
     }
-    assert.ok(said.some((l) => /"D hirajoshi"/.test(l)), `a visible line naming it whole: ${said}`);
+    assert.ok(said.some((l) => /"D notascale"/.test(l)), `a visible line naming it whole: ${said}`);
   } finally {
     registerDeviceParams([]);
   }

@@ -63,6 +63,133 @@ const SCALE_ALIASES = {
   melodicminor: 'melodicMinor',
 };
 
+// The scale names the wider live-coding world writes - the music-theory library's dictionary, with
+// its spellings, so a name written for another pattern language reads the same here: each entry is
+// [name, intervals, ...other names]. A name of several words is written with spaces, colons or
+// hyphens ("c whole tone", "c:whole:tone", "c whole-tone"); case, spaces, hyphens, colons and
+// apostrophes don't matter when it is looked up.
+const NAMED_SCALES = [
+["major pentatonic", [0, 2, 4, 7, 9], "pentatonic"],
+  ["major", [0, 2, 4, 5, 7, 9, 11], "ionian"],
+  ["minor", [0, 2, 3, 5, 7, 8, 10], "aeolian"],
+  ["major blues", [0, 2, 3, 4, 7, 9]],
+  ["minor blues", [0, 3, 5, 6, 7, 10], "blues"],
+  ["melodic minor", [0, 2, 3, 5, 7, 9, 11]],
+  ["harmonic minor", [0, 2, 3, 5, 7, 8, 11]],
+  ["bebop", [0, 2, 4, 5, 7, 9, 10, 11]],
+  ["diminished", [0, 2, 3, 5, 6, 8, 9, 11], "whole-half diminished"],
+  ["dorian", [0, 2, 3, 5, 7, 9, 10]],
+  ["lydian", [0, 2, 4, 6, 7, 9, 11]],
+  ["mixolydian", [0, 2, 4, 5, 7, 9, 10], "dominant"],
+  ["phrygian", [0, 1, 3, 5, 7, 8, 10]],
+  ["locrian", [0, 1, 3, 5, 6, 8, 10]],
+  ["ionian pentatonic", [0, 4, 5, 7, 11]],
+  ["mixolydian pentatonic", [0, 4, 5, 7, 10], "indian"],
+  ["ritusen", [0, 2, 5, 7, 9]],
+  ["egyptian", [0, 2, 5, 7, 10]],
+  ["neopolitan major pentatonic", [0, 4, 5, 6, 10]],
+  ["vietnamese 1", [0, 3, 5, 7, 8]],
+  ["pelog", [0, 1, 3, 7, 8]],
+  ["kumoijoshi", [0, 1, 5, 7, 8]],
+  ["hirajoshi", [0, 2, 3, 7, 8]],
+  ["iwato", [0, 1, 5, 6, 10]],
+  ["in-sen", [0, 1, 5, 7, 10]],
+  ["lydian pentatonic", [0, 4, 6, 7, 11], "chinese"],
+  ["malkos raga", [0, 3, 5, 8, 10]],
+  ["locrian pentatonic", [0, 3, 5, 6, 10], "minor seven flat five pentatonic"],
+  ["minor pentatonic", [0, 3, 5, 7, 10], "vietnamese 2"],
+  ["minor six pentatonic", [0, 3, 5, 7, 9]],
+  ["flat three pentatonic", [0, 2, 3, 7, 9], "kumoi"],
+  ["flat six pentatonic", [0, 2, 4, 7, 8]],
+  ["scriabin", [0, 1, 4, 7, 9]],
+  ["whole tone pentatonic", [0, 4, 6, 8, 10]],
+  ["lydian #5P pentatonic", [0, 4, 6, 8, 11]],
+  ["lydian dominant pentatonic", [0, 4, 6, 7, 10]],
+  ["minor #7M pentatonic", [0, 3, 5, 7, 11]],
+  ["super locrian pentatonic", [0, 3, 4, 6, 10]],
+  ["minor hexatonic", [0, 2, 3, 5, 7, 11]],
+  ["augmented", [0, 3, 4, 7, 8, 11]],
+  ["piongio", [0, 2, 5, 7, 9, 10]],
+  ["prometheus neopolitan", [0, 1, 4, 6, 9, 10]],
+  ["prometheus", [0, 2, 4, 6, 9, 10]],
+  ["mystery #1", [0, 1, 4, 6, 8, 10]],
+  ["six tone symmetric", [0, 1, 4, 5, 8, 9]],
+  ["whole tone", [0, 2, 4, 6, 8, 10], "messiaen's mode #1"],
+  ["messiaen's mode #5", [0, 1, 5, 6, 7, 11]],
+  ["locrian major", [0, 2, 4, 5, 6, 8, 10], "arabian"],
+  ["double harmonic lydian", [0, 1, 4, 6, 7, 8, 11]],
+  ["altered", [0, 1, 3, 4, 6, 8, 10], "super locrian", "diminished whole tone", "pomeroy"],
+  ["locrian #2", [0, 2, 3, 5, 6, 8, 10], "half-diminished", "aeolian b5"],
+  ["mixolydian b6", [0, 2, 4, 5, 7, 8, 10], "melodic minor fifth mode", "hindu"],
+  ["lydian dominant", [0, 2, 4, 6, 7, 9, 10], "lydian b7", "overtone"],
+  ["lydian augmented", [0, 2, 4, 6, 8, 9, 11]],
+  ["dorian b2", [0, 1, 3, 5, 7, 9, 10], "phrygian #6", "melodic minor second mode"],
+  ["ultralocrian", [0, 1, 3, 4, 6, 8, 9], "superlocrian bb7", "superlocrian diminished"],
+  ["locrian 6", [0, 1, 3, 5, 6, 9, 10], "locrian natural 6", "locrian sharp 6"],
+  ["augmented heptatonic", [0, 3, 4, 5, 7, 8, 11]],
+  ["dorian #4", [0, 2, 3, 6, 7, 9, 10], "ukrainian dorian", "romanian minor", "altered dorian"],
+  ["lydian diminished", [0, 2, 3, 6, 7, 9, 11]],
+  ["leading whole tone", [0, 2, 4, 6, 8, 10, 11]],
+  ["lydian minor", [0, 2, 4, 6, 7, 8, 10]],
+  ["phrygian dominant", [0, 1, 4, 5, 7, 8, 10], "spanish", "phrygian major"],
+  ["balinese", [0, 1, 3, 5, 7, 8, 11]],
+  ["neopolitan major", [0, 1, 3, 5, 7, 9, 11]],
+  ["harmonic major", [0, 2, 4, 5, 7, 8, 11]],
+  ["double harmonic major", [0, 1, 4, 5, 7, 8, 11], "gypsy"],
+  ["hungarian minor", [0, 2, 3, 6, 7, 8, 11]],
+  ["hungarian major", [0, 3, 4, 6, 7, 9, 10]],
+  ["oriental", [0, 1, 4, 5, 6, 9, 10]],
+  ["flamenco", [0, 1, 3, 4, 6, 7, 10]],
+  ["todi raga", [0, 1, 3, 6, 7, 8, 11]],
+  ["persian", [0, 1, 4, 5, 6, 8, 11]],
+  ["enigmatic", [0, 1, 4, 6, 8, 10, 11]],
+  ["major augmented", [0, 2, 4, 5, 8, 9, 11], "major #5", "ionian augmented", "ionian #5"],
+  ["lydian #9", [0, 3, 4, 6, 7, 9, 11]],
+  ["messiaen's mode #4", [0, 1, 2, 5, 6, 7, 8, 11]],
+  ["purvi raga", [0, 1, 4, 5, 6, 7, 8, 11]],
+  ["spanish heptatonic", [0, 1, 3, 4, 5, 7, 8, 10]],
+  ["bebop minor", [0, 2, 3, 4, 5, 7, 9, 10]],
+  ["bebop major", [0, 2, 4, 5, 7, 8, 9, 11]],
+  ["bebop locrian", [0, 1, 3, 5, 6, 7, 8, 10]],
+  ["minor bebop", [0, 2, 3, 5, 7, 8, 10, 11]],
+  ["ichikosucho", [0, 2, 4, 5, 6, 7, 9, 11]],
+  ["minor six diminished", [0, 2, 3, 5, 7, 8, 9, 11]],
+  ["half-whole diminished", [0, 1, 3, 4, 6, 7, 9, 10], "dominant diminished", "messiaen's mode #2"],
+  ["kafi raga", [0, 3, 4, 5, 7, 9, 10, 11]],
+  ["messiaen's mode #6", [0, 2, 4, 5, 6, 8, 10, 11]],
+  ["composite blues", [0, 2, 3, 4, 5, 6, 7, 9, 10]],
+  ["messiaen's mode #3", [0, 2, 3, 4, 6, 7, 8, 10, 11]],
+  ["messiaen's mode #7", [0, 1, 2, 3, 5, 6, 7, 8, 9, 11]],
+  ["chromatic", [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]],
+  // Not in that dictionary: the shapes step sequencers offer alongside it.
+  ['tetratonic', [0, 4, 7, 11]],
+  ['hex aeolian', [0, 3, 5, 7, 8, 10]],
+  ['hex dorian', [0, 2, 3, 5, 7, 10]],
+  ['fifths', [0, 7]],
+  ['octaves', [0]],
+];
+
+// A scale name as it is looked up: lower case, with the separators a name may be written with gone.
+const scaleKey = (name) => String(name).toLowerCase().replace(/[\s\-_:'"`]/g, '');
+
+// Every name a mode may be called -> its intervals. The names above (and their aliases) come first,
+// so a name both spell keeps the meaning it always had here.
+const MODES = new Map();
+for (const [name, intervals] of Object.entries(SCALE_INTERVALS)) MODES.set(scaleKey(name), intervals);
+for (const [alias, name] of Object.entries(SCALE_ALIASES)) MODES.set(scaleKey(alias), SCALE_INTERVALS[name]);
+for (const [name, intervals, ...aliases] of NAMED_SCALES) {
+  for (const n of [name, ...aliases]) if (!MODES.has(scaleKey(n))) MODES.set(scaleKey(n), intervals);
+}
+
+/** The intervals a mode name (one word or several) stands for, or undefined. */
+function namedMode(words) {
+  const found = MODES.get(scaleKey(words.join(' ')));
+  if (found || words.length > 1) return found;
+  // A single word, read as it always was: letters only, so "minor7" still finds minor.
+  const key = (words[0] ?? '').toLowerCase().replace(/[^a-z]/g, '');
+  return SCALE_INTERVALS[SCALE_ALIASES[key] ?? key];
+}
+
 // ---------------------------------------------------------------------------------------------
 // Tunings. A scale is a root plus `intervals` - each degree's distance above the root in
 // SEMITONES - and a `period`, the interval it repeats at (12, an octave, unless the tuning says
@@ -150,9 +277,35 @@ export function tuningNames() {
   return [...TUNINGS.keys()];
 }
 
+/**
+ * The orders .arp() walks a chord in by name, each with what it plays (for completions): one tone
+ * per onset, carrying on from cycle to cycle. See Sig#arp.
+ */
+export const ARP_ORDER_INFO = Object.freeze([
+  { name: 'up', desc: 'low to high' },
+  { name: 'down', desc: 'high to low' },
+  { name: 'updown', desc: 'up, then back down' },
+  { name: 'downup', desc: 'down, then back up' },
+  { name: 'climb', desc: 'two forward, one back' },
+  { name: 'climbupdown', desc: 'climbing up, then down' },
+  { name: 'random', desc: 'a random tone each time' },
+  { name: 'walk', desc: 'a random step to a neighbor' },
+]);
+export const ARP_ORDERS = Object.freeze(ARP_ORDER_INFO.map((o) => o.name));
+
 /** The named modes, each with its note count (for completions). Aliases are left out. */
 export function modeNames() {
-  return Object.entries(SCALE_INTERVALS).map(([name, intervals]) => ({ name, size: intervals.length }));
+  const out = Object.entries(SCALE_INTERVALS).map(([name, intervals]) => ({ name, size: intervals.length }));
+  const listed = new Set(out.map((m) => scaleKey(m.name)));
+  // The dictionary's names, spelled as one word a scale name can hold ("whole-tone").
+  for (const [name, intervals, ...aliases] of NAMED_SCALES) {
+    for (const n of [name, ...aliases]) {
+      if (listed.has(scaleKey(n))) continue;
+      listed.add(scaleKey(n));
+      out.push({ name: n.replace(/'/g, '').replace(/\s+/g, '-'), size: intervals.length });
+    }
+  }
+  return out;
 }
 
 /** Every registered tuning as data - what the host hands the editor, which parses scale names too. */
@@ -186,11 +339,11 @@ function resolveMode(words, scaleName) {
     return { intervals: steps.map((k) => k * step), period: 12 };
   }
   if (words.length > 1 || isScalaPitch(first ?? '')) {
-    if (!words.every(isScalaPitch)) return null;
-    return tuningFromPitches(words, `"${scaleName}"`);
+    if (words.every(isScalaPitch)) return tuningFromPitches(words, `"${scaleName}"`);
+    const named = namedMode(words); // a name of several words: "whole tone"
+    return named ? { intervals: named, period: 12 } : null;
   }
-  const key = (first ?? '').toLowerCase().replace(/[^a-z]/g, '');
-  const intervals = SCALE_INTERVALS[SCALE_ALIASES[key] ?? key];
+  const intervals = namedMode(words);
   if (intervals) return { intervals, period: 12 };
   return TUNINGS.get(tuningKey(first ?? '')) ?? null;
 }

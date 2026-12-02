@@ -31,7 +31,12 @@
         <p>
           A scale is <code>"root mode"</code>: <code>"F minor"</code>, <code>"c dorian"</code>,
           <code>"Bb mixolydian"</code>. The modes, pentatonics, blues, harmonic and melodic minor and
-          chromatic are there, with the usual aliases. <code>"F2:minor"</code> is the same scale, and that
+          chromatic are there, with the usual aliases, and so are the wider family:
+          <code>hirajoshi</code>, <code>kumoi</code>, <code>iwato</code>, <code>in-sen</code>,
+          <code>pelog</code>, <code>whole tone</code>, <code>super locrian</code>, <code>tetratonic</code>,
+          <code>hex aeolian</code>, <code>hex dorian</code>, <code>fifths</code>, <code>octaves</code> and
+          many more. A name of several words takes spaces, colons or hyphens:
+          <code>"c:whole:tone"</code>. <code>"F2:minor"</code> is the same scale, and that
           spelling can be patterned like any other argument: <code>.scale("&lt;F2:minor Ab2:major&gt;")</code>
           changes scale each cycle.
         </p>
@@ -103,12 +108,48 @@ lead: n("0 2 4 7").sc(5).synth("FM").vel(0.7).postgain(0.6)</code></pre>
           A voicing keeps its shape through <code>.inv()</code> and <code>.lead()</code>: a drop-2 chord
           stays a drop-2 chord, just on another inversion. An <code>.inv()</code> after
           <code>.lead()</code> inverts from the voicing it chose. All of them work on any chord, whether
-          it came from <code>.chord()</code>, <code>"[c3,e3,g3]"</code> or a piano roll.
+          it came from <code>.chord()</code>, <code>"c3,e3,g3"</code> or a piano roll.
         </p>
         <pre data-run><code>setscale("C major")
 
 keys: n("&lt;0 5 3 4&gt;").sc(3).chord(7).voicing("drop2").lead()
   .synth("Wavetable").postgain(0.35)</code></pre>
+
+        <h2 id="arp-orders">Arpeggios that walk</h2>
+        <p>
+          Instead of writing a line note by note, write the notes it is made of and let
+          <code>.arp()</code> decide how it plays. Given an order instead of indices, it plays one note
+          of the chord per onset, walking it, and carries on from bar to bar.
+        </p>
+        <pre data-run><code>lead: note("c3,eb3,g3,bb3,c4").arp("climb").struct("x.e(5,8)")
+  .synth("FM").vel(0.7).postgain(0.5)</code></pre>
+        <table>
+          <tr><th>Order</th><th>Plays</th></tr>
+          <tr><td><code>up</code> · <code>down</code></td><td>low to high, or high to low, round and round</td></tr>
+          <tr><td><code>updown</code> · <code>downup</code></td><td>to one end and back</td></tr>
+          <tr><td><code>climb</code></td><td>two forward, one back</td></tr>
+          <tr><td><code>climbupdown</code></td><td>climbing up, then climbing down</td></tr>
+          <tr><td><code>random</code></td><td>a random note each time, the same every time the song plays</td></tr>
+          <tr><td><code>walk</code></td><td>a random step to a neighbor each time</td></tr>
+        </table>
+        <p>
+          The onsets counted are those of whatever plays the chord: the pulses of a
+          <code>.struct()</code> after it, the hits of the pattern it is a control for, or the
+          chord's own. The order can be patterned, <code>"&lt;up walk&gt;"</code>, and a stack of any
+          values walks the same way:
+        </p>
+        <pre data-run><code>setscale("A minor")
+
+keys: n("[0,2,4,6]*8").arp("updown").sc(4).synth("Wavetable")
+  .clip("0.25,0.5,1,2".arp("random")).postgain(0.4)</code></pre>
+        <p>
+          To move the whole walk through the scale over the bars, add scale steps to it:
+          <code>.add(n("&lt;0 1 2 1&gt;"))</code> is up a step each bar and back, in the song's key.
+        </p>
+        <pre data-run><code>setscale("D dorian")
+
+lead: note("d3,f3,a3,c4").arp("walk").struct("x*8").add(n("&lt;0 1 2 1&gt;"))
+  .synth("FM").vel(0.6).postgain(0.5)</code></pre>
       </main>
     </div>
     <!-- The chapter list, the pager, chords written for this platform, colored and playable code,

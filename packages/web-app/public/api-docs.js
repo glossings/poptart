@@ -481,7 +481,7 @@ const API_DOCS = {
   },
   ply: { kind: 'method', sig: 'ply(reps, fn)', desc: 'Repeats each event reps times within its step; fn changes the nth repeat.', eg: '.ply(3, (x, n) => x.add(n * 12))' },
   echo: { kind: 'method', sig: 'echo(reps, time, fn)', desc: 'Repeats each event reps times, time cycles apart; fn changes the nth repeat.', eg: '.echo(4, 1/8, (x, n) => x.gain(0.6 ** n))' },
-  arp: { kind: 'method', sig: 'arp(indices)', desc: 'Plays each chord one note at a time, in the order of the indices.', eg: 'note("[c3,e3,g3]").arp("0 1 2 1")' },
+  arp: { kind: 'method', sig: 'arp(order)', desc: 'Plays each chord one note at a time, by indices ("0 2 1") or an order ("up", "climb").', eg: 'note("c3,e3,g3").arp("updown")' },
   chord: {
     kind: 'both',
     sig: 'chord(quality)',
