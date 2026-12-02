@@ -2487,6 +2487,46 @@ test('Resonator follows held notes the same on both engines, ringing out what is
   }
 });
 
+test('Resonator weighs its bands by its filter the same on both engines, the cutoff swept, in sustain and choke', { skip: compiler ? false : 'no clang++' }, () => {
+  const binary = buildHarness(devices);
+  const { device } = devices.find((d) => d.id === 'Resonator');
+  const frames = BLOCK * 96;
+  const input = testSignal(frames, 2, 17);
+  // The cutoff on a signal, as an lfo patched onto it would move it: 100 Hz to 20 kHz and back.
+  const cutoffIndex = device.params.findIndex((p) => p.id === 'cutoff');
+  const sweep = Float32Array.from({ length: frames }, (_, i) => Math.fround(100 * Math.pow(200, 0.5 - 0.5 * Math.cos((2 * Math.PI * 3 * i) / SAMPLE_RATE))));
+  const file = writeFile(path.join(WORK, 'Resonator-cutoff.f32'), sweep);
+  for (const set of [
+    { resonance: 0.7 },
+    { filtermode: 1, resonance: 0.4, decay: 3 },
+    { slope: 0.5, resonance: 1, drift: 1, spread: 0.5 },
+    { slope: 1, filtermode: 1, mode: 2, stereo: 1 },
+    { slope: 0.3, resonance: 0.2, ringtilt: 0.6, filtermode: 1 },
+  ]) {
+    const settings = device.params.map((p) => (p.id in set ? set[p.id] : p.default));
+    const mine = runNative(binary, { id: 'Resonator', values: settings, input, frames, moving: [{ param: cutoffIndex, file }] });
+    const theirs = runBrowserBank(device, { values: settings, input, frames, moving: { id: 'cutoff', values: sweep } });
+    const { rmsA } = compare('Resonator', `with the cutoff swept at ${JSON.stringify(set)}`, mine, theirs);
+    assert.ok(rmsA > 1e-3, 'Resonator with the cutoff swept: nothing came out');
+  }
+  // On held notes, the cutoff closing mid-ring in each mode.
+  const notes = [
+    { frame: 0, note: 57, velocity: 0.9 },
+    { frame: BLOCK * 3 + 17, note: 76, velocity: 0.7 },
+    { frame: BLOCK * 30 + 5, note: 57, velocity: 0 },
+    { frame: BLOCK * 50 + 90, note: 88.5, velocity: 1 },
+  ];
+  for (const set of [{ decay: 3 }, { decay: 3, filtermode: 1 }, { decay: 2, filtermode: 1, slope: 0.7, resonance: 0.5, drift: 0.8 }]) {
+    const settings = device.params.map((p) => (p.id in set ? set[p.id] : p.default));
+    const changes = [{ frame: BLOCK * 20, id: 'cutoff', value: 300 }, { frame: BLOCK * 60, id: 'cutoff', value: 5000 }];
+    const extra = changes.flatMap((c) => ['-P', `${c.frame}:${cutoffIndex}:${c.value}`]);
+    const mine = runNative(binary, { id: 'Resonator', values: settings, input, frames, notes, extra });
+    const theirs = runBrowserBank(device, { values: settings, input, frames, notes, changes });
+    const { rmsA } = compare('Resonator', `on held notes, the cutoff closing, at ${JSON.stringify(set)}`, mine, theirs);
+    assert.ok(rmsA > 1e-3, 'Resonator on held notes with the cutoff closing: nothing came out');
+  }
+});
+
 // ---- the desktop makes room before it is needed -------------------------------------------------
 //
 // A device on the server grows its arrays in a work round that can take many blocks. The browser
@@ -2555,7 +2595,9 @@ for (const id of ['Filterbank', 'Resonator']) {
     const file = writeFile(path.join(WORK, `${id}-report-shape.f32`), values);
     const levels = device.params.findIndex((p) => p.id === 'levels');
     const lv = writeFile(path.join(WORK, `${id}-report-levels.f32`), levelsTable);
-    const settings = device.params.map((p) => (p.id === 'levels' ? 1 : p.id === 'mode' ? 1 : p.id === 'tilt' ? 9 : p.default));
+    // The Resonator's filter on too, so the levels reported are weighted.
+    const set = { levels: 1, mode: 1, tilt: 9, cutoff: 2500, resonance: 0.5, slope: 0.2 };
+    const settings = device.params.map((p) => (p.id in set ? set[p.id] : p.default));
     const input = testSignal(frames, 2, 8);
     const reportFile = path.join(WORK, `${id}-report.f32`);
     runNative(binary, { id, values: settings, input, frames, moving: [{ param: shapeIndex, file }], shapes: [{ param: levels, slot: 1, file: lv }], report: reportFile });

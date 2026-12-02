@@ -13283,6 +13283,66 @@
           "ui": "knob",
           "group": "Tuning",
           "rate": "a"
+        },
+        {
+          "id": "cutoff",
+          "name": "Cutoff",
+          "min": 20,
+          "max": 20000,
+          "default": 20000,
+          "step": 0,
+          "curve": "exp",
+          "curveExp": 2,
+          "unit": "Hz",
+          "ui": "knob",
+          "group": "Filter",
+          "rate": "k"
+        },
+        {
+          "id": "resonance",
+          "name": "Resonance",
+          "min": 0,
+          "max": 1,
+          "default": 0,
+          "step": 0,
+          "curve": "lin",
+          "curveExp": 2,
+          "unit": "",
+          "ui": "knob",
+          "group": "Filter",
+          "rate": "k"
+        },
+        {
+          "id": "slope",
+          "name": "Slope",
+          "min": 0,
+          "max": 1,
+          "default": 0,
+          "step": 0,
+          "curve": "lin",
+          "curveExp": 2,
+          "unit": "",
+          "ui": "knob",
+          "group": "Filter",
+          "rate": "k"
+        },
+        {
+          "id": "filtermode",
+          "name": "Filter mode",
+          "min": 0,
+          "max": 1,
+          "default": 0,
+          "step": 1,
+          "curve": "lin",
+          "curveExp": 2,
+          "unit": "",
+          "ui": "enum",
+          "group": "Filter",
+          "rate": "k",
+          "options": [
+            "sustain",
+            "choke"
+          ]
         }
       ],
       "presets": {
@@ -13339,6 +13399,12 @@
           "ringtilt": -0.6,
           "tilt": -6,
           "mix": 0.5
+        },
+        "sweep": {
+          "cutoff": 800,
+          "resonance": 0.6,
+          "decay": 3,
+          "mix": 0.6
         }
       }
     },

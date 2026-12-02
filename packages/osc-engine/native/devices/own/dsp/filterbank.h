@@ -23,6 +23,13 @@ constexpr double kFbPi = 3.141592653589793;
 constexpr double kFbSqrt2 = 1.4142135623730951;
 
 inline double fbClamp01(double x) { return x < 0 ? 0 : (x > 1 ? 1 : x); }
+/** Where the top of Cutoff starts carrying the corner past the top of the range. */
+constexpr double kFilterOpenFrom = 10000;
+/** Resonance's Q at 1, over its Q at 0 (1/sqrt(2)): Q runs from 1/sqrt(2) to 8. */
+constexpr double kResonanceSpan = 8 * kFbSqrt2;
+constexpr double kFbSqrt1_2 = 0.7071067811865476;
+/** The time constant a band's weight follows a new setting with, in seconds. */
+constexpr double kWeightTime = 0.005;
 constexpr double kFbPhiInv = 0.6180339887498949;
 
 /** The smooth curve through four points, at `t` (0..1) between the middle two. */
@@ -45,6 +52,27 @@ inline uint32_t cellSeed(int k, int side) {
 inline double cellOffset(int k, int side) {
   const double v = (2 * k + side + 1) * kFbPhiInv;
   return v - std::floor(v);
+}
+
+/**
+ * The filter's weight for a band at `freq` Hz (see filterbank.mjs's filterWeight): exactly 1 for
+ * every band with a low-pass at 20 kHz and no resonance.
+ */
+inline double filterWeight(double freq, double cutoff, double resonance, double slope) {
+  const double fc = cutoff < kAudibleLow ? kAudibleLow : (cutoff > kAudibleHigh ? kAudibleHigh : cutoff);
+  const double open = fbClamp01(std::log2(fc / kFilterOpenFrom));
+  const double r = open >= 1 ? 0 : (freq / fc) * (1 - open * open);
+  const double q = kFbSqrt1_2 * std::pow(kResonanceSpan, fbClamp01(resonance));
+  const double rq = r / q;
+  const double e = 1 - r * r;
+  const double d = std::sqrt(e * e + rq * rq);
+  const double s = fbClamp01(slope);
+  const double bp = (kFbSqrt2 * r) / d;
+  if (s < 0.5) {
+    const double lp = 1 / d;
+    return lp + (bp - lp) * (2 * s);
+  }
+  return bp + ((r * r) / d - bp) * (2 * s - 1);
 }
 
 /**
@@ -316,9 +344,14 @@ struct ShapeField {
 
 /** The bands: a tuning and a level each, and a stereo band-pass apiece. */
 struct BandBank {
-  enum { a1, a2, a3, b1, b2, b3, gL, gR, x, amp, on, ic1L, ic2L, ic1R, ic2R, note, vel, held, hz, kArrays };
+  enum { a1, a2, a3, b1, b2, b3, gL, gR, x, amp, on, ic1L, ic2L, ic1R, ic2R, note, vel, held, hz, w, wt, kArrays };
   Store<kArrays> bands;
   int count = 0;
+  // The filter: off on a bank that never sets it (the Filterbank's).
+  bool weighting = false;
+  bool choke = false;
+  int weighted = 0;
+  double wCoef = 0;
 
   double* A(int which) { return bands.a[which]; }
 
@@ -352,6 +385,25 @@ struct BandBank {
     A(on)[i] = 1;
   }
 
+  /**
+   * The filter's weights, after the bands are tuned: each band's from its `hz`. A band the bank
+   * did not have last time starts at its weight; the rest follow it over kWeightTime.
+   */
+  void filter(double cutoff, double resonance, double slope, bool chokeIt, double sampleRate) {
+    weighting = true;
+    choke = chokeIt;
+    wCoef = 1 - std::exp(-1 / (kWeightTime * sampleRate));
+    const double* HZ = A(hz);
+    double* W = A(w);
+    double* WT = A(wt);
+    for (int i = 0; i < count; ++i) {
+      const double t = filterWeight(HZ[i], cutoff, resonance, slope);
+      WT[i] = t;
+      if (i >= weighted) W[i] = t;
+    }
+    weighted = count;
+  }
+
   void run(ShapeField& field, double xl, double xr, double* out) {
     const double* lvL = field.A(ShapeField::lvL);
     const double* lvR = field.A(ShapeField::lvR);
@@ -359,12 +411,24 @@ struct BandBank {
     double* B1 = A(b1); double* B2 = A(b2); double* B3 = A(b3);
     double* GL = A(gL); double* GR = A(gR); double* X = A(x); double* AMP = A(amp); double* ON = A(on);
     double* I1L = A(ic1L); double* I2L = A(ic2L); double* I1R = A(ic1R); double* I2R = A(ic2R);
+    double* W = A(w); const double* WT = A(wt);
+    const double wc = wCoef;
     double yl = 0;
     double yr = 0;
     for (int i = 0; i < count; ++i) {
+      double wi = 1;
+      if (weighting) {
+        wi = W[i] + (WT[i] - W[i]) * wc;
+        W[i] = wi;
+      }
       if (ON[i] == 0) continue;
-      const double levL = field.levelAt(lvL, X[i]) * AMP[i];
-      const double levR = field.levelAt(lvR, X[i]) * AMP[i];
+      double levL = field.levelAt(lvL, X[i]) * AMP[i];
+      double levR = field.levelAt(lvR, X[i]) * AMP[i];
+      if (!choke) {
+        levL *= wi;
+        levR *= wi;
+      }
+      const double wo = choke ? wi : 1;
       double c1 = A1[i];
       double c2 = A2[i];
       double c3 = A3[i];
@@ -375,7 +439,7 @@ struct BandBank {
       double v2 = ic2 + c2 * ic1 + c3 * v3;
       I1L[i] = 2 * v1 - ic1;
       I2L[i] = 2 * v2 - ic2;
-      yl += v1 * GL[i];
+      yl += v1 * GL[i] * wo;
       c1 = B1[i];
       c2 = B2[i];
       c3 = B3[i];
@@ -386,7 +450,7 @@ struct BandBank {
       v2 = ic2 + c2 * ic1 + c3 * v3;
       I1R[i] = 2 * v1 - ic1;
       I2R[i] = 2 * v2 - ic2;
-      yr += v1 * GR[i];
+      yr += v1 * GR[i] * wo;
     }
     out[0] = yl;
     out[1] = yr;
@@ -408,7 +472,8 @@ struct BandBank {
     for (int i = 0; i < count; ++i) {
       if (ON[i] == 0) continue;
       out[1 + k] = static_cast<float>(A(hz)[i]);
-      out[1 + n + k] = static_cast<float>(((field.levelAt(lvL, A(x)[i]) + field.levelAt(lvR, A(x)[i])) / 2) * A(amp)[i]);
+      const double wi = weighting ? A(w)[i] : 1;
+      out[1 + n + k] = static_cast<float>(((field.levelAt(lvL, A(x)[i]) + field.levelAt(lvR, A(x)[i])) / 2) * A(amp)[i] * wi);
       k += 1;
     }
     return 1 + 2 * n;

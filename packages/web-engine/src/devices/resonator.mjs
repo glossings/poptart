@@ -30,6 +30,12 @@
 // (half a semitone for a held note). The tuning is worked out once a block, from where the lines
 // are at the sample the block (or a note landing in it) starts on.
 //
+// THE FILTER. Cutoff, Resonance and Slope weigh each band by a filter's response at its own
+// frequency (dsp/filterbank.mjs), worked out with the tuning: once a block, and again when a note
+// lands. Filter mode is where the weight goes: sustain on what feeds a band, so a cutoff closing
+// stops striking the bands it closes on and what they hold rings out over Decay; choke on what a
+// band puts out, so they fall silent at once, tails and all.
+//
 // Translated line for line into native/devices/own/resonator.cc for the desktop, and held to it
 // by native-device-parity.test.mjs.
 
@@ -80,7 +86,11 @@ export const RESONATOR_PRESETS = Object.freeze({
   dark: { decay: 2, tilt: -18 },
   glimmer: { mode: 2, rate: 3, depth: 0.9, stereo: 1, decay: 2.5, drift: 0.6, ringtilt: 0.5, mix: 0.5 },
   murmur: { mode: 2, sync: 10, depth: 0.7, stereo: 0.5, decay: 4, drift: 1, ringtilt: -0.6, tilt: -6, mix: 0.5 },
+  sweep: { cutoff: 800, resonance: 0.6, decay: 3, mix: 0.6 },
 });
+
+/** Where the filter's weight goes, as Filter mode names it. */
+export const RESONATOR_FILTER_MODES = Object.freeze(['sustain', 'choke']);
 
 export const RESONATOR = defineDevice({
   id: 'Resonator',
@@ -108,14 +118,22 @@ export const RESONATOR = defineDevice({
     { id: 'ringtilt', name: 'Ring tilt', min: -1, max: 1, default: 0, rate: 'k', group: 'Tuning',
       description: 'Slopes Decay across the audible range. At 1 the top rings four times as long as the middle and the bottom a quarter as long; at -1 the other way round.' },
     { id: 'mix', name: 'Mix', min: 0, max: 1, default: 0.5, group: 'Tuning' },
+    { id: 'cutoff', name: 'Cutoff', min: 20, max: 20000, default: 20000, unit: 'Hz', curve: 'exp', rate: 'k', group: 'Filter',
+      description: 'Where the filter over the bands turns. At 20000 a low-pass lets every band through.' },
+    { id: 'resonance', name: 'Resonance', min: 0, max: 1, default: 0, rate: 'k', group: 'Filter',
+      description: 'Weights up the bands around the cutoff, as a resonant filter peaks there.' },
+    { id: 'slope', name: 'Slope', min: 0, max: 1, default: 0, rate: 'k', group: 'Filter',
+      description: 'The filter\'s shape: low-pass, band-pass, high-pass from left to right.' },
+    { id: 'filtermode', name: 'Filter mode', default: 0, options: [...RESONATOR_FILTER_MODES], rate: 'k', group: 'Filter',
+      description: 'Sustain filters what feeds the bands, so what they hold rings out. Choke filters what they put out, tails and all.' },
   ],
-  panel: { rows: [['Shape', 'Tuning']] },
+  panel: { rows: [['Shape', 'Tuning'], ['Filter']] },
   figures: [
     {
       id: 'bands',
       kind: 'bands',
       group: 'Shape',
-      description: 'Every band at its frequency, as loud as it is being fed right now: Shape as the mode moves it, times Levels, Tilt and each held note\'s velocity.',
+      description: 'Every band at its frequency, as loud as it is being fed right now: Shape as the mode moves it, times Levels, Tilt, the filter and each held note\'s velocity.',
       params: { levels: 'levels', shape: 'shape', scale: 'scale' },
       subsumes: ['levels', 'scale'],
     },
@@ -307,6 +325,7 @@ export class ResonatorProcessor {
           ? listLevel(levels, pos) * Math.pow(10, (tilt * (audiblePos(freq) - 0.5)) / 20) * b.vel[i]
           : 0;
       }
+      this.weigh(params);
       return;
     }
     bank.ensure(n);
@@ -331,6 +350,13 @@ export class ResonatorProcessor {
       b.x[i] = i;
       b.amp[i] = listLevel(levels, (i + 0.5) / n) * Math.pow(10, (tilt * (audiblePos(freq) - 0.5)) / 20);
     }
+    this.weigh(params);
+  }
+
+  /** The filter's weights for the bands just tuned. */
+  weigh(params) {
+    const choke = Math.round(at(params.filtermode, 0)) === 1;
+    this.bank.filter(at(params.cutoff, 0), at(params.resonance, 0), at(params.slope, 0), choke, this.sampleRate);
   }
 
   process(inputs, outputs, count, params, _sidechain = null, timeSec = null) {

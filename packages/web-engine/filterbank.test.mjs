@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { ShapeField, listLevel, pitchHz } from './src/dsp/filterbank.mjs';
+import { ShapeField, filterWeight, listLevel, pitchHz } from './src/dsp/filterbank.mjs';
 import { FILTERBANK, FilterbankProcessor } from './src/devices/filterbank.mjs';
 import { RESONATOR, ResonatorProcessor } from './src/devices/resonator.mjs';
 import { spareListSlot } from './src/engine/web-audio-engine.mjs';
@@ -38,10 +38,13 @@ function arrivals(n, settings, seconds, shape, level, side = 'lvL', sr = SR) {
 const defaults = (d) => Object.fromEntries(d.params.map((p) => [p.id, p.default]));
 
 /** A device run over `input` (a function of time, or white noise), block by block. */
-function play(Processor, descriptor, params, seconds, { input = null, shapes = [], notes = [], sr = SR } = {}) {
+function play(Processor, descriptor, params, seconds, { input = null, shapes = [], notes = [], sr = SR, later = null, setup = null } = {}) {
   const fx = new Processor(sr);
+  setup?.(fx);
   for (const s of shapes) fx.loadShape(s.param, s.slot, s.table);
   const frames = Math.round(seconds * sr);
+  // `later` changes some controls from a block on: { at: seconds, params }.
+  let now = { ...defaults(descriptor), ...params };
   const outL = new Float32Array(frames);
   const outR = new Float32Array(frames);
   let seed = 1;
@@ -63,7 +66,8 @@ function play(Processor, descriptor, params, seconds, { input = null, shapes = [
     }
     const ol = new Float32Array(128);
     const or = new Float32Array(128);
-    fx.process([l, r], [ol, or], n, { ...defaults(descriptor), ...params }, null, at / sr);
+    if (later && at >= later.at * sr) now = { ...now, ...later.params };
+    fx.process([l, r], [ol, or], n, now, null, at / sr);
     outL.set(ol.subarray(0, n), at);
     outR.set(or.subarray(0, n), at);
   }
@@ -472,6 +476,127 @@ test('Resonator: a new note takes a released band, and the same note held again 
   const b = fx.bank.bands;
   assert.deepEqual([b.note[0], b.note[1]], [67.5, 64]);
   assert.deepEqual([b.vel[0], b.vel[1]], [0.5, 0.8]);
+});
+
+// ---- the Resonator's filter --------------------------------------------------------------------
+
+const octaves = [55, 110, 220, 440, 880, 1760, 3520, 7040, 14080];
+
+test('Resonator filter: a low-pass passes under the cutoff and falls away over it, 12 dB an octave', () => {
+  const w = (f) => filterWeight(f, 1000, 0, 0);
+  assert.ok(Math.abs(w(55) - 1) < 0.01);
+  assert.ok(Math.abs(w(1000) - Math.SQRT1_2) < 1e-9, 'down 3 dB at the cutoff');
+  const db = 20 * Math.log10(w(16000) / w(8000));
+  assert.ok(Math.abs(db + 12) < 0.2, `${db} dB an octave`);
+  for (let k = 1; k < octaves.length; k++) assert.ok(filterWeight(octaves[k], 1000, 0, 0) < filterWeight(octaves[k - 1], 1000, 0, 0));
+});
+
+test('Resonator filter: Slope runs low-pass, band-pass, high-pass', () => {
+  // Band-pass in the middle: 1 at the cutoff, falling either side.
+  assert.ok(Math.abs(filterWeight(1000, 1000, 0, 0.5) - 1) < 1e-9);
+  assert.ok(filterWeight(100, 1000, 0, 0.5) < 0.2 && filterWeight(10000, 1000, 0, 0.5) < 0.2);
+  // High-pass at the right: the mirror of the low-pass.
+  assert.ok(Math.abs(filterWeight(16000, 1000, 0, 1) - 1) < 0.01);
+  assert.ok(filterWeight(60, 1000, 0, 1) < 0.01);
+  for (let k = 1; k < octaves.length; k++) assert.ok(filterWeight(octaves[k], 1000, 0, 1) > filterWeight(octaves[k - 1], 1000, 0, 1));
+  // Between, each band is part way between the two shapes either side.
+  const lp = filterWeight(3000, 1000, 0, 0);
+  const bp = filterWeight(3000, 1000, 0, 0.5);
+  assert.ok(Math.abs(filterWeight(3000, 1000, 0, 0.25) - (lp + bp) / 2) < 1e-12);
+});
+
+test('Resonator filter: Resonance weights up the bands around the cutoff, the rest left near where they were', () => {
+  for (const slope of [0, 0.5, 1]) {
+    const flat = filterWeight(1000, 1000, 0, slope);
+    const peak = filterWeight(1000, 1000, 1, slope);
+    assert.ok(peak > flat * 8, `slope ${slope}: ${peak} at the cutoff against ${flat}`);
+    // The peak is at the cutoff: an octave either side is far under it.
+    assert.ok(filterWeight(500, 1000, 1, slope) < peak / 3 && filterWeight(2000, 1000, 1, slope) < peak / 3);
+  }
+  assert.ok(Math.abs(filterWeight(1000, 1000, 1, 0) - 8) < 1e-9, 'Q of 8 at the top');
+});
+
+test('Resonator filter: at 20 kHz the low-pass weighs every band at exactly 1, and the top octave opens to it smoothly', () => {
+  for (let f = 20; f < 24000; f *= 1.05) assert.equal(filterWeight(f, 20000, 0, 0), 1);
+  // Opening up through the top octave, a band near the top only ever gets louder, never jumps.
+  let last = filterWeight(15000, 8000, 0, 0);
+  for (let c = 8000; c <= 20000; c *= 1.01) {
+    const v = filterWeight(15000, Math.min(c, 20000), 0, 0);
+    assert.ok(v >= last - 1e-12 && v - last < 0.05, `at ${c} Hz: ${last} to ${v}`);
+    last = v;
+  }
+  // Under 10 kHz the cutoff is where it says.
+  assert.ok(Math.abs(filterWeight(5000, 5000, 0, 0) - Math.SQRT1_2) < 1e-9);
+});
+
+test('Resonator filter: at its defaults the Resonator plays exactly as it did without the filter', () => {
+  const bypass = (fx) => { fx.weigh = () => {}; };
+  const shapes = [{ param: 'scale', slot: 1, table: scaleTable('D dorian') }];
+  const notes = [{ at: 0, note: 57, velocity: 0.9 }, { at: 0.1, note: 64.3, velocity: 0.6 }, { at: 0.2, note: 57, velocity: 0 }];
+  for (const [params, opts] of [[{ scale: 1 }, { shapes }], [{ drift: 1, spread: 0.6, mode: 2, stereo: 1, mix: 1 }, {}], [{ mode: 1 }, { notes }]]) {
+    const a = play(ResonatorProcessor, RESONATOR, params, 0.4, opts);
+    const b = play(ResonatorProcessor, RESONATOR, params, 0.4, { ...opts, setup: bypass });
+    assert.equal(b.fx.bank.weighting, false);
+    for (let i = 0; i < a.outL.length; i++) {
+      assert.ok(Object.is(a.outL[i], b.outL[i]) && Object.is(a.outR[i], b.outR[i]), `sample ${i} differs`);
+    }
+    assert.deepEqual(a.fx.report(), b.fx.report());
+    const w = a.fx.bank.bands.w.subarray(0, a.fx.bank.count);
+    assert.ok(w.every((v) => v === 1), 'every weight is exactly 1');
+  }
+});
+
+test('Resonator filter: closing the cutoff mid-ring, sustain lets the bands ring out and choke silences them', () => {
+  // A on every octave, struck by noise; at 0.4 s the cutoff closes right down.
+  const shapes = [{ param: 'scale', slot: 1, table: Float32Array.from([69, 12, 0]) }];
+  const close = 0.4;
+  const ring = (filtermode) => play(ResonatorProcessor, RESONATOR, { scale: 1, mix: 1, decay: 2, filtermode }, 0.6,
+    { shapes, later: { at: close, params: { cutoff: 20 } } }).outL;
+  const sustain = ring(0);
+  const choke = ring(1);
+  const at = (t) => Math.round(t * SR);
+  const before = rms(sustain, at(0.3), at(0.4));
+  // Before the cutoff moves the two are the same sound.
+  assert.ok(Math.abs(rms(choke, at(0.3), at(0.4)) - before) < before * 1e-9);
+  const sustained = rms(sustain, at(0.45), at(0.55));
+  const choked = rms(choke, at(0.45), at(0.55));
+  assert.ok(sustained > before * 0.5, `sustain: ${sustained} after against ${before} before`);
+  // (The bands an octave or two over 20 Hz are still let through a little.)
+  assert.ok(choked < before * 0.03, `choke: ${choked} after against ${before} before`);
+  // And sustain is no longer being fed: it falls away over Decay, as a ring does.
+  const sustainLater = play(ResonatorProcessor, RESONATOR, { scale: 1, mix: 1, decay: 0.5, filtermode: 0 }, 1.1,
+    { shapes, later: { at: close, params: { cutoff: 20 } } }).outL;
+  assert.ok(rms(sustainLater, at(0.9), at(1.0)) < rms(sustainLater, at(0.41), at(0.5)) * 0.05);
+});
+
+test('Resonator filter: a band follows a new weight over a few milliseconds, not in a step', () => {
+  const shapes = [{ param: 'scale', slot: 1, table: Float32Array.from([69, 12, 0]) }];
+  const seen = [];
+  const fx = new ResonatorProcessor(SR);
+  fx.loadShape('scale', 1, shapes[0].table);
+  const params = { ...defaults(RESONATOR), scale: 1, filtermode: 1 };
+  const block = (p) => fx.process([new Float32Array(128), new Float32Array(128)], [new Float32Array(128), new Float32Array(128)], 128, p, null);
+  block(params);
+  const band = Array.from(fx.bank.bands.hz.subarray(0, fx.bank.count)).findIndex((hz) => Math.abs(hz - 3520) < 1);
+  assert.equal(fx.bank.bands.w[band], 1);
+  block({ ...params, cutoff: 100 });
+  seen.push(fx.bank.bands.w[band]);
+  for (let k = 0; k < 8; k++) block({ ...params, cutoff: 100 });
+  seen.push(fx.bank.bands.w[band]);
+  const target = fx.bank.bands.wt[band];
+  assert.ok(target < 0.001);
+  // A block (2.7 ms) in, a little over halfway there; ten blocks in, all but there.
+  assert.ok(seen[0] > 0.3 && seen[0] < 0.6, `after a block: ${seen[0]}`);
+  assert.ok(seen[1] < 0.01, `after ten: ${seen[1]}`);
+});
+
+test('Resonator filter: the bands figure shows each band at its weighted level', () => {
+  const { fx } = play(ResonatorProcessor, RESONATOR, { cutoff: 1000, slope: 0.5 }, 0.2);
+  const { hz, level } = fx.report().bands;
+  for (let k = 0; k < hz.length; k++) {
+    const w = filterWeight(hz[k], 1000, 0, 0.5);
+    assert.ok(Math.abs(level[k] - w) < 1e-6, `${hz[k]} Hz at ${level[k]}, its weight ${w}`);
+  }
 });
 
 // ---- where a list goes on the engine -----------------------------------------------------------

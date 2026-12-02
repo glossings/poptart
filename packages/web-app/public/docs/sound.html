@@ -123,7 +123,11 @@ pulse: note("e1*8").synth("Braids").param("Shape", "'Saw Sub'")
           below Shape. <code>Levels</code> takes one cycle of a pattern, laid across the bands from low to
           high. On the <code>Resonator</code>, <code>Drift</code> lets each band's pitch wander slowly
           around its note, and <code>Ring tilt</code> makes the high bands ring longer than the low ones,
-          or below 0 the other way round.
+          or below 0 the other way round. Its <code>Cutoff</code>, <code>Resonance</code> and
+          <code>Slope</code> weigh each band the way a filter would at the band's own pitch, low-pass to
+          band-pass to high-pass. In <code>sustain</code>, the default <code>Filter mode</code>, a closing
+          cutoff stops feeding the bands it passes and they ring out over <code>Decay</code>; in
+          <code>choke</code> they fall silent at once, tails and all.
         </p>
         <pre data-run><code>setscale("D dorian")
 
@@ -135,6 +139,11 @@ kick: s("bd*4")
   .fx("Filterbank").param("Mode", "ripple").param("Where", 0.2)
   .param("Shape", perlin(4)).param("Width", 0.3)
   .postgain(0.5)</code></pre>
+        <pre data-run><code>setscale("A minor")
+
+hats: s("hh*8").fx("Resonator").preset("sweep")
+  .param("Cutoff", sine(0.125).range(0.4, 0.9))
+  .postgain(0.6)</code></pre>
 
         <p>
           <code>Grit</code> dirties whatever comes into it, always in one order: noise, then

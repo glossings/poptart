@@ -46,6 +46,20 @@
 // can be tuned a little differently on each side (the Resonator's Drift): each side is its own
 // band-pass then, scaled by its own damping.
 //
+// THE FILTER (the Resonator's Cutoff, Resonance and Slope). Not a filter on what the bank puts
+// out but a weight per band: a two-pole state-variable filter's magnitude response, read at the
+// band's own frequency - its pitch between the two sides when they drift apart. With r the band's
+// frequency over the cutoff, 1/Q the damping and D = sqrt((1 - r²)² + (r/Q)²), the low-pass is 1/D,
+// the band-pass √2·r/D (1 at the cutoff with no resonance) and the high-pass r²/D; Slope crosses
+// from the first to the second over its first half and to the third over its second. Resonance
+// takes Q from 1/√2 (no peak) to 8, so the bands at the cutoff are weighted up by about that much.
+// The top octave of Cutoff, from 10 kHz, also carries the corner on past the top of the range,
+// so that at 20 kHz a low-pass weighs every band at exactly 1 and the bank plays as it did before
+// there was a filter. The weight is worked out when the bands are tuned and each band follows it
+// over a few milliseconds (WEIGHT_TIME), so a cutoff swept a block at a time does not click. It
+// multiplies a band's input (sustain: what a band holds rings out) or its output (choke: a band
+// is silenced at once, tail and all).
+//
 // LEVELS. On top of Shape, a band's level is multiplied by a list of levels a pattern hands in:
 // one cycle of the pattern, laid across the bank low to high - band k of n reads the step under
 // (k + 0.5) / n, a rest reads 0. The list arrives as [start, end, value] triples (the cycle's
@@ -65,6 +79,12 @@ export const AUDIBLE_LOW = 20;
 export const AUDIBLE_HIGH = 20000;
 
 const TWO_OVER_PI = 2 / Math.PI;
+/** Where the top of Cutoff starts carrying the corner past the top of the range. */
+const FILTER_OPEN_FROM = 10000;
+/** Resonance's Q at 1, over its Q at 0 (1/√2): Q runs from 1/√2 to 8. */
+const RESONANCE_SPAN = 8 * Math.SQRT2;
+/** The time constant a band's weight follows a new setting with, in seconds. */
+const WEIGHT_TIME = 0.005;
 
 const clamp01 = (x) => (x < 0 ? 0 : (x > 1 ? 1 : x));
 const PHI_INV = (Math.sqrt(5) - 1) / 2;
@@ -127,6 +147,27 @@ export function listLevel(table, pos) {
 /** A pitch, as a fractional MIDI note, in hertz. */
 export function pitchHz(pitch) {
   return 440 * Math.pow(2, (pitch - 69) / 12);
+}
+
+/**
+ * The filter's weight for a band at `freq` Hz: Cutoff in Hz, Resonance and Slope 0..1 (low-pass,
+ * band-pass, high-pass). Exactly 1 for every band with a low-pass at 20 kHz and no resonance.
+ */
+export function filterWeight(freq, cutoff, resonance, slope) {
+  const fc = cutoff < AUDIBLE_LOW ? AUDIBLE_LOW : (cutoff > AUDIBLE_HIGH ? AUDIBLE_HIGH : cutoff);
+  const open = clamp01(Math.log2(fc / FILTER_OPEN_FROM));
+  const r = open >= 1 ? 0 : (freq / fc) * (1 - open * open);
+  const q = Math.SQRT1_2 * Math.pow(RESONANCE_SPAN, clamp01(resonance));
+  const rq = r / q;
+  const e = 1 - r * r;
+  const d = Math.sqrt(e * e + rq * rq);
+  const s = clamp01(slope);
+  const bp = (Math.SQRT2 * r) / d;
+  if (s < 0.5) {
+    const lp = 1 / d;
+    return lp + (bp - lp) * (2 * s);
+  }
+  return bp + ((r * r) / d - bp) * (2 * s - 1);
 }
 
 /** The moving picture: one level per cell for each side, every sample. */
@@ -346,13 +387,19 @@ export class ShapeField {
  *
  * `x` is the cell a band reads its level from, `amp` what multiplies it (the list, a tilt, a
  * note's velocity), `gL`/`gR` the band's output scale on each side, and `on` whether it is below
- * Nyquist - a band at or past it cannot be tuned there, and plays nothing.
+ * Nyquist - a band at or past it cannot be tuned there, and plays nothing. `w` is the filter's
+ * weight a band is at and `wt` the one it is heading for (see filter()).
  */
 export class BandBank {
   constructor() {
     this.bands = new Store(['a1', 'a2', 'a3', 'b1', 'b2', 'b3', 'gL', 'gR', 'x', 'amp', 'on',
-      'ic1L', 'ic2L', 'ic1R', 'ic2R', 'note', 'vel', 'held', 'hz']);
+      'ic1L', 'ic2L', 'ic1R', 'ic2R', 'note', 'vel', 'held', 'hz', 'w', 'wt']);
     this.count = 0;
+    // The filter: off on a bank that never sets it (the Filterbank's).
+    this.weighting = false;
+    this.choke = false;
+    this.weighted = 0;
+    this.wCoef = 0;
   }
 
   reset() {
@@ -390,19 +437,51 @@ export class BandBank {
   }
 
   /**
+   * The filter's weights, after the bands are tuned: each band's from its `hz`. A band the bank
+   * did not have last time starts at its weight; the rest follow it over WEIGHT_TIME. `choke`
+   * puts the weight on a band's output instead of its input.
+   */
+  filter(cutoff, resonance, slope, choke, sampleRate) {
+    const b = this.bands;
+    this.weighting = true;
+    this.choke = choke;
+    this.wCoef = 1 - Math.exp(-1 / (WEIGHT_TIME * sampleRate));
+    for (let i = 0; i < this.count; i++) {
+      const t = filterWeight(b.hz[i], cutoff, resonance, slope);
+      b.wt[i] = t;
+      if (i >= this.weighted) b.w[i] = t;
+    }
+    this.weighted = this.count;
+  }
+
+  /**
    * One sample through every band: `xl`/`xr` in, the sum of the bands out on `out[0]`/`out[1]`.
-   * Each band's level is the field's cell at its `x`, times its `amp`.
+   * Each band's level is the field's cell at its `x`, times its `amp`, and the filter's weight
+   * on its input or its output.
    */
   run(field, xl, xr, out) {
     const b = this.bands;
     const lvL = field.cells.lvL;
     const lvR = field.cells.lvR;
+    const weighting = this.weighting;
+    const choke = this.choke;
+    const wc = this.wCoef;
     let yl = 0;
     let yr = 0;
     for (let i = 0; i < this.count; i++) {
+      let w = 1;
+      if (weighting) {
+        w = b.w[i] + (b.wt[i] - b.w[i]) * wc;
+        b.w[i] = w;
+      }
       if (b.on[i] === 0) continue;
-      const levL = field.levelAt(lvL, b.x[i]) * b.amp[i];
-      const levR = field.levelAt(lvR, b.x[i]) * b.amp[i];
+      let levL = field.levelAt(lvL, b.x[i]) * b.amp[i];
+      let levR = field.levelAt(lvR, b.x[i]) * b.amp[i];
+      if (!choke) {
+        levL *= w;
+        levR *= w;
+      }
+      const wo = choke ? w : 1;
       let a1 = b.a1[i];
       let a2 = b.a2[i];
       let a3 = b.a3[i];
@@ -413,7 +492,7 @@ export class BandBank {
       let v2 = ic2 + a2 * ic1 + a3 * v3;
       b.ic1L[i] = 2 * v1 - ic1;
       b.ic2L[i] = 2 * v2 - ic2;
-      yl += v1 * b.gL[i];
+      yl += v1 * b.gL[i] * wo;
       a1 = b.b1[i];
       a2 = b.b2[i];
       a3 = b.b3[i];
@@ -424,7 +503,7 @@ export class BandBank {
       v2 = ic2 + a2 * ic1 + a3 * v3;
       b.ic1R[i] = 2 * v1 - ic1;
       b.ic2R[i] = 2 * v2 - ic2;
-      yr += v1 * b.gR[i];
+      yr += v1 * b.gR[i] * wo;
     }
     out[0] = yl;
     out[1] = yr;
@@ -432,7 +511,8 @@ export class BandBank {
 
   /**
    * What the bands are doing, for the device window's picture: each sounding band's frequency and
-   * the level it is being fed at, both sides averaged - Shape's picture times the band's own `amp`.
+   * the level it is being fed at, both sides averaged - Shape's picture times the band's own `amp`,
+   * times the filter's weight.
    */
   report(field) {
     const b = this.bands;
@@ -441,7 +521,8 @@ export class BandBank {
     for (let i = 0; i < this.count; i++) {
       if (b.on[i] === 0) continue;
       hz.push(b.hz[i]);
-      level.push(((field.levelAt(field.cells.lvL, b.x[i]) + field.levelAt(field.cells.lvR, b.x[i])) / 2) * b.amp[i]);
+      const w = this.weighting ? b.w[i] : 1;
+      level.push(((field.levelAt(field.cells.lvL, b.x[i]) + field.levelAt(field.cells.lvR, b.x[i])) / 2) * b.amp[i] * w);
     }
     return { hz, level };
   }

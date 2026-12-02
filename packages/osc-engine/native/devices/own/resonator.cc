@@ -10,6 +10,9 @@
 // for any shift, and held notes ask for more room while half of theirs is still free. Room for 128
 // held notes (every MIDI key) is made before the device plays.
 //
+// The filter over the bands (Cutoff, Resonance, Slope, Filter mode) is BandBank::filter, worked out
+// whenever the bands are tuned.
+//
 // Drift's lines are read where the device is, in samples played (`played`): the browser's
 // frames plus the sample a note lands on, which is where the host cuts the block here.
 
@@ -309,6 +312,7 @@ struct Device : pd_own::Device<ids::kCount, 2> {
           ? listLevel(lv, pos) * std::pow(10.0, (tilt * (audiblePos(freq) - 0.5)) / 20) * V[i]
           : 0;
       }
+      weigh();
       return;
     }
     if (n > bank.bands.cap) n = bank.bands.cap;
@@ -335,6 +339,13 @@ struct Device : pd_own::Device<ids::kCount, 2> {
       X[i] = i;
       AMP[i] = listLevel(lv, (i + 0.5) / n) * std::pow(10.0, (tilt * (audiblePos(freq) - 0.5)) / 20);
     }
+    weigh();
+  }
+
+  /** The filter's weights for the bands just tuned. */
+  void weigh() {
+    const bool choke = jsRoundInt(p[ids::filtermode]) == 1;
+    bank.filter(p[ids::cutoff], p[ids::resonance], p[ids::slope], choke, sampleRate);
   }
 
   void pd_process(int frames) {
