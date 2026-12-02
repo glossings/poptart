@@ -6,6 +6,7 @@
 //                       traces it, every pad of its shape so far is LEARNING_COLOR
 //   toggle()            lit while on
 //   button(), pads()    lit while held, and a pad for a moment after a hit
+//   switcher()          the pad of the pattern playing lit, the rest dark
 //   a track's M or S    lit while the track is muted or soloed (see widget-midi.mjs's setTrackFlags)
 //
 // A light is a note-on on the binding's channel, its velocity the color: on a grid controller the
@@ -31,7 +32,7 @@ import {
 } from './grid-focus.mjs';
 import { parseAcidRow, acidKnob, ACID_KNOBS } from './acid.mjs';
 import { gridNumber } from './widget-hardware.mjs';
-import { widgetValue, rowCellSpans } from './widgets.mjs';
+import { widgetValue, rowCellSpans, switcherPlaying } from './widgets.mjs';
 import { pressPosition } from './triggers.mjs';
 import { parseCells } from './widget-calls.mjs';
 import { padsStruck } from './pads.mjs';
@@ -262,7 +263,7 @@ function focusLights(name, p, playhead, put) {
  * on - white for the playhead; a control no track plays is white on and dark off. A matrix's rows
  * each take a shade of the color. `playhead(key)` is the item of the row at `key` heard now, or null.
  */
-export function desiredLights({ playhead = () => null, nowMs = Date.now(), focusDevices = [] } = {}) {
+export function desiredLights({ playhead = () => null, nowMs = Date.now(), focusDevices = [], pos = () => null } = {}) {
   const out = new Map();
   const learnRgb = PALETTE[LEARNING_COLOR];
   // Focus, on every controller that takes it (in its programmer mode now): drawn first, so a
@@ -289,7 +290,7 @@ export function desiredLights({ playhead = () => null, nowMs = Date.now(), focus
     const own = hexToRgb127(color); // null: no track plays it
     const on = (rgb) => rgb ?? WHITE;
     const off = (rgb) => (rgb ? dim(rgb) : BLACK);
-    if (isRow(bind.kind) && tracing) {
+    if ((isRow(bind.kind) || bind.kind === 'switcher') && tracing) {
       // Being traced: where its items land under the binding so far, the far corner and all.
       for (let k = 0; k < (bind.count ?? 0); k++) put(gridNumber(bind, k), LEARNING_COLOR, learnRgb);
     } else if (isRow(bind.kind)) {
@@ -317,6 +318,13 @@ export function desiredLights({ playhead = () => null, nowMs = Date.now(), focus
         const lit = held.has(pad) || nowMs - (struck.get(pad) ?? -Infinity) < PAD_LIGHT_MS;
         if (lit) put(bind.note + pad, ON_COLOR, on(own));
         else put(bind.note + pad, 0, off(own));
+      }
+    } else if (bind.kind === 'switcher' && bind.grid) {
+      // A pad a pattern: the one playing lit, the rest dark.
+      const playing = switcherPlaying(deck, at, pos(deck));
+      for (let k = 0; k < (bind.count ?? 0); k++) {
+        if (k + 1 === playing) put(gridNumber(bind, k), ON_COLOR, on(own));
+        else put(gridNumber(bind, k), 0, off(own));
       }
     }
   }
@@ -386,7 +394,7 @@ export function createWidgetLights(send, {
     advance(t);
     // A stopped deck's queued changes will never be heard.
     queue = queue.filter((q) => pos(deckOf(q.key)) !== null);
-    const want = desiredLights({ playhead: (key) => playheads.get(key)?.item ?? null, nowMs: nowMs(), focusDevices: focusDevices() });
+    const want = desiredLights({ playhead: (key) => playheads.get(key)?.item ?? null, nowMs: nowMs(), focusDevices: focusDevices(), pos });
     const gen = bindingsGeneration();
     const full = gen !== seen;
     seen = gen;

@@ -18,7 +18,7 @@ export { HARDWARE_KINDS, HARDWARE_OPTIONS, BINDING_KEYS, HARDWARE_RELEASE_MS, GR
 // acid()'s row and the randomize that throws it, which the editor runs with the same code.
 export { ACID_KNOBS, ACID_DEFAULT_STEPS, acidLoop, setAcidLoop, acidKnob, throwAcidRow, newAcidSeed, parseAcidRow, acidNotes, mutateAcidRow, setAcidStep, acidToken, acidPoolFor } from './acid.mjs';
 
-export const INPUT_WIDGETS = Object.freeze(['slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'sliders', 'matrix', 'shiftreg', 'acid']);
+export const INPUT_WIDGETS = Object.freeze(['slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'sliders', 'matrix', 'shiftreg', 'acid', 'switcher']);
 
 /** Calls that draw what a pattern is doing - its sound, or its events and values. */
 export const DISPLAY_WIDGETS = Object.freeze(['scope', 'spectrum', 'waveform', 'imager', 'meter', 'punchcard', 'plot', 'chroma']);
@@ -864,6 +864,107 @@ export function mutateEdit(kind, parsed, p) {
   if (!only) return optionDrop(kind, parsed, MUTATE_OPTION);
   const prev = parsed.args[o - 1];
   return { from: prev ? prev.to : opts.from, to: opts.to, text: '' };
+}
+
+// ---------------------------------------------------------------------------- switcher()
+
+/**
+ * Which of a switcher's `count` patterns a value of its `on` names, from 1: the nearest whole
+ * number, kept to 1..count. Null for a rest or something that is not a number.
+ */
+export function switcherBranch(value, count) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = Math.round(Number(value));
+  if (!Number.isFinite(n)) return null;
+  return Math.min(Math.max(1, Number(count) || 1), Math.max(1, n));
+}
+
+/**
+ * A switcher's patterns as written: the spans (callArgs's `{ from, to, text }`) of its arguments
+ * but the options object, and the empty one a trailing comma leaves.
+ */
+export function switcherBranches(parsed) {
+  if (!parsed) return [];
+  return positionalArgs('switcher', parsed.args).filter((a) => a.text !== '');
+}
+
+/**
+ * Where a click picks each of a switcher's patterns: `[{ from, to }]` over the code `parsed` was
+ * measured on (`open` its `(`), one a pattern. A pattern's place runs from just after the `(` or the comma before
+ * it - the indentation of its line with it - through the comma after it, so a pattern drawn as a
+ * control (a steps() row folded into its cells) still has text around it to click.
+ */
+export function switcherSlots(code, parsed, open) {
+  const src = String(code);
+  const branches = switcherBranches(parsed);
+  let from = open + 1;
+  return branches.map((b) => {
+    const comma = /^\s*,/.exec(src.slice(b.to, parsed.close));
+    const to = comma ? b.to + comma[0].length : b.to;
+    const slot = { from, to };
+    from = to;
+    return slot;
+  });
+}
+
+/**
+ * The span of the value a switcher's options object gives `on` - `{ from, to, text }`, offsets into
+ * the code `parsed` was measured on - whatever it is written as (a number, a string, a knob()), or
+ * null when it does not say.
+ */
+export function switcherOnSpan(parsed) {
+  const o = parsed ? optionsIndex('switcher', parsed.args) : -1;
+  if (o < 0) return null;
+  const arg = parsed.args[o];
+  const masked = optionsMask(arg.text);
+  const m = /(?:^|[{,\s])on\s*:\s*/.exec(masked);
+  if (!m) return null;
+  let from = m.index + m[0].length;
+  let depth = 0;
+  let to = from;
+  for (; to < masked.length; to++) {
+    const ch = masked[to];
+    if (ch === '(' || ch === '[' || ch === '{') depth++;
+    else if (ch === ')' || ch === ']' || ch === '}') {
+      if (depth === 0) break;
+      depth--;
+    } else if (ch === ',' && depth === 0) break;
+  }
+  while (to > from && /\s/.test(arg.text[to - 1])) to--;
+  return { from: arg.from + from, to: arg.from + to, text: arg.text.slice(from, to) };
+}
+
+/**
+ * The edit that gives a switcher call with no options object the object `objText`: `{ from, to,
+ * text }` over the code `parsed` was measured on. It goes after the last pattern - on a line of its
+ * own, indented as that pattern is, when the patterns are one a line and end with a comma.
+ */
+export function switcherOptionsInsert(code, parsed, objText) {
+  const branches = switcherBranches(parsed);
+  const last = branches[branches.length - 1];
+  if (!last) return { from: parsed.close, to: parsed.close, text: objText };
+  const src = String(code);
+  const after = /^\s*,/.exec(src.slice(last.to, parsed.close));
+  if (!after) return { from: last.to, to: last.to, text: `, ${objText}` };
+  const comma = last.to + after[0].length;
+  const lineStart = src.lastIndexOf('\n', last.from - 1) + 1;
+  const indent = /^[ \t]*/.exec(src.slice(lineStart))[0];
+  const ownLine = /^[ \t]*$/.test(src.slice(lineStart, last.from)) && src.slice(comma, parsed.close).includes('\n');
+  return { from: comma, to: comma, text: ownLine ? `\n${indent}${objText},` : ` ${objText},` };
+}
+
+/**
+ * The one edit that makes a switcher play its pattern `n` (from 1): `{ from, to, text }` like
+ * optionEdit's. An `on` already written - a number, a pattern, a knob() - is replaced whole by the
+ * number; an options object without one gets it; a call without one gets `{ on: n }` (see
+ * switcherOptionsInsert).
+ */
+export function switcherOnEdit(code, parsed, n) {
+  const text = String(n);
+  const span = switcherOnSpan(parsed);
+  if (span) return { from: span.from, to: span.to, text };
+  if (optionsIndex('switcher', parsed.args) >= 0) return optionEdit('switcher', parsed, 'on', text);
+  return switcherOptionsInsert(code, parsed, `{ on: ${text} }`);
 }
 
 // ---------------------------------------------------------------------------- .record()

@@ -218,6 +218,12 @@ const API_DOCS = {
     desc: 'Plays one pattern per cycle, in turn.',
     eg: 'cat(n("0 2 3"), n("<5 7>")).synth("Serum 2")',
   },
+  switcher: {
+    kind: 'builder',
+    sig: 'switcher(...patterns, { on, midi }?)',
+    desc: 'Plays one of the patterns, the one on names from 1; click one in the code to play it.',
+    eg: 'switcher(steps(16), steps(8), { on: 2 }).s("bd")',
+  },
   seq: {
     kind: 'builder',
     sig: 'seq(...patterns)',
@@ -816,6 +822,10 @@ const OPTION_DOCS = {
     rate: 'The rate the output is held at, in Hz; 48000 is off.',
   },
   steps: { mutate: CELL_MUTATE, ...CELL_SIZE, ...MIDI_OF.cells },
+  switcher: {
+    on: 'Which pattern plays, from 1; can be a pattern or a signal. A click on a pattern writes its number.',
+    midi: 'The MIDI controller that picks the pattern: { note, width, row, channel } for a pad a pattern, laid out as a row of cells\' notes are, or { cc, channel, pickup } for a knob stepping through them. Learn writes it.',
+  },
   matrix: { mutate: CELL_MUTATE, ...CELL_SIZE, ...MIDI_OF.cells },
   shiftreg: { mutate: CELL_MUTATE, ...CELL_SIZE },
   acid: {

@@ -9,6 +9,9 @@
 //   .meter()                                        the track's level, before the call's name
 //   .punchcard() .plot() .chroma()                  the pattern itself, from data the host works out
 //   punchcard() spectrum() ... on their own line    drawn BEHIND the code (see drawBackground)
+//   switcher(a, b, { on: 2 })                       nothing drawn: the pattern playing is lit in
+//                                                   the code, the rest dimmed, and a click on one
+//                                                   plays it (see the switcher section)
 //
 // How they are found and keyed: the evaluation and this editor run the same scan over the same
 // text (pattern-core's widget-calls.mjs), so the position each call sits at when its buffer is
@@ -33,7 +36,7 @@ import * as M from './widget-math.mjs';
 import { editOutsideHistory } from './history-rebase.mjs';
 
 const INLINE_KINDS = new Set(['slider', 'knob', 'toggle', 'button', 'meter']);
-const HARDWARE = new Set(['slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'matrix', 'sliders']); // what a MIDI controller moves
+const HARDWARE = new Set(['slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'matrix', 'sliders', 'switcher']); // what a MIDI controller moves
 const TRACED = new Set(['steps', 'matrix', 'sliders']); // learned by tracing a rectangle on the controller
 
 // The typing keyboard's keys for pads(), bottom row first, as a drum controller lays its pads out:
@@ -103,6 +106,7 @@ const MOVE_WHAT = {
   xy: 'an xy pad or two knobs',
   toggle: 'a key, pad or button',
   button: 'a key, pad or button',
+  switcher: 'the pad for its first pattern, or turn a knob',
 };
 
 /** Whether learn mode is on. */
@@ -140,7 +144,9 @@ function loadCss() {
  * it returns is called; `say(text)` puts learn mode's prompts where a person reads them, and
  * `say(text, 'done')` says learn mode is over (with nothing to say when `text` is empty).
  * `trackOfAt(index)` is the label of the track whose block holds that document index, or null:
- * what a control bound to a controller is lit in (see bindingColors).
+ * what a control bound to a controller is lit in (see bindingColors). `evaluate()` runs the
+ * buffer again, keeping its play state: what a click on a switcher()'s pattern does once the call
+ * says it.
  */
 export function createInlineWidgets({
   cm,
@@ -157,6 +163,7 @@ export function createInlineWidgets({
   trackOfAt = null,
   say = null,
   onPadsKeys = null,
+  evaluate = null,
   doc = typeof document !== 'undefined' ? document : null,
   win = typeof window !== 'undefined' ? window : null,
 }) {
@@ -166,6 +173,7 @@ export function createInlineWidgets({
   let backs = []; // the displays behind the code - a bare punchcard(), spectrum(), ... - in the order written
   let bg = null; // the canvas they are drawn on, behind the text: { canvas, ctx, width, height, left, still }
   let keys = []; // { kind, at, entry, mark } - the evaluated key of each folded call (see keyOf)
+  let switchers = []; // every switcher() the last evaluation found (see the switcher section)
   const rows = new Map(); // line handle -> { lw, el } holding that line's block widgets
   let colors = null;
   let colorsAt = 0;
@@ -2876,6 +2884,7 @@ export function createInlineWidgets({
       f.tick?.(pos, running && keyOf(f) != null);
       mutateTick(f, running);
     }
+    if (switchers.length) dimControls();
     if (!running) {
       // Stopped: nothing moves, so the frames that were drawing go quiet.
       frames.clear();
@@ -2955,7 +2964,7 @@ export function createInlineWidgets({
   const hand = {
     // A row's binding counts its items as the code has them now, cells added or taken since.
     // ...all but the one being traced: its pads are saying where it is, not clicking it.
-    controls: () => [...widgets, ...folds]
+    controls: () => [...widgets, ...folds, ...switchers]
       .filter((w) => !w.gone && w.hw && HARDWARE.has(w.kind) && bindingOf(w) && !(learning?.tracing != null && learning.tracing === keyOf(w)))
       .map((w) => {
         const bind = bindingOf(w);
@@ -3019,6 +3028,13 @@ export function createInlineWidgets({
       if (ringed && color) w.el.style.setProperty('--iw-bound', color);
       else w.el.style.removeProperty('--iw-bound');
       if (bound && at != null) colors[at] = color ?? null;
+    }
+    // A switcher has no control drawn to ring; its pads still light in its track's color.
+    for (const w of switchers) {
+      if (w.gone || !bindingOf(w)) continue;
+      const start = startOf(w);
+      const label = start && trackOfAt ? trackOfAt(cm.indexFromPos(start)) : null;
+      colors[w.at] = (label && trackColor ? trackColor(label) : null) ?? null;
     }
     syncFocusListening();
     const t = JSON.stringify(tracks);
@@ -3181,9 +3197,14 @@ export function createInlineWidgets({
     learning.w = w;
     w.el?.classList.add('iw-learning');
     learnSay(w.kind === 'pads' ? 'learn pads() - hit the first pad'
+      : w.kind === 'switcher' ? `learn switcher() - press ${MOVE_WHAT.switcher}`
       : TRACED.has(w.kind) ? `learn ${w.kind}() - ${w.kind === 'sliders' ? 'turn' : 'press'} ${MOVE_WHAT[w.kind]}`
         : `learn ${w.kind}() - move ${MOVE_WHAT[w.kind]}`);
     const mine = learning;
+    if (w.kind === 'switcher') {
+      learnSwitcher(w, mine);
+      return;
+    }
     // A row of cells or bars: traced on the controller, each press written as it comes.
     if (TRACED.has(w.kind) && calls.traceHardware) {
       // Each press rewrites the call, and a row's fold is drawn anew when its call changes shape
@@ -3276,12 +3297,280 @@ export function createInlineWidgets({
       ? calls.withBinding(obj?.text ?? '{}', { [calls.MIDI_OPTION]: calls.midiObjectText(opts) }, [calls.MIDI_OPTION])
       : calls.withBinding(obj?.text ?? '{}', opts);
     const last = at.parsed.args[at.parsed.args.length - 1];
+    // A switcher's patterns may end with a comma, one a line: its new options go after them.
+    const fresh = !obj && w.kind === 'switcher' ? calls.switcherOptionsInsert(at.text, at.parsed, text) : null;
     const [from, to, insert] = obj
       ? [obj.from, obj.to, text]
-      : last ? [last.to, last.to, `, ${text}`] : [at.parsed.close, at.parsed.close, text];
+      : fresh ? [fresh.from, fresh.to, fresh.text]
+        : last ? [last.to, last.to, `, ${text}`] : [at.parsed.close, at.parsed.close, text];
     asOneStep(() => cm.operation(() => replaceIdx(at.base + from, at.base + to, insert)));
     w.dirty = true;
     return true;
+  }
+
+  // ---------------------------------------------------------------------------- switcher()
+  //
+  // A switcher() draws nothing: its call is its control. The pattern playing is lit (see
+  // inline-widgets.css), the others dimmed as a muted track's code is, and a plain click inside a
+  // pattern that is not playing plays it - the cursor goes where it was clicked, as ever, and the
+  // call's `{ on }` is written and the buffer evaluated at once (the mixer's mute does the same).
+  // A click that lands on a control drawn in the pattern (a steps() row) is that control's, a drag
+  // that selects text selects text, and a click with a modifier is the editor's.
+
+  function makeSwitcher(entry, mark) {
+    const w = { kind: 'switcher', at: entry.at, entry, mark, input: true, folded: false, marks: [], playing: entry.value ?? 1, live: null };
+    const count = () => {
+      const at = locate(w);
+      return at && at.close >= 0 ? calls.switcherBranches(at.parsed).length || 1 : (entry.count ?? 1);
+    };
+    // A controller's hand: a pad picks its pattern, a knob steps through them.
+    w.hw = {
+      count,
+      position: () => (count() > 1 ? (playingOf(w) - 1) / (count() - 1) : 0),
+      move: (_axis, p) => switchTo(w, 1 + Math.round(Math.min(1, Math.max(0, p)) * (count() - 1))),
+      flip: (item) => switchTo(w, item + 1),
+      press: () => {},
+      release: () => {},
+    };
+    return w;
+  }
+
+  function dropSwitcher(w) {
+    for (const mk of w.marks) mk.clear();
+    w.marks = [];
+    w.mark?.clear();
+    w.gone = true;
+  }
+
+  // The pattern a switcher plays, from 1: what its `on` reads now when that is a pattern or a
+  // signal (asked of the host, see pollSwitchers), else what the evaluation found - or the number
+  // a click has just written.
+  function playingOf(w) {
+    if (w.entry?.opts?.onLive && w.live != null) return w.live;
+    return w.playing;
+  }
+
+  // Each pattern's span in the document, from its call as it stands: `[{ from, to }]`.
+  function branchSpans(w) {
+    const at = locate(w);
+    if (!at || at.close < 0) return [];
+    return calls.switcherBranches(at.parsed).map((a) => ({ from: at.base + a.from, to: at.base + a.to }));
+  }
+
+  function decorate(w) {
+    const spans = branchSpans(w);
+    const playing = playingOf(w);
+    const want = spans.map((sp, i) => `${sp.from}:${sp.to}:${i + 1 === playing}`).join(' ');
+    if (want === w.drawn && w.marks.every((mk) => mk.find())) return;
+    w.drawn = want;
+    cm.operation(() => {
+      for (const mk of w.marks) mk.clear();
+      w.marks = spans.map((sp, i) => cm.markText(cm.posFromIndex(sp.from), cm.posFromIndex(sp.to), {
+        className: i + 1 === playing ? 'cm-switcher-on' : 'cm-switcher-off',
+      }));
+    });
+  }
+
+  // The controls drawn inside a pattern that is not playing, dimmed with its text: a folded row of
+  // cells is all a pattern's text there is to see. Read off the patterns' marks, so it is cheap
+  // enough for every frame - a fold is drawn anew when its call changes.
+  function dimControls() {
+    const off = [];
+    for (const w of switchers) {
+      if (w.gone) continue;
+      w.marks.forEach((mk, i) => {
+        const r = mk.find();
+        if (r && i + 1 !== playingOf(w)) off.push([cm.indexFromPos(r.from), cm.indexFromPos(r.to)]);
+      });
+    }
+    for (const x of [...widgets, ...folds]) {
+      if (x.gone || !x.el) continue;
+      const start = startOf(x);
+      const idx = start ? cm.indexFromPos(start) : -1;
+      const dim = idx >= 0 && off.some(([a, b]) => idx >= a && idx < b);
+      if (x.el.classList.contains('iw-switcher-off') !== dim) x.el.classList.toggle('iw-switcher-off', dim);
+    }
+  }
+
+  function decorateSwitchers() {
+    let gone = false;
+    for (const w of switchers) {
+      if (w.gone) continue;
+      if (!alive(w)) {
+        dropSwitcher(w);
+        gone = true;
+        continue;
+      }
+      decorate(w);
+    }
+    if (gone) switchers = switchers.filter((w) => !w.gone);
+    dimControls();
+  }
+
+  /**
+   * Makes the switcher play its pattern `n` (from 1): `{ on: n }` written into its call, as one
+   * undo step, and the buffer evaluated. Nothing when it already does.
+   */
+  function switchTo(w, n) {
+    if (w.gone || !Number.isFinite(n)) return false;
+    const at = locate(w);
+    if (!at || at.close < 0) return false;
+    const count = calls.switcherBranches(at.parsed).length;
+    if (n < 1 || n > count) return false;
+    const live = !!w.entry?.opts?.onLive;
+    if (!live && playingOf(w) === n) return false;
+    const e = calls.switcherOnEdit(at.text, at.parsed, n);
+    asOneStep(() => cm.operation(() => replaceIdx(at.base + e.from, at.base + e.to, e.text)));
+    w.playing = n;
+    w.live = null;
+    // Written as a number now: the evaluation that follows says so too.
+    if (w.entry?.opts?.onLive) w.entry = { ...w.entry, opts: { ...w.entry.opts, onLive: false } };
+    decorate(w);
+    dimControls();
+    evaluate?.();
+    return true;
+  }
+
+  // The switchers with a pattern whose place (see pattern-core's switcherSlots) holds document index
+  // `index`, innermost first: `[{ w, n }]`.
+  function switchersAt(index) {
+    const out = [];
+    for (const w of switchers) {
+      if (w.gone) continue;
+      const at = locate(w);
+      if (!at || at.close < 0) continue;
+      const slots = calls.switcherSlots(at.text, at.parsed, at.open);
+      const i = slots.findIndex((sl) => index >= at.base + sl.from && index < at.base + sl.to);
+      if (i >= 0) out.push({ w, n: i + 1, size: slots[i].to - slots[i].from });
+    }
+    return out.sort((a, b) => a.size - b.size);
+  }
+
+  // The switcher whose call holds `index`, the innermost: anywhere from its name to its `)`.
+  function switcherHolding(index) {
+    let best = null;
+    let size = Infinity;
+    for (const w of switchers) {
+      if (w.gone) continue;
+      const at = locate(w);
+      if (!at || at.close < 0) continue;
+      const end = at.base + at.close + 1;
+      if (index >= at.base && index < end && end - at.base < size) {
+        best = w;
+        size = end - at.base;
+      }
+    }
+    return best;
+  }
+
+  cm.on('mousedown', (_ed, e) => {
+    if (!switchers.length || e.button !== 0 || e.detail !== 1 || e.shiftKey || e.metaKey || e.ctrlKey || e.altKey || learning) return;
+    const t = e.target;
+    if (t?.closest?.('.CodeMirror-widget, .CodeMirror-linewidget, .CodeMirror-gutters, .CodeMirror-gutter-wrapper, .iw')) return;
+    const pos = cm.coordsChar({ left: e.clientX, top: e.clientY }, 'window');
+    // Past the end of a line is its last character's: the comma that closes a pattern's line.
+    const end = pos.ch > 0 && pos.ch >= (cm.getLine(pos.line) ?? '').length;
+    const index = cm.indexFromPos(pos) - (end ? 1 : 0);
+    const hits = switchersAt(index).filter(({ w, n }) => playingOf(w) !== n || w.entry?.opts?.onLive);
+    if (!hits.length || !win) return;
+    // On the button's release, and only for a click: a press that drags out a selection is text.
+    const up = () => {
+      win.removeEventListener('mouseup', up, true);
+      if (cm.somethingSelected()) return;
+      for (const { w, n } of hits) switchTo(w, n);
+    };
+    win.addEventListener('mouseup', up, true);
+  });
+
+  // A switcher whose `on` is a pattern or a signal: what it plays now is read from the host, while
+  // the clock runs - once, when stopped - and lit as it moves.
+  let switcherPoll = null;
+  function pollSwitchers() {
+    const live = switchers.filter((w) => !w.gone && w.entry?.opts?.onLive);
+    if (!live.length) {
+      if (switcherPoll) clearInterval(switcherPoll);
+      switcherPoll = null;
+      return;
+    }
+    const ask = () => {
+      const running = isPlaying();
+      for (const w of switchers) {
+        if (w.gone || !w.entry?.opts?.onLive || w.asking || (!running && w.live != null)) continue;
+        w.asking = true;
+        Promise.resolve(api('GET', `/api/widgets/option?deck=${deck}&at=${w.at}&key=on`))
+          .then((res) => {
+            const v = calls.switcherBranch(res?.value, w.entry?.count ?? 1);
+            if (v != null && !w.gone && w.entry?.opts?.onLive && v !== w.live) {
+              w.live = v;
+              decorate(w);
+            }
+          })
+          .catch(() => {})
+          .finally(() => { w.asking = false; });
+      }
+    };
+    ask();
+    if (!switcherPoll) switcherPoll = setInterval(ask, FRAME_POLL_MS);
+  }
+
+  // Learn, for a switcher: the first thing pressed or turned says how. A pad is its first
+  // pattern's, and the trace goes on as a row of cells does (the last pad of the first row, then
+  // the far corner); a knob steps through the patterns, as a knob's learn takes one.
+  function learnSwitcher(w, mine) {
+    const count = w.hw.count();
+    const at = keyOf(w);
+    let how = null; // 'pads' once a pad is pressed, 'knob' once a knob has been learned
+    const trace = calls.traceHardware('switcher', count, {
+      say: learnSay,
+      write: (opts, label, device) => {
+        if (learning !== mine || !writeBinding(w, opts)) return;
+        bindLearned(w, opts, device, at, count, true);
+        learnSay(`switcher() follows ${label}`, 'ok');
+      },
+      done: () => {
+        traced(at);
+        if (learning !== mine) return;
+        mine.tracing = null;
+        mine.learner = null;
+        mine.w = null;
+        // Its pads were left out while they were traced; once this press is through, they play it.
+        setTimeout(syncHardware, 0);
+        learnSay('switcher() is traced - click another control, or esc to finish', 'prompt');
+      },
+    });
+    const knob = calls.learnHardware('switcher', {
+      step: learnSay,
+      done: (opts, label, device) => {
+        if (learning !== mine || how === 'pads') return;
+        how = 'knob';
+        trace.stop();
+        mine.learner = null;
+        mine.w = null;
+        if (!writeBinding(w, opts)) return;
+        bindLearned(w, opts, device, at, count);
+        learnSay(`switcher() follows ${label} - click another control, or esc to finish`, 'prompt');
+      },
+    });
+    mine.w = w;
+    mine.learner = {
+      midi: (msg) => {
+        if (msg?.type === 'note' && how !== 'knob') {
+          if (!how) {
+            how = 'pads';
+            knob.stop();
+            mine.tracing = at;
+          }
+          trace.midi(msg);
+        } else if (msg?.type === 'cc' && !how) knob.midi(msg);
+      },
+      stop: () => {
+        trace.stop();
+        knob.stop();
+        if (how === 'pads') traced(at);
+        mine.tracing = null;
+        syncHardware();
+      },
+    };
   }
 
   // Text edits: drop widgets whose call is gone, redraw the ones whose arguments changed by hand,
@@ -3299,6 +3588,7 @@ export function createInlineWidgets({
     if (removed) widgets = widgets.filter((w) => !w.gone);
     pruneFolds();
     for (const f of folds) f.dirty = true;
+    decorateSwitchers();
     keys = keys.filter((k) => {
       if (k.mark.find()) return true;
       k.mark.clear();
@@ -3456,6 +3746,7 @@ export function createInlineWidgets({
     const byAt = new Map(entries.map((e) => [e.at, e]));
     const next = [];
     const nextBacks = [];
+    const nextSwitchers = [];
     const keep = new Set();
     for (const k of keys) k.mark.clear();
     keys = [];
@@ -3468,6 +3759,10 @@ export function createInlineWidgets({
       }
       if (FOLDED.has(entry.kind)) {
         keys.push({ kind: entry.kind, at: entry.at, entry, mark });
+        continue;
+      }
+      if (entry.kind === 'switcher') {
+        nextSwitchers.push(makeSwitcher(entry, mark));
         continue;
       }
       if (entry.background) {
@@ -3496,6 +3791,10 @@ export function createInlineWidgets({
     }
     for (const w of widgets) if (!keep.has(w)) destroy(w);
     widgets = next;
+    for (const w of switchers) dropSwitcher(w);
+    switchers = nextSwitchers;
+    decorateSwitchers();
+    pollSwitchers();
     learned.clear(); // the call says what moves it now
     backs = nextBacks;
     if (bg) bg.still = false;
@@ -3509,6 +3808,9 @@ export function createInlineWidgets({
   function clear() {
     for (const w of widgets) destroy(w);
     widgets = [];
+    for (const w of switchers) dropSwitcher(w);
+    switchers = [];
+    pollSwitchers();
     syncHardware();
     backs = [];
     dropBackground();
@@ -3572,6 +3874,15 @@ export function createInlineWidgets({
       const w = [...widgets, ...folds].find((x) => !x.gone && HARDWARE.has(x.kind) && x.hw && x.el?.contains(target));
       return w ? { kind: w.kind, learn: () => learnControl(w) } : null;
     },
+    /**
+     * The switcher() whose call holds document index `index` (the innermost, when they nest):
+     * `{ kind, learn }` as learnableAt gives, or null.
+     */
+    switcherAt(index) {
+      const w = switcherHolding(index);
+      return w ? { kind: w.kind, learn: () => learnControl(w) } : null;
+    },
+    get switchers() { return switchers; },
     get folds() { return folds; },
     /** A track's color changed: the displays drawn once while stopped are drawn again in it. */
     recolor() {

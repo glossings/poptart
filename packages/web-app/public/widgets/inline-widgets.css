@@ -524,3 +524,18 @@ body:not(.iw-learn) .iw-bound.iw-fold.iw-acid {
   outline-offset: 2px;
   filter: drop-shadow(0 0 3px color-mix(in srgb, var(--iw-bound, var(--text-dim)) 45%, transparent));
 }
+
+/* switcher(): the pattern playing, lit with a faint wash of the accent; the others dimmed the way a
+   muted track's code is (style.css's .cm-muted-code). Colors and a background only, so nothing on
+   the line moves. */
+.cm-s-poptart span.cm-switcher-on {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border-radius: 2px;
+}
+.cm-s-poptart span.cm-switcher-off {
+  color: var(--syn-comment) !important;
+  font-style: italic;
+}
+.iw-switcher-off {
+  opacity: 0.4;
+}

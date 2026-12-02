@@ -8474,7 +8474,7 @@ function slotAt(slots, phase) {
  *     exactly as it would played inline. The walk crosses slot and cycle edges alike, cutting at
  *     the first span the same child doesn't hold (a different id, a rest, or a gap).
  */
-function selectorJoin(slotsForCycle, resolve) {
+export function selectorJoin(slotsForCycle, resolve) {
   // Where a ring past `from` (cycle-relative to `cycle`, may exceed 1) is cut: the first point
   // before `until` not covered by a slot resolving to this same child.
   const takeoverAt = (child, cycle, from, until) => {

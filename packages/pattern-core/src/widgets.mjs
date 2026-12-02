@@ -17,7 +17,7 @@
 // Like macros.mjs this keeps its own store, apart from signal.mjs: the host writes it (POST
 // /api/widgets/set) and every widget signal reads it when it is sampled.
 
-import { Sig, GROUP_OWN_METHODS, mini, channelAt, soundingEnd, timeShift, warnPattern, noteLiveRead, clipsOwnerNow, withTrackGate } from './signal.mjs';
+import { Sig, GROUP_OWN_METHODS, mini, toSignal, selectorJoin, channelAt, soundingEnd, timeShift, warnPattern, noteLiveRead, clipsOwnerNow, withTrackGate } from './signal.mjs';
 import { CURVES } from './curves.mjs';
 import { songSteps } from './arrange.mjs';
 import { notePress, forgetPresses, pressPosition, schedulingWindow } from './triggers.mjs';
@@ -30,6 +30,7 @@ import { ACID_DEFAULT_STEPS, ACID_ACCENT_VEL, ACID_PLAIN_VEL, throwAcidRow, newA
 import {
   INPUT_WIDGETS, DISPLAY_WIDGETS, AUDIO_DISPLAYS, INPUT_SIZES, DISPLAY_SIZES, WIDGET_BOXES,
   parseCells, cellCount, restRow, middleRow, randomRow, DEFAULT_CELL_COUNT, MUTATE_OPTION, DEVIATION_OPTION,
+  switcherBranch,
 } from './widget-calls.mjs';
 
 export { INPUT_WIDGETS, DISPLAY_WIDGETS, AUDIO_DISPLAYS };
@@ -49,6 +50,9 @@ const buttonKeys = new Set();
 // `${deck}:${at}` -> a shiftreg()'s register: the texts its row has had, each with where it took
 // over (see shiftregWidget).
 const registers = new Map();
+// `${deck}:${at}` -> `(pos) => branch` for a switcher() whose `on` is a pattern or a signal: the
+// branch it plays at cycle `pos`, from 1, or null (see switcherPlaying).
+const switcherReads = new Map();
 
 let currentDeck = 'a';
 let registry = null; // { inputs, views } for the evaluation in progress, else null
@@ -100,6 +104,7 @@ export function takeWidgets() {
   for (const k of [...optionSigs.keys()]) if (k.startsWith(`${currentDeck}:`) && !live.has(k)) optionSigs.delete(k);
   for (const k of [...buttonKeys]) if (k.startsWith(`${currentDeck}:`) && !live.has(k)) buttonKeys.delete(k);
   for (const k of [...registers.keys()]) if (k.startsWith(`${currentDeck}:`) && !live.has(k)) registers.delete(k);
+  for (const k of [...switcherReads.keys()]) if (k.startsWith(`${currentDeck}:`) && !live.has(k)) switcherReads.delete(k);
   forgetPresses(currentDeck, live);
   forgetPads(currentDeck, live);
   r.inputs.sort((a, b) => a.at - b.at);
@@ -377,6 +382,7 @@ export function _input(loc, kind, ...all) {
     case 'matrix': return matrixWidget(where, args);
     case 'shiftreg': return shiftregWidget(where, args);
     case 'acid': return acidWidget(where, args);
+    case 'switcher': return switcherWidget(where, args, opts);
     default: throw new Error(`[widgets] no input widget called ${kind}`);
   }
 }
@@ -388,6 +394,8 @@ const isOptions = (a) => !!a && typeof a === 'object' && !Array.isArray(a) && !(
 
 function splitArgs(kind, all) {
   if (kind === 'matrix') return { args: all.slice(0, 1), opts: isOptions(all[1]) ? all[1] : undefined };
+  // A switcher's options are its last argument; everything before it is a pattern to choose from.
+  if (kind === 'switcher') return isOptions(all[all.length - 1]) ? { args: all.slice(0, -1), opts: all[all.length - 1] } : { args: all, opts: undefined };
   let opts;
   const args = [];
   for (const a of all) {
@@ -421,7 +429,7 @@ function inputOpts(kind, opts, at = null, count = null) {
   const ranges = { ...(INPUT_SIZES[kind] ? { size: INPUT_SIZES[kind] } : {}) };
   if (WIDGET_BOXES[kind]) Object.assign(ranges, { width: WIDGET_BOXES[kind].width, height: WIDGET_BOXES[kind].height });
   const hardware = HARDWARE_OPTIONS[kind] ?? [];
-  const names = [...Object.keys(ranges), ...(CURVED.has(kind) ? ['curve', 'curveExp'] : []), ...(ROW_OPTIONS[kind] ?? []), ...hardware, ...(kind === 'pads' ? ['grid'] : [])];
+  const names = [...Object.keys(ranges), ...(CURVED.has(kind) ? ['curve', 'curveExp'] : []), ...(ROW_OPTIONS[kind] ?? []), ...hardware, ...(kind === 'pads' ? ['grid'] : []), ...(kind === 'switcher' ? ['on'] : [])];
   const wired = {}; // the hardware options, read together once the rest are (see widget-hardware.mjs)
   for (const [k, raw] of Object.entries(opts)) {
     if (hardware.includes(k)) {
@@ -437,6 +445,7 @@ function inputOpts(kind, opts, at = null, count = null) {
       rowOption(kind, k, raw, out, at);
       continue;
     }
+    if (kind === 'switcher' && k === 'on') continue; // read by switcherWidget, which plays it
     if (kind === 'pads' && k === 'grid') {
       const g = numberOf(raw, NaN);
       if (!(Number.isInteger(g) && g >= 1)) warnPattern(`[widgets] pads({ grid }) is a whole number of steps a cycle, like { grid: 16 } - got ${JSON.stringify(textOf(raw) ?? raw)}, playing hits now`);
@@ -658,6 +667,7 @@ function itemCount(kind, args) {
     return typeof x === 'number' ? cellCount(x) ?? DEFAULT_CELL_COUNT : DEFAULT_CELL_COUNT;
   };
   if (kind === 'steps' || kind === 'sliders') return cellsOf(args[0]);
+  if (kind === 'switcher') return args.length;
   if (kind === 'matrix') {
     const rows = args[0];
     if (!isOptions(rows)) return null;
@@ -1074,6 +1084,158 @@ function acidWidget(where, [cells]) {
 /** `acid("0 0! . 0.25 0~ 0.5'")` or `acid(16)` - an acid line drawn in the code: values 0 to 1, with accents, long gates, slides and octaves. */
 export function acid(...all) {
   return acidWidget(null, splitArgs('acid', all).args);
+}
+
+// ---------------------------------------------------------------------------------------------
+// switcher()
+// ---------------------------------------------------------------------------------------------
+
+const NUMERIC_TEXT = /^\s*[-+]?(?:\d+\.?\d*|\.\d+)\s*$/;
+
+// What a switcher's `on` says: `{ fixed }`, a number, or `{ sig }`, a pattern or a signal that
+// picks as it plays. Not written is the first pattern.
+function switcherOn(raw) {
+  if (raw === undefined || raw === null) return { fixed: 1 };
+  if (typeof raw === 'number') return { fixed: raw };
+  if (typeof raw === 'string') {
+    if (NUMERIC_TEXT.test(raw)) return { fixed: Number(raw) };
+    try {
+      return { sig: mini(raw) }; // a pattern written in an options object stays a plain string
+    } catch (err) {
+      warnPattern(`[widgets] switcher({ on }) could not read ${JSON.stringify(raw)} - playing the first pattern`, err);
+      return { fixed: 1 };
+    }
+  }
+  if (raw instanceof Sig) return typeof raw.constVal === 'number' ? { fixed: raw.constVal } : { sig: raw };
+  warnPattern(`[widgets] switcher({ on }) is which pattern plays, from 1: a number, a pattern or a signal - got ${JSON.stringify(raw)}, playing the first`);
+  return { fixed: 1 };
+}
+
+// The patterns a switcher plays by turns, as cat() plays its options: rows of hits (steps()) stay
+// rows when every pattern is one; when only some are, those play their default note already, so a
+// later .s() or .synth() - which reads the whole switcher one way - doesn't turn the hits into
+// MIDI note 1.
+function switcherParts(sigs) {
+  if (!sigs.some((sg) => sg.hitRow) || sigs.every((sg) => sg.hitRow)) return sigs;
+  return sigs.map((sg) => (sg.hitRow ? sg._hitsAsNotes() : sg));
+}
+
+// What a switcher playing its patterns by turns keeps of their metadata: what they all share - the
+// kind of pitch, being rows of hits, the count of steps (a signal of the playing pattern's count
+// when they differ) - and the first chain one carries, said, as cat() does.
+function carrySwitcherMeta(joined, sigs, pick) {
+  const kinds = new Set(sigs.map((sg) => sg.pitchKind));
+  if (kinds.size === 1) joined.pitchKind = [...kinds][0];
+  if (sigs.every((sg) => sg.hitRow)) joined.hitRow = true;
+  const counts = sigs.map((sg) => sg.stepCount);
+  if (!counts.some((c) => c == null)) {
+    if (counts.every((c) => typeof c === 'number' && c === counts[0])) joined.stepCount = counts[0];
+    else {
+      joined.stepCount = new Sig((t, cps, pos) => {
+        const b = pick(pos ?? t * cps);
+        const c = b == null ? null : counts[b - 1];
+        return c == null || typeof c === 'number' ? c : Number(c.sample(t, cps, pos));
+      });
+    }
+  }
+  const chained = sigs.find((sg) => sg.instrument || sg.fxChain.length);
+  if (chained) {
+    warnPattern('[widgets] switcher() patterns carrying their own synth()/fx() aren\'t switched by a patterned { on } yet - every one plays through the first one\'s chain. Put the chain after switcher(...) instead.');
+    joined.instrument = chained.instrument;
+    joined.fxChain = chained.fxChain;
+    joined.fxRoute = chained.fxRoute;
+    joined.slotStates = chained.slotStates;
+    joined.presetPatterns = chained.presetPatterns;
+    joined.slotLabels = chained.slotLabels;
+  }
+  return joined;
+}
+
+// A switcher whose `on` is a pattern or a signal: the pattern it names plays. A pattern of numbers
+// (`"<1 2>"`) picks by its own steps, as cat() switches at the cycle line; a signal (a knob, an
+// lfo) is read at each onset, so the next hit after it moves plays from the pattern it names now.
+function switchedBy(onSig, sigs) {
+  const n = sigs.length;
+  const parts = switcherParts(sigs);
+  const pick = (pos) => switcherBranch(onSig.sample(pos, 1, pos), n);
+  let joined;
+  if (onSig.stepsForCycle) {
+    joined = selectorJoin(
+      (cycle) => onSig.stepsForCycle(cycle).map((s) => ({ ...s, value: switcherBranch(s.value, n) })),
+      (b) => parts[b - 1] ?? null,
+    );
+  } else {
+    const sample = (t, cps, pos) => {
+      const p = pos ?? t * cps;
+      const b = pick(p);
+      return b == null ? null : parts[b - 1].sample(t, cps, p);
+    };
+    const grid = parts.every((sg) => sg.stepsForCycle);
+    const stepsForCycle = (cycle) => parts
+      .flatMap((sg, i) => sg.stepsForCycle(cycle).filter((s) => s.value != null && pick(cycle + s.start) === i + 1))
+      .sort((a, b) => a.start - b.start);
+    joined = new Sig(sample, grid ? { stepsForCycle } : {});
+  }
+  return { sig: carrySwitcherMeta(joined, parts, pick), pick };
+}
+
+function switcherWidget(where, branches, opts) {
+  if (!branches.length) throw new Error('[widgets] switcher() needs at least one pattern to choose from, like switcher("bd*4", "bd*8")');
+  const sigs = branches.map(toSignal);
+  const n = sigs.length;
+  const on = switcherOn(isOptions(opts) ? opts.on : undefined);
+  let sig;
+  let pick = null;
+  let playing;
+  if (on.sig) {
+    ({ sig, pick } = switchedBy(on.sig, sigs));
+    playing = pick(0) ?? 1;
+  } else {
+    const asked = Math.round(Number(on.fixed));
+    playing = switcherBranch(Number.isFinite(asked) ? asked : 1, n);
+    if (!Number.isFinite(asked) || asked !== playing) {
+      warnPattern(`[widgets] switcher({ on: ${on.fixed} }) is which of its ${n} pattern${n === 1 ? '' : 's'} plays, 1 to ${n} - playing ${playing}`);
+    }
+    // The pattern itself, everything it carries with it: a steps() row is still a row of hits.
+    sig = sigs[playing - 1];
+  }
+  if (!where) return sig;
+  const key = seed(where.at, playing);
+  const entry = { input: true, kind: 'switcher', at: where.at, value: playing, count: n, opts: { ...(where.opts ?? {}) } };
+  if (pick) {
+    entry.opts.onLive = true;
+    switcherReads.set(key, pick);
+    // Asked for by the editor, which lights the pattern playing now (see widgetOption).
+    optionSigs.set(key, { ...optionSigs.get(key), on: new Sig((t, cps, pos) => pick(pos ?? t * cps)), block: clipsOwnerNow().label });
+  } else switcherReads.delete(key);
+  register(entry);
+  return sig;
+}
+
+/**
+ * The pattern the switcher() at `at` on `deck` plays at cycle `pos`, from 1 - what its `on` says,
+ * or for one written as a pattern or a signal, what that reads there (its first when `pos` is not
+ * known). Null when there is no such switcher.
+ */
+export function switcherPlaying(deck, at, pos = null) {
+  const key = keyOf(deck === 'b' ? 'b' : 'a', Number(at));
+  const read = switcherReads.get(key);
+  if (read && pos != null && Number.isFinite(Number(pos))) {
+    try {
+      const b = read(Number(pos));
+      if (b != null) return b;
+    } catch {
+      // read as written below
+    }
+  }
+  const v = values.get(key);
+  return Number.isFinite(v) ? v : null;
+}
+
+/** `switcher(a, b, c, { on: 2 })` - several patterns written in the code, of which the one `on` names (from 1) plays; click one to play it. */
+export function switcher(...all) {
+  const { args, opts } = splitArgs('switcher', all);
+  return switcherWidget(null, args, opts);
 }
 
 // ---------------------------------------------------------------------------------------------

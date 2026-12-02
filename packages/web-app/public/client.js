@@ -212,6 +212,8 @@ function inlineWidgetsFor(editor) {
         } else logLine(text, level);
       },
       // A pads() widget took the typing keyboard, or gave it back: one thing plays from the keys.
+      // A click on a switcher()'s pattern has written it into the call: heard at once.
+      evaluate: () => evalEditor(editor),
       onPadsKeys: (on) => {
         if (on && prKbOn) prSetKeyboard(false);
         if (!on) padsKeysRelease();
@@ -41971,13 +41973,16 @@ function openEditorMenu(ed, e) {
   const padsTake = selected ? null : inlineWidgetsFor(ed)?.padsTakeAt(e.target);
   if (padsTake) items.unshift(['to piano roll', () => padsToRoll(ed, padsTake), 'the take as a piano roll on this track - the pads stay, to play over it']);
   // A control a MIDI controller can move: learn which knob or pad does.
-  const learnable = selected ? null : inlineWidgetsFor(ed)?.learnableAt(e.target);
+  const learnable = selected ? null : inlineWidgetsFor(ed)?.learnableAt(e.target)
+    ?? (e ? inlineWidgetsFor(ed)?.switcherAt?.(ed.indexFromPos(ed.coordsChar({ left: e.clientX, top: e.clientY }, 'window'))) : null);
   if (learnable) {
     items.unshift(['learn from a controller', () => {
       if (mixLearnArmed) setMixLearn(false);
       learnable.learn();
     }, learnable.kind === 'pads'
       ? 'the next pad you hit is these pads\' first'
+      : learnable.kind === 'switcher'
+        ? 'a pad for each pattern, traced as a row of cells is, or a knob that steps through them'
       : ['steps', 'matrix', 'sliders'].includes(learnable.kind)
         ? 'trace it on the controller: its first item, the last of the first row, the far corner'
       : `the next ${learnable.kind === 'toggle' || learnable.kind === 'button' ? 'key, pad or button' : 'knob or fader'} you move drives this ${learnable.kind}()`]);

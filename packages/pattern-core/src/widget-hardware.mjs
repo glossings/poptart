@@ -31,7 +31,7 @@ const PICKUP_NEAR = 0.02;
 const XY_TOGETHER_MS = 150;
 
 /** The controls hardware can move. */
-export const HARDWARE_KINDS = Object.freeze(['slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'matrix', 'sliders']);
+export const HARDWARE_KINDS = Object.freeze(['slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'matrix', 'sliders', 'switcher']);
 
 /**
  * The rows of cells a controller's grid moves, item by item: steps() and matrix() cells by notes,
@@ -59,6 +59,8 @@ export const MIDI_KEYS = Object.freeze({
   steps: ['note', 'width', 'row', 'channel'],
   matrix: ['note', 'width', 'row', 'channel'],
   sliders: ['cc', 'width', 'row', 'channel', 'pickup'],
+  // A pad per pattern, laid out as a row of cells is - or one knob stepping through them.
+  switcher: ['note', 'width', 'row', 'cc', 'channel', 'pickup'],
 });
 
 /** The options a learn replaces in a call: its `{ midi }` object. */
@@ -159,7 +161,8 @@ export function hardwareBinding(kind, o, { num = Number, warn = () => {}, count 
     if (Object.keys(o).length) warn(`[widgets] ${kind}({ midi }) says nothing to follow - like { midi: { ${example} } }`);
     return null;
   }
-  if (isGrid(kind)) {
+  // A switcher on pads is a row of them, one a pattern; on a knob it is one cc, as a knob's is.
+  if (isGrid(kind) || (kind === 'switcher' && o.note != null)) {
     const g = gridBinding(kind, o, { num, warn, count });
     return g && { ...g, kind };
   }
@@ -177,7 +180,7 @@ export function hardwareBinding(kind, o, { num = Number, warn = () => {}, count 
   }
   if (o.note != null) {
     const n = num(o.note);
-    if (!isGate(kind)) warn(`[widgets] ${kind}({ midi: { note } }) is for a button, a toggle or pads - a ${kind} takes { cc }`);
+    if (!isGate(kind)) warn(`[widgets] ${kind}({ midi: { note } }) is for a button, a toggle, pads or a switcher - a ${kind} takes { cc }`);
     else if (kind === 'pads' && midiNumber(n) && n + b.count - 1 > 127) warn(`[widgets] pads({ midi: { note: ${n} } }) runs past note 127 with ${b.count} pads - the pads past it have no note`);
     else if (midiNumber(n)) b.note = n;
     else warn(`[widgets] ${kind}({ midi: { note } }) is a number from 0 to 127 - { midi: { note: 36 } }`);
@@ -460,7 +463,7 @@ export function learnHardware(kind, { step = () => {}, done, setTimer = setTimeo
 export function traceHardware(kind, count, { say = () => {}, write, done = () => {}, setTimer = setTimeout, clearTimer = clearTimeout, now = () => Date.now() } = {}) {
   const type = kind === 'sliders' ? 'cc' : 'note';
   const n = Math.max(1, Number(count) || 1);
-  const what = type === 'cc' ? (n === 1 ? 'bar' : 'bars') : (n === 1 ? 'cell' : 'cells');
+  const what = type === 'cc' ? (n === 1 ? 'bar' : 'bars') : kind === 'switcher' ? (n === 1 ? 'pattern' : 'patterns') : (n === 1 ? 'cell' : 'cells');
   const press = type === 'cc' ? 'turn' : 'press';
   const thing = type === 'cc' ? 'knob' : 'pad';
   const coarseSeen = new Map();

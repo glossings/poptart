@@ -332,6 +332,39 @@ acid: acid(16).range("F1", "F3").round().synth("Acid").preset("squelch")</code><
           long gate; <code>.</code> rests, and two <code>|</code> mark the loop.
           <code>mutate</code> throws steps again every cycle, from the values the line already has.
         </p>
+        <h2 id="switcher">Switching patterns</h2>
+        <p>
+          <code>switcher()</code> holds several patterns, and plays one of them: the one its
+          <code>{ on }</code> names, counting from 1, or the first when it says nothing. In the code the
+          pattern playing is lit and the others are dimmed. Click inside one that is not playing and it
+          plays at once: the click writes its number into <code>{ on }</code> and evaluates, and the
+          cursor goes where you clicked, as ever. A click on a control drawn inside a pattern - a row
+          of cells - is the control's, and selecting text with a drag switches nothing.
+        </p>
+        <pre data-run><code>setbpm(128)
+kick: switcher(
+  struct("1.e(3, 8)"),
+  steps("x . . . x . . . x . . . x . x ."),
+  steps("x . x . x . x ."),
+  { on: 2 },
+).s("bd").postgain(0.45)
+hats: s("hh*8").postgain(0.25)</code></pre>
+        <p>
+          A pattern is anything a pattern goes, and the one playing is played as it is - a row of cells
+          still plays the default note into <code>.s()</code>. A switcher can be an argument too:
+          <code>.param("Cutoff", switcher(0.2, sine(1), knob()))</code>. <code>{ on }</code> takes a
+          pattern or a signal like any argument: <code>{ on: "&lt;1 2&gt;" }</code> switches by the
+          cycle, a knob as you turn it, and the light follows what plays. A click still writes a number
+          in its place. A <code>group()</code> cannot be one of the patterns: a group heads its own block,
+          where its tracks are split out by their labels.
+        </p>
+        <p>
+          From a controller, <strong>learn from a controller</strong> on the switcher's right-click
+          menu takes either a pad for each pattern - traced as a row of cells is, and written as
+          <code>{ midi: { note: 36 } }</code>, the pad of the pattern playing lit - or a knob,
+          <code>{ midi: { cc: 21 } }</code>, that steps through them from first to last.
+        </p>
+
         <h2 id="triggers">A button as a rhythm</h2>
         <p>
           <code>.struct()</code> takes its rhythm from a <code>button()</code> as well as from a step
