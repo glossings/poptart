@@ -1,0 +1,234 @@
+// kit(): eight sounds named for themselves, a groove thrown by slot, played by the Kit (see
+// src/kit.mjs and src/widgets.mjs's kitWidget).
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import * as core from './src/index.mjs';
+import { isPads } from './src/pads.mjs';
+
+const {
+  injectLocations, beginWidgets, takeWidgets, setWidgetValue,
+  KIT_FIELDS, KIT_SOUNDS, KIT_FIRST_NOTE, kitSound, kitSoundValues, kitSoundsList, parseKitSound, kitSoundName,
+  throwKitSounds, throwKitGroove, throwKitRow, kitRowsText, kitPartOf, KIT_TYPES, parseCells, matrixRows, foldable, callArgs,
+  kitRowEdit, kitRowOverrides, mini,
+} = core;
+
+function evalLine(code) {
+  const out = injectLocations(code, 0);
+  const names = Object.keys(core);
+  beginWidgets('a');
+  const sig = new Function(...names, `return ${out}`)(...names.map((n) => core[n]));
+  return { sig, widgets: takeWidgets() };
+}
+
+// ------------------------------------------------------------------------------------- sounds
+
+test('a sound is its name: a type and a seed, the same settings every time', () => {
+  assert.deepEqual(parseKitSound('rim_2c9'), { type: 'rim', seed: parseInt('2c9', 36) });
+  assert.deepEqual(parseKitSound('rim'), { type: 'rim', seed: null });
+  assert.equal(parseKitSound('nope_1'), null);
+  assert.equal(parseKitSound('Rim'), null);
+  assert.equal(kitSoundName('tock', 46809), `tock_${(46809).toString(36)}`);
+  assert.deepEqual(kitSound('rim_2c9'), kitSound('rim_2c9'));
+  assert.notDeepEqual(kitSound('rim_2c9'), kitSound('rim_2ca'), 'another seed, another rim');
+  assert.equal(kitSound('rim').decay, 0.025, 'the type as it stands');
+});
+
+test('a sound stays in the Drum\'s ranges, in KIT_FIELDS\' order', () => {
+  for (const type of KIT_TYPES) {
+    for (let seed = 0; seed < 50; seed++) {
+      const v = kitSoundValues(kitSoundName(type, seed * 7919));
+      assert.equal(v.length, KIT_FIELDS.length);
+      assert.ok(v.every(Number.isFinite));
+      const s = kitSound(kitSoundName(type, seed * 7919));
+      assert.ok(s.decay >= 0.01 && s.decay <= 4 && s.noisetone >= 100 && s.noisetone <= 16000 && s.level >= 0 && s.level <= 1);
+    }
+  }
+  assert.equal(kitSoundsList(['rim', 'boom']).length, KIT_SOUNDS * KIT_FIELDS.length, 'the missing sounds as defaults');
+});
+
+test('a kit is thrown by slot: low, backbeat, tick, then any perc, no type twice', () => {
+  for (let seed = 1; seed < 40; seed++) {
+    const names = throwKitSounds(seed);
+    assert.equal(names.length, KIT_SOUNDS);
+    const types = names.map((n) => parseKitSound(n).type);
+    assert.equal(new Set(types).size, KIT_SOUNDS, `no type twice (seed ${seed})`);
+    types.forEach((t, i) => {
+      const want = kitPartOf(i);
+      const slots = ['low', 'back', 'tick'];
+      assert.ok(want === 'perc' ? !['boom', 'thud', 'doum', 'rim', 'clap', 'snap', 'tick', 'hiss', 'clave'].includes(t) : true, `${t} in slot ${i}`);
+      if (slots.includes(want)) assert.ok(['low', 'back', 'tick'].includes(want));
+    });
+  }
+  assert.deepEqual(throwKitSounds(7), throwKitSounds(7));
+});
+
+test('throwing again keeps the held sounds and gives the rest new ones', () => {
+  const names = throwKitSounds(11);
+  const next = throwKitSounds(12, names, new Set([0, 3]));
+  assert.equal(next[0], names[0]);
+  assert.equal(next[3], names[3]);
+  assert.equal(next.filter((n, i) => n !== names[i]).length >= 5, true);
+  assert.equal(new Set(next.map((n) => parseKitSound(n).type)).size, KIT_SOUNDS, 'no type twice, the held ones counted');
+});
+
+test('a groove by part: the low sound on the beat, the tick on the offbeats', () => {
+  const r = () => 0.1;
+  assert.deepEqual(throwKitRow('low', 16, r).split(' ').map((c, i) => (c === 'x' ? i : -1)).filter((i) => i >= 0).slice(0, 4), [0, 4, 8, 12]);
+  const tick = throwKitRow('tick', 16, () => 0.9).split(' ');
+  assert.deepEqual(tick.map((c, i) => (c === 'x' ? i : -1)).filter((i) => i >= 0), [2, 6, 10, 14]);
+  const g = throwKitGroove(3);
+  assert.equal(g.length, KIT_SOUNDS);
+  for (const row of g) assert.equal(parseCells(row).length, 16);
+  assert.ok(g.every((row) => parseCells(row).some((c) => c.on)), 'every sound plays');
+});
+
+test('written into the call: a row a line, read back as a matrix\'s rows', () => {
+  const text = kitRowsText(['rim_1', 'boom'], ['x . . .', '. x . .']);
+  assert.equal(text, '{\n  rim_1: "x . . .",\n  boom: ". x . ."\n}');
+  assert.deepEqual(matrixRows(text, 0).map((r) => [r.key, r.text]), [['rim_1', 'x . . .'], ['boom', '. x . .']]);
+});
+
+// ---------------------------------------------------------------------------------- the widget
+
+test('kit() with nothing written throws eight sounds and a groove, played by the Kit', () => {
+  const { sig, widgets } = evalLine('kit()');
+  const w = widgets.inputs[0];
+  assert.equal(w.kind, 'kit');
+  const names = Object.keys(w.value);
+  assert.equal(names.length, KIT_SOUNDS);
+  assert.ok(names.every((n) => parseKitSound(n)?.seed != null));
+  assert.equal(sig.instrument, 'Kit');
+  const list = sig.paramSignals['0:Sounds'].sig.stepsForCycle(0).map((s) => s.value);
+  assert.deepEqual(list, kitSoundsList(names));
+});
+
+test('each row plays the note of its place: the Kit strikes that row\'s sound', () => {
+  const { sig } = evalLine('kit({ rim_1: "x . . .", boom: ". x . .", tick: ". . x ." })');
+  assert.deepEqual(sig.stepsForCycle(0).map((s) => [s.start, s.value]), [[0, KIT_FIRST_NOTE], [0.25, KIT_FIRST_NOTE + 12], [0.5, KIT_FIRST_NOTE + 24]], 'an octave apart');
+});
+
+test('spread and drift go to the Kit, as written or at their defaults', () => {
+  const { sig } = evalLine('kit({ rim: 4 }, { spread: 0.5 })');
+  assert.equal(sig.paramSignals['0:Spread'].sig.sample(0, 1, 0), 0.5);
+  assert.equal(sig.paramSignals['0:Drift'].sig.sample(0, 1, 0), 0.2);
+});
+
+test('a chip clicked is a hit of its sound, through the kit\'s own pads', () => {
+  const { widgets } = evalLine('kit({ rim: 4, boom: 4 })');
+  const at = widgets.inputs[0].at;
+  assert.ok(isPads(`a:${at}|pads`), 'the kit keeps pads of its own');
+  assert.equal(setWidgetValue('a', at, { pad: 1, vel: 1 }), true, 'taken as a hit');
+  assert.equal(setWidgetValue('a', at, { row: 'rim', text: 'x x x x' }), true, 'a row is still a row');
+});
+
+test('more than eight rows: the rest left out', () => {
+  const rows = Array.from({ length: 9 }, (_, i) => `${KIT_TYPES[i]}: 4`).join(', ');
+  const { widgets } = evalLine(`kit({ ${rows} })`);
+  assert.equal(Object.keys(widgets.inputs[0].value).length, KIT_SOUNDS);
+});
+
+// --------------------------------------------------------------------------- a sound's settings
+
+const at = (list, sound, field) => list[sound * KIT_FIELDS.length + KIT_FIELDS.indexOf(field)];
+
+test('a row carries its sound\'s settings beside its cells, read as a row all the same', () => {
+  const code = '{ rim: ["x . x .", { pitch: 3, decay: 0.1 }], boom: [8, { click: 0.5 }], tick: "x x" }';
+  const rows = matrixRows(code, 0);
+  assert.deepEqual(rows.map((r) => [r.key, r.form, r.text]), [['rim', 'text', 'x . x .'], ['boom', 'count', '. . . . . . . .'], ['tick', 'text', 'x x']]);
+  assert.equal(code.slice(rows[0].from, rows[0].to), 'x . x .', 'the cells, inside the brackets');
+  assert.deepEqual(kitRowOverrides(rows[0]), { pitch: 3, decay: 0.1 });
+  assert.deepEqual(kitRowOverrides(rows[2]), {});
+  assert.equal(foldable('kit', callArgs(`kit(${code})`, 3).args), true);
+  assert.equal(foldable('matrix', callArgs(`matrix(${code})`, 6).args), false, 'a matrix row written so is code');
+  assert.equal(matrixRows('{ rim: [a, b] }', 0)[0].form, 'code');
+});
+
+test('a setting set, changed and taken away: wrapped, edited, and written plain again', () => {
+  let code = 'kit({ rim: "x . x .", boom: 8 })';
+  const open = code.indexOf('{');
+  const apply = (e) => { code = code.slice(0, e.from) + e.text + code.slice(e.to); };
+  apply(kitRowEdit(code, open, 'rim', 'pitch', 3));
+  assert.equal(code, 'kit({ rim: ["x . x .", { pitch: 3 }], boom: 8 })');
+  apply(kitRowEdit(code, open, 'rim', 'decay', 0.12345));
+  assert.equal(code, 'kit({ rim: ["x . x .", { pitch: 3, decay: 0.123 }], boom: 8 })');
+  apply(kitRowEdit(code, open, 'rim', 'pitch', -2));
+  assert.equal(code, 'kit({ rim: ["x . x .", { pitch: -2, decay: 0.123 }], boom: 8 })');
+  apply(kitRowEdit(code, open, 'boom', 'click', 0.5));
+  assert.equal(code, 'kit({ rim: ["x . x .", { pitch: -2, decay: 0.123 }], boom: [8, { click: 0.5 }] })');
+  apply(kitRowEdit(code, open, 'rim', 'pitch', null));
+  apply(kitRowEdit(code, open, 'rim', 'decay', null));
+  assert.equal(code, 'kit({ rim: "x . x .", boom: [8, { click: 0.5 }] })');
+  assert.equal(kitRowEdit(code, open, 'nope', 'pitch', 1), null);
+});
+
+test('the settings beside a row go to the Kit over its sound\'s own', () => {
+  const { sig, widgets } = evalLine('kit({ rim: ["x . x .", { pitch: 3, decay: 0.1 }], boom: 4 })');
+  assert.deepEqual(widgets.inputs[0].value, { rim: 'x . x .', boom: '. . . .' });
+  const list = sig.paramSignals['0:Sounds'].sig.stepsForCycle(0).map((s) => s.value);
+  assert.equal(at(list, 0, 'pitch'), 3);
+  assert.equal(at(list, 0, 'decay'), 0.1);
+  assert.equal(at(list, 1, 'pitch'), kitSound('boom').pitch);
+  assert.deepEqual(sig.stepsForCycle(0).map((s) => s.value), [KIT_FIRST_NOTE, KIT_FIRST_NOTE], 'the row still plays');
+});
+
+test('a setting written as code - a recorded take - is kept as written while the others are edited', () => {
+  const take = 'knob(3, -48, 48).record({ cycles: 4, take: "drums-take" })';
+  let code = `kit({ rim: ["x . x .", { pitch: ${take}, decay: 0.1 }], boom: 8 })`;
+  const open = code.indexOf('{');
+  const apply = (e) => { code = code.slice(0, e.from) + e.text + code.slice(e.to); };
+  const rim = () => matrixRows(code, open)[0];
+  assert.deepEqual(core.kitRowSettings(rim()), [{ key: 'pitch', text: take }, { key: 'decay', text: '0.1' }]);
+  assert.deepEqual(kitRowOverrides(rim()), { decay: 0.1 }, 'the cycles inside the take is no setting');
+  apply(kitRowEdit(code, open, 'rim', 'decay', 0.2));
+  assert.equal(code, `kit({ rim: ["x . x .", { pitch: ${take}, decay: 0.2 }], boom: 8 })`);
+  apply(kitRowEdit(code, open, 'boom', 'click', take));
+  assert.equal(code, `kit({ rim: ["x . x .", { pitch: ${take}, decay: 0.2 }], boom: [8, { click: ${take} }] })`, 'text is written as it is');
+});
+
+test('a row\'s setting as a pattern or a recorded take is read at each cycle\'s start', () => {
+  core._shape('kit-test-take', '0,0 0.5,0 0.5,1 1,1', { cycles: 2 });
+  const { sig } = evalLine('kit({ rim: ["x . x .", { pitch: knob(0, -48, 48).record({ cycles: 2, take: "kit-test-take" }), decay: "<0.1 0.2>" }], boom: 4 })');
+  const sounds = sig.paramSignals['0:Sounds'].sig;
+  assert.equal(sounds.sameEveryCycle, false);
+  const c = [0, 1, 2].map((n) => sounds.stepsForCycle(n).map((s) => s.value));
+  assert.deepEqual(c.map((l) => at(l, 0, 'pitch')), [-48, 48, -48], 'the take: its low half, then its high');
+  assert.deepEqual(c.map((l) => at(l, 0, 'decay')), [0.1, 0.2, 0.1], 'the pattern');
+  assert.equal(at(c[0], 1, 'pitch'), kitSound('boom').pitch, 'the other sounds as they are');
+});
+
+test('a kit setting turned in the Kit\'s window is captured as a take for its place in the call', () => {
+  core.clearCaptureHistory();
+  let sec = 0;
+  core.setMotionClock({ now: () => sec, cycleAt: (deck, s) => (deck === 'a' ? s / 2 : null) });
+  const pitch = { trackId: 'drums', row: 'rim', field: 'pitch', name: 'pitch', min: -48, max: 48, curve: 'lin' };
+  sec = 10; core.feedParamMove(core.kitMove({ ...pitch, value: 0 }));
+  sec = 10.5; core.feedParamMove(core.kitMove({ ...pitch, value: 24 }));
+  sec = 11; core.feedParamMove(core.kitMove({ trackId: 'drums', option: 'decay', name: 'Decay', min: 0.25, max: 4, curve: 'exp', value: 2 }));
+  sec = 11.2; core.feedParamMove(core.kitMove({ trackId: 'drums', option: 'decay', name: 'Decay', min: 0.25, max: 4, curve: 'exp', value: 3 }));
+  sec = 20;
+  const takes = core.captureMotion();
+  assert.equal(takes.length, 1, 'only the one turned last');
+  const [t] = takes;
+  assert.equal(t.source, 'param');
+  assert.deepEqual(t.kit, { option: 'decay' });
+  assert.deepEqual([t.trackId, t.min, t.max, t.curve, t.value, t.cycles], ['drums', 0.25, 4, 'exp', 3, 1]);
+  sec = 21; core.feedParamMove(core.kitMove({ ...pitch, value: -12 }));
+  assert.deepEqual(core.captureMotion()[0].kit, { row: 'rim', field: 'pitch' });
+  core.setMotionClock(null);
+  core.clearCaptureHistory();
+});
+
+test('the kit\'s pitch moves every sound and its decay scales every decay, a pattern cycle by cycle', () => {
+  const base = kitSoundsList(['rim', 'boom']);
+  const moved = kitSoundsList(['rim', 'boom'], { pitch: -12, decay: 0.5 });
+  assert.equal(at(moved, 0, 'pitch'), at(base, 0, 'pitch') - 12);
+  assert.equal(at(moved, 1, 'decay'), at(base, 1, 'decay') * 0.5);
+  assert.equal(at(moved, 1, 'noiselength'), at(base, 1, 'noiselength') * 0.5);
+  const { sig } = evalLine('kit({ rim: 4 }, { pitch: "<0 -12>", decay: 2 })');
+  const sounds = sig.paramSignals['0:Sounds'].sig;
+  const c0 = sounds.stepsForCycle(0).map((s) => s.value);
+  const c1 = sounds.stepsForCycle(1).map((s) => s.value);
+  assert.equal(at(c0, 0, 'pitch') - at(c1, 0, 'pitch'), 12);
+  assert.equal(at(c0, 0, 'decay'), Math.min(4, kitSound('rim').decay * 2));
+});

@@ -665,6 +665,12 @@ const API_DOCS = {
     desc: 'A grid of step cells, one row per name, played as a pattern of the names.',
     eg: 's(matrix({ bd: "x . x .", hh: "x x x x" }))',
   },
+  kit: {
+    kind: 'builder',
+    sig: 'kit(rows?, { spread, drift, width, height, mutate }?)',
+    desc: 'Eight small drum sounds and a groove for them, played by the Kit: a row per sound, named for it. Written empty, it throws a kit.',
+    eg: 'kit()',
+  },
   shiftreg: {
     kind: 'builder',
     sig: 'shiftreg(cells, mutate?, { width, height }?)',
@@ -833,6 +839,12 @@ const OPTION_DOCS = {
     midi: 'The MIDI controller that picks the pattern: { note, width, row, channel } for a pad a pattern, laid out as a row of cells\' notes are, or { cc, channel, pickup } for a knob stepping through them. Learn writes it.',
   },
   matrix: { mutate: CELL_MUTATE, ...CELL_SIZE, ...MIDI_OF.cells },
+  kit: {
+    spread: 'How different each hit is from the last, 0 to 1.',
+    drift: 'How far each sound wanders as it plays, 0 to 1.',
+    mutate: CELL_MUTATE,
+    ...CELL_SIZE,
+  },
   shiftreg: { mutate: CELL_MUTATE, ...CELL_SIZE },
   acid: {
     mutate: 'The chance each step is thrown again every cycle, 0 to 1.',

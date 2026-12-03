@@ -21,6 +21,7 @@ import { ANALOG, AnalogSynth } from '../devices/analog.mjs';
 import { KICK, KickSynth } from '../devices/kick.mjs';
 import { HAT, HatSynth } from '../devices/hat.mjs';
 import { DRUM, DrumSynth } from '../devices/drum.mjs';
+import { KIT, KitSynth } from '../devices/kit.mjs';
 import { PLUCK, PluckSynth } from '../devices/pluck.mjs';
 import { ACID, AcidSynth } from '../devices/acid.mjs';
 import { DRONE, DroneSynth } from '../devices/drone.mjs';
@@ -133,6 +134,7 @@ const SYNTHS = [
   [KICK, () => new KickSynth(sampleRate)],
   [HAT, () => new HatSynth(sampleRate)],
   [DRUM, () => new DrumSynth(sampleRate)],
+  [KIT, () => new KitSynth(sampleRate)],
   [PLUCK, () => new PluckSynth(sampleRate)],
   [ACID, () => new AcidSynth(sampleRate)],
   [DRONE, () => new DroneSynth(sampleRate)],

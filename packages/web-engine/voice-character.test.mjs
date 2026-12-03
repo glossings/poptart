@@ -23,6 +23,7 @@ import { GRANULAR, GranularSynth } from './src/devices/granular.mjs';
 import { NOISE, NoiseSynth } from './src/devices/noise.mjs';
 import { KICK, KickSynth } from './src/devices/kick.mjs';
 import { DRUM, DrumSynth } from './src/devices/drum.mjs';
+import { KIT, KitSynth } from './src/devices/kit.mjs';
 import { HAT, HatSynth } from './src/devices/hat.mjs';
 import { DRONE, DroneSynth } from './src/devices/drone.mjs';
 
@@ -208,7 +209,7 @@ const SYNTHS = {
   Analog: [ANALOG, AnalogSynth], FM: [FMSYNTH, FmSynth], Wavetable: [WAVETABLE, WavetableSynth],
   Additive: [ADDITIVE, AdditiveSynth], Acid: [ACID, AcidSynth], Formant: [FORMANT, FormantSynth],
   Pluck: [PLUCK, PluckSynth], Granular: [GRANULAR, GranularSynth], Noise: [NOISE, NoiseSynth],
-  Kick: [KICK, KickSynth], Drum: [DRUM, DrumSynth], Hat: [HAT, HatSynth], Drone: [DRONE, DroneSynth],
+  Kick: [KICK, KickSynth], Drum: [DRUM, DrumSynth], Kit: [KIT, KitSynth], Hat: [HAT, HatSynth], Drone: [DRONE, DroneSynth],
 };
 
 /** A file for the Granular: a tone with some noise. */

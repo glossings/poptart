@@ -51,7 +51,7 @@ export const PAD_LIGHT_MS = 120;
 /** How often the lights' state is looked at, in milliseconds - for what is not timed (a click). */
 export const LIGHTS_TICK_MS = 10;
 
-const isRow = (kind) => kind === 'steps' || kind === 'matrix';
+const isRow = (kind) => kind === 'steps' || kind === 'matrix' || kind === 'kit';
 
 // The rows the schedulers follow: those a controller can show - bound ones, and the one in focus.
 setProbedRows(() => {

@@ -20,6 +20,7 @@ import { ANALOG } from './devices/analog.mjs';
 import { KICK } from './devices/kick.mjs';
 import { HAT } from './devices/hat.mjs';
 import { DRUM } from './devices/drum.mjs';
+import { KIT } from './devices/kit.mjs';
 import { PLUCK } from './devices/pluck.mjs';
 import { ACID } from './devices/acid.mjs';
 import { DRONE } from './devices/drone.mjs';
@@ -55,7 +56,7 @@ import { MUTABLE_DEVICES } from './devices/mutable.mjs';
 
 /** Every device, newest version of each. Ordered as the browser lists them. */
 export const DEVICES = Object.freeze([
-  WAVETABLE, FMSYNTH, GRANULAR, NOISE, FORMANT, ADDITIVE, ANALOG, ACID, DRONE, KICK, HAT, DRUM, PLUCK,
+  WAVETABLE, FMSYNTH, GRANULAR, NOISE, FORMANT, ADDITIVE, ANALOG, ACID, DRONE, KICK, HAT, DRUM, KIT, PLUCK,
   FILTER, EQ, FILTERBANK, RESONATOR, LPG, DISTORT, CRUSH, GRIT, OVERDRIVE, COMPRESSOR, MULTIBAND, LIMITER, DUCKER,
   DELAY, GRAINECHO, STUTTER, LOOPER, CHORUS, FLANGER, PHASER, FREQSHIFT, VOCALSHIFT, REVERB, SPRING, ...NODE_DEVICES,
   ...AIRWINDOWS_DEVICES, ...CLOUDSEED_DEVICES, ...STRETCH_DEVICES, ...MUTABLE_DEVICES,

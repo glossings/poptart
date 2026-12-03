@@ -701,6 +701,23 @@ export function feedParamMove(p) {
   sourceFedOne(key, src, position, clock.now());
 }
 
+/**
+ * A kit() setting turned in the Kit's window, as feedParamMove takes it: the kit's own option
+ * (`{ trackId, option, ... }`: pitch, decay) or a row's sound's setting (`{ trackId, row, field,
+ * ... }`), with the knob's `name`, `min`, `max`, `curve` and `value`. Its take comes back from
+ * captureMotion as a param take carrying `kit: { option }` or `kit: { row, field }`, for the editor
+ * to write in that place rather than as a `.param()`.
+ */
+export function kitMove({ trackId, option = null, row = null, field = null, name, min, max, curve = 'lin', value } = {}) {
+  const label = String(trackId ?? '');
+  return {
+    deck: label.startsWith('b:') ? 'b' : 'a', trackId: label, slot: 0,
+    id: option ? `kit:${option}` : `kit:${row}:${field}`, name: String(name ?? option ?? field),
+    min: Number(min), max: Number(max), curve, curveExp: null, step: null, widget: 'knob', value: Number(value),
+    kit: option ? { option: String(option) } : { row: String(row), field: String(field) },
+  };
+}
+
 // Whether a source call written in the code (see widgets.mjs's _at) reads the source `h` kept.
 function sourceReads(call, h) {
   const { src } = h;

@@ -1985,6 +1985,39 @@ li.CodeMirror-hint-active {
   padding: 4px 10px 8px;
 }
 
+/* A kit()'s sounds in its Kit's window: a column per sound, the field names down the left. The
+   knobs are the window's own, packed closer than a row of named controls - the names are said
+   once, on the left, rather than over every knob. */
+.device-kit-sounds {
+  display: grid;
+  grid-template-columns: 34px repeat(var(--kit-sounds, 8), minmax(0, 1fr));
+  align-items: center;
+  justify-items: center;
+  gap: 4px 2px;
+  padding: 2px 10px 8px;
+}
+
+.device-kit-sounds .device-kit-knob {
+  min-width: 0;
+  width: 100%;
+}
+
+.device-kit-sound {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.device-kit-field {
+  justify-self: start;
+}
+
+/* What a sound's name gives, where no setting of its own is written beside its row. */
+.device-widget-value.device-kit-own {
+  color: var(--text-dim);
+}
+
 /* The sections a device lays out side by side: each row a flex line, each section a column
    that shares the width with its neighbors. Two oscillators are twins and read as twins. */
 .device-row {

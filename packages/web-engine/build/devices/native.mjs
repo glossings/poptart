@@ -73,6 +73,7 @@ import { ANALOG } from '../../src/devices/analog.mjs';
 import { KICK } from '../../src/devices/kick.mjs';
 import { HAT } from '../../src/devices/hat.mjs';
 import { DRUM } from '../../src/devices/drum.mjs';
+import { KIT } from '../../src/devices/kit.mjs';
 import { PLUCK } from '../../src/devices/pluck.mjs';
 import { ACID } from '../../src/devices/acid.mjs';
 import { DRONE } from '../../src/devices/drone.mjs';
@@ -171,6 +172,7 @@ const OWN = [
   { descriptor: KICK, source: 'kick.cc' },
   { descriptor: HAT, source: 'hat.cc' },
   { descriptor: DRUM, source: 'drum.cc' },
+  { descriptor: KIT, source: 'kit.cc' },
   { descriptor: PLUCK, source: 'pluck.cc' },
   { descriptor: ACID, source: 'acid.cc' },
   { descriptor: DRONE, source: 'drone.cc' },

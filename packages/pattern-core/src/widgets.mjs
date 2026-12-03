@@ -26,6 +26,7 @@ import { setWidgetBindings } from './widget-midi.mjs';
 import { setFocusable, FOCUS_KINDS } from './grid-focus.mjs';
 import { configurePads, forgetPads, isPads, padHit, padSteps } from './pads.mjs';
 import { rowProbed } from './row-probe.mjs';
+import { KIT_SOUNDS, KIT_STEPS, kitNoteOf, newKitSeed, throwKitSounds, throwKitGroove, parseKitSound, kitSoundsList } from './kit.mjs';
 import { ACID_DEFAULT_STEPS, ACID_ACCENT_VEL, ACID_PLAIN_VEL, throwAcidRow, newAcidSeed, parseAcidRow, acidNotes, acidLoop } from './acid.mjs';
 import {
   INPUT_WIDGETS, DISPLAY_WIDGETS, AUDIO_DISPLAYS, INPUT_SIZES, DISPLAY_SIZES, WIDGET_BOXES,
@@ -100,6 +101,7 @@ export function takeWidgets() {
   }
   registry = null;
   const live = new Set(r.inputs.map((w) => keyOf(currentDeck, w.at)));
+  for (const w of r.inputs) if (w.kind === 'kit') live.add(kitPadsKey(keyOf(currentDeck, w.at))); // its chips' hits
   for (const k of [...values.keys()]) if (k.startsWith(`${currentDeck}:`) && !live.has(k)) values.delete(k);
   for (const k of [...lits.keys()]) if (k.startsWith(`${currentDeck}:`) && !live.has(k)) lits.delete(k);
   for (const k of [...optionSigs.keys()]) if (k.startsWith(`${currentDeck}:`) && !live.has(k)) optionSigs.delete(k);
@@ -131,6 +133,10 @@ export function setWidgetValue(deck, at, value, lit = undefined, agoSec = 0) {
   const d = deck === 'b' ? 'b' : 'a';
   const key = keyOf(d, Number(at));
   if (!values.has(key)) return false;
+  // A kit()'s chip clicked: a hit of that sound, played now through the kit's own pads.
+  if (value && typeof value === 'object' && 'pad' in value && isPads(kitPadsKey(key))) {
+    return padHit(kitPadsKey(key), value.pad, value.vel ?? 1, agoSec);
+  }
   // A pad hit: `{ pad, vel }`, played now or on its grid (see pads.mjs). Its value is the last pad hit.
   if (isPads(key)) {
     if (!value || typeof value !== 'object' || !padHit(key, value.pad, value.vel ?? 1, agoSec)) return false;
@@ -381,6 +387,7 @@ export function _input(loc, kind, ...all) {
     case 'steps': return stepsWidget(where, args);
     case 'sliders': return slidersWidget(where, args);
     case 'matrix': return matrixWidget(where, args);
+    case 'kit': return kitWidget(where, args);
     case 'shiftreg': return shiftregWidget(where, args);
     case 'acid': return acidWidget(where, args);
     case 'switcher': return switcherWidget(where, args, opts);
@@ -394,7 +401,7 @@ export function _input(loc, kind, ...all) {
 const isOptions = (a) => !!a && typeof a === 'object' && !Array.isArray(a) && !(a instanceof Sig);
 
 function splitArgs(kind, all) {
-  if (kind === 'matrix') return { args: all.slice(0, 1), opts: isOptions(all[1]) ? all[1] : undefined };
+  if (kind === 'matrix' || kind === 'kit') return { args: all.slice(0, 1), opts: isOptions(all[1]) ? all[1] : undefined };
   // A switcher's options are its last argument; everything before it is a pattern to choose from.
   if (kind === 'switcher') return isOptions(all[all.length - 1]) ? { args: all.slice(0, -1), opts: all[all.length - 1] } : { args: all, opts: undefined };
   let opts;
@@ -420,6 +427,7 @@ const CURVED = new Set(['slider', 'knob']);
 const ROW_OPTIONS = {
   steps: [MUTATE_OPTION, PULSES_OPTION, ROTATE_OPTION],
   matrix: [MUTATE_OPTION],
+  kit: [MUTATE_OPTION, 'spread', 'drift', 'pitch', 'decay'],
   shiftreg: [MUTATE_OPTION],
   acid: [MUTATE_OPTION],
   sliders: [MUTATE_OPTION, DEVIATION_OPTION],
@@ -442,6 +450,12 @@ function inputOpts(kind, opts, at = null, count = null) {
     // A binding written straight in the options, as it once was: said, pointing at { midi }.
     if (hardware.length && OLD_BINDING_KEYS.includes(k)) {
       warnPattern(`[widgets] ${kind}({ ${k} }) is written under ${MIDI_OPTION} now: { ${MIDI_OPTION}: { ${k}: ${JSON.stringify(raw)} } }`);
+      continue;
+    }
+    // A kit's spread and drift are the Kit's own controls, and its pitch and decay move every sound
+    // in the list it sends: a number or a pattern, played as written.
+    if (kind === 'kit' && (k === 'spread' || k === 'drift' || k === 'pitch' || k === 'decay')) {
+      out[k] = raw;
       continue;
     }
     if (ROW_OPTIONS[kind]?.includes(k)) {
@@ -673,7 +687,7 @@ function itemCount(kind, args) {
   };
   if (kind === 'steps' || kind === 'sliders') return cellsOf(args[0]);
   if (kind === 'switcher') return args.length;
-  if (kind === 'matrix') {
+  if (kind === 'matrix' || kind === 'kit') {
     const rows = args[0];
     if (!isOptions(rows)) return null;
     return Object.values(rows).reduce((sum, r) => sum + cellsOf(r), 0);
@@ -904,6 +918,123 @@ function matrixWidget(where, [rows]) {
   sig.sameEveryCycle = true;
   if (where) sig.widgetLive = true;
   return sig;
+}
+
+// kit(): eight sounds and their groove (see kit.mjs), a row a sound, played by the Kit instrument -
+// each row's hits the note of its place (36 the first), so the Kit strikes that row's sound. A row
+// is named for its sound, and the names are what the Kit's Sounds list is made of. With no rows the
+// kit is thrown - its sounds and a groove for them - and the editor writes them into the call. Its
+// chips are pads of its own (see pads.mjs): a click plays that sound now. `{ spread, drift }` are
+// the Kit's own controls: every hit a little different, and every sound wandering as it plays.
+const kitPadsKey = (key) => `${key}|pads`;
+
+// A kit option's value at a cycle's start: a number as it is, a pattern (or a mini-notation string)
+// read there; `fallback` when it says nothing.
+function kitOptionAt(opt, fallback) {
+  if (opt === undefined || opt === null) return () => fallback;
+  if (typeof opt === 'number') return () => opt;
+  const sig = opt instanceof Sig ? opt : toSignal(String(opt));
+  return (cycle) => {
+    const st = sig.stepsForCycle?.(cycle)?.find((x) => x.value != null && x.start <= 0);
+    const v = st ? st.value : sig.sample(0, 1, cycle);
+    return Number.isFinite(Number(v)) ? Number(v) : fallback;
+  };
+}
+const KIT_SPREAD = 0.2;
+const KIT_DRIFT = 0.2;
+
+function kitWidget(where, [rows]) {
+  let initial = {};
+  const overrides = {}; // row name -> the settings written beside it: a number, or a reader by the cycle
+  if (rows === undefined || (isOptions(rows) && !Object.keys(rows).length)) {
+    const thrown = newKitSeed();
+    const names = throwKitSounds(thrown);
+    const groove = throwKitGroove(thrown, KIT_STEPS);
+    names.forEach((n, i) => { initial[n] = groove[i]; });
+  } else if (!isOptions(rows)) {
+    warnPattern('[widgets] kit() takes one row of cells per sound, like kit({ rim: "x . . x", boom: 16 }) - or nothing, to throw one');
+  } else {
+    for (let [k, v] of Object.entries(rows)) {
+      if (Object.keys(initial).length >= KIT_SOUNDS) {
+        warnPattern(`[widgets] kit() plays ${KIT_SOUNDS} sounds - the row ${JSON.stringify(k)} and after are left out`);
+        break;
+      }
+      // `[cells, { settings }]`: the row's own settings for its sound, beside its cells.
+      if (Array.isArray(v)) {
+        // A number as it is; a pattern or a recorded take read at each cycle's start, as the kit's
+        // own pitch and decay are (kitOptionAt).
+        const set = v[1] && typeof v[1] === 'object' && !(v[1] instanceof Sig) ? v[1] : {};
+        overrides[k] = Object.fromEntries(Object.entries(set)
+          .filter(([, x]) => x instanceof Sig || typeof x === 'string' || Number.isFinite(Number(x)))
+          .map(([f, x]) => [f, x instanceof Sig || typeof x === 'string' ? kitOptionAt(x, NaN) : Number(x)]));
+        v = v[0];
+      }
+      if (!parseKitSound(k)) warnPattern(`[widgets] kit(): ${JSON.stringify(k)} is no sound - it plays the Drum as it starts. A sound is a type, like rim or boom, and a seed: rim_2c9`);
+      const text = textOf(v);
+      if (text !== null) initial[k] = text;
+      else if (typeof v === 'number') initial[k] = restRow(cellCount(v) ?? DEFAULT_CELL_COUNT);
+      else warnPattern(`[widgets] kit(): the row ${JSON.stringify(k)} has to be text or a count, like "x . . x" or 16 - leaving it out`);
+    }
+  }
+  const opts = where?.opts ?? {};
+  let read = () => initial;
+  let litOfRow = () => -1;
+  let padsSig = null;
+  if (where) {
+    const key = seed(where.at, { ...initial }, where.rows ?? {});
+    register({ input: true, kind: 'kit', at: where.at, value: { ...initial }, opts });
+    read = () => values.get(key) ?? initial;
+    litOfRow = (k) => litOf(key)?.[k] ?? -1;
+    const pk = kitPadsKey(key);
+    configurePads(pk, currentDeck, { count: KIT_SOUNDS, grid: null });
+    padsSig = new Sig(() => null, { stepsForCycle: (cycle) => padSteps(pk, cycle).map((st) => ({ ...st, value: kitNoteOf(Number(st.value)) })) });
+  }
+  const names = Object.keys(initial);
+  const probeKey = where ? keyOf(currentDeck, where.at) : null;
+  const lanes = names.map((k, i) => cellPattern(() => read()[k] ?? '', () => litOfRow(k), () => kitNoteOf(i), { probeKey }));
+  const stepsForCycle = (cycle) => [...lanes.flatMap((l) => l.stepsForCycle(cycle)), ...(padsSig ? padsSig.stepsForCycle(cycle) : [])]
+    .sort((a, b) => a.start - b.start);
+  const sample = (t, cps, pos) => {
+    for (const l of lanes) {
+      const v = l.sample(t, cps, pos);
+      if (v != null) return v;
+    }
+    return null;
+  };
+  const sig = new Sig(sample, { stepsForCycle });
+  sig.sameEveryCycle = !padsSig;
+  if (where) sig.widgetLive = true;
+  // The eight sounds, as the Kit reads them: one cycle of their values, one step each - the kit's
+  // pitch and decay read at the cycle's start, so a pattern on either moves the sounds cycle by cycle.
+  const pitchAt = kitOptionAt(opts.pitch, 0);
+  const decayAt = kitOptionAt(opts.decay, 1);
+  const rowSettings = (cycle) => names.map((n) => {
+    if (!overrides[n]) return null;
+    const out = {};
+    for (const [f, x] of Object.entries(overrides[n])) {
+      const v = typeof x === 'function' ? x(cycle) : x;
+      if (Number.isFinite(v)) out[f] = v;
+    }
+    return out;
+  });
+  const soundsSig = new Sig(() => null, {
+    stepsForCycle: (cycle) => {
+      const list = kitSoundsList(names, { overrides: rowSettings(cycle), pitch: pitchAt(cycle), decay: decayAt(cycle) });
+      return list.map((v, i) => ({ start: i / list.length, end: (i + 1) / list.length, value: v }));
+    },
+  });
+  const rowsMove = Object.values(overrides).some((o) => Object.values(o).some((x) => typeof x === 'function'));
+  soundsSig.sameEveryCycle = !rowsMove && !(opts.pitch instanceof Sig || typeof opts.pitch === 'string' || opts.decay instanceof Sig || typeof opts.decay === 'string');
+  const knob = (v, d) => (v === undefined ? d : v);
+  return sig.synth('Kit')
+    .param('Sounds', soundsSig)
+    .param('Spread', knob(opts.spread, KIT_SPREAD))
+    .param('Drift', knob(opts.drift, KIT_DRIFT));
+}
+
+/** `kit()` or `kit({ rim_2c9: "x . . x", boom: 16 })` - eight small drum sounds and a groove drawn in the code, played by the Kit. */
+export function kit(...all) {
+  return kitWidget(null, splitArgs('kit', all).args);
 }
 
 /** `matrix({ bd: "x...", sd: 8 })` - a grid of cells drawn in the code, a row per name (text, or a count of rests); a pattern of the rows' names. */

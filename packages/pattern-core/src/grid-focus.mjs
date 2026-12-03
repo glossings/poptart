@@ -13,12 +13,13 @@ import { parseCells } from './widget-calls.mjs';
 import { parseAcidRow } from './acid.mjs';
 
 /** The widgets focus follows. */
-export const FOCUS_KINDS = Object.freeze(['steps', 'matrix', 'acid']);
+export const FOCUS_KINDS = Object.freeze(['steps', 'matrix', 'kit', 'acid']);
 
 /** Each kind's rows as on/off cells, in reading order, from its value as the host keeps it. */
 export const FOCUS_ROWS = Object.freeze({
   steps: (value) => [parseCells(String(value ?? '')).map((c) => c.on)],
   matrix: (value) => Object.values(value ?? {}).map((t) => parseCells(String(t ?? '')).map((c) => c.on)),
+  kit: (value) => Object.values(value ?? {}).map((t) => parseCells(String(t ?? '')).map((c) => c.on)),
   acid: (value) => [parseAcidRow(String(value ?? '')).map((s) => s.kind === 'on')],
 });
 
@@ -41,6 +42,7 @@ function linesOf(rows, cols) {
 export const FOCUS_LAYOUTS = Object.freeze({
   steps: linesOf,
   matrix: linesOf,
+  kit: linesOf,
   acid: linesOf, // its steps alone; the whole of its layout is acidPads
 });
 

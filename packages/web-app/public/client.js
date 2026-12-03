@@ -199,6 +199,11 @@ function inlineWidgetsFor(editor) {
       typedValue: (text, spec) => unitsMod?.typedValue?.(text, spec) ?? null,
       trackColor: (label) => trackColor(deck, label),
       listenHardware: listenWidgetHardware,
+      // A double-click on a kit(): the window of the Kit it plays, on the track it is in.
+      openDevice: (idx) => {
+        const id = trackKeyAt(editor, idx);
+        if (id) showPluginEditor(id, 0);
+      },
       // The track a control is in, by its call's place: the color it and its pads are lit in.
       trackOfAt: (idx) => {
         const id = trackKeyAt(editor, idx);
@@ -3040,6 +3045,54 @@ function writeParamTake(ed, t) {
   return name;
 }
 
+/**
+ * Where a param take belongs in a kit() rather than in a `.param()`: a setting turned in the Kit's
+ * window (`t.kit`), or the Kit's Spread or Drift, which a kit() writes as its own options (see
+ * kitOwnsParam). `{ option }` or `{ row, field }`, or null.
+ */
+function kitTakeTarget(t) {
+  if (t.kit) return t.kit;
+  if (t.slot === 0 && (t.id === 'spread' || t.id === 'drift') && kitCallFor(t.trackId)) return { option: t.id };
+  return null;
+}
+
+/**
+ * A kit() setting's take: the value written in the call - the kit's option, `{ pitch: … }`, or a
+ * row's setting, `rim: ["x . x .", { pitch: … }]` - becomes `knob(value, min, max).record({ cycles,
+ * take })`, as a device control's take is written into its `.param()`. One the code sets some other
+ * way is left alone and said so. The take's shape name, or null.
+ */
+function writeKitTake(ed, t) {
+  const target = kitTakeTarget(t);
+  const kit = kitCallFor(t.trackId);
+  if (!target || !kit || kit.ed !== ed) return null;
+  const calls = inlineWidgetsMod.calls;
+  const label = deckTrackParts(t.trackId).label;
+  const range = { min: t.min, max: t.max, step: t.step ?? null, curve: t.curve ?? 'lin', curveExp: t.curveExp ?? null };
+  const name = freeTakeName(ed, kit.call.at, ['']);
+  const text = `${controlCallText('knob', formatInRange(t.value, range), range)}.record({ cycles: ${t.cycles}, take: ${JSON.stringify(name)} })`;
+  let edit = null;
+  if (target.option) {
+    if (kitOptionNow(kit, target.option)?.text != null) {
+      logLine(`capture: ${target.option} on "${label}" is already set by code - left as it is`, true);
+      return null;
+    }
+    edit = calls.optionEdit('kit', kit.parsed, target.option, text);
+  } else {
+    const row = kit.rows.find((r) => r.key === target.row);
+    const now = row ? calls.kitRowSettings(row).find((x) => x.key === target.field) : null;
+    if (now && !(target.field in calls.kitRowOverrides(row))) {
+      logLine(`capture: ${target.field} of ${target.row} on "${label}" is already set by code - left as it is`, true);
+      return null;
+    }
+    edit = kit.rowsOpen >= 0 ? calls.kitRowEdit(kit.code, kit.rowsOpen, target.row, target.field, text) : null;
+  }
+  if (!edit) return null;
+  ed.replaceRange(edit.text, ed.posFromIndex(edit.from), ed.posFromIndex(edit.to));
+  writeTakeShapes(ed, [name], t.shapes, t.cycles);
+  return name;
+}
+
 /** `knob(value, min, max, step, { curve, curveExp })` - a ranged control's call, as short as it can be. */
 function controlCallText(kind, valueText, { min, max, step = null, curve = 'lin', curveExp = null }) {
   const args = [valueText, String(min), String(max)];
@@ -3096,8 +3149,9 @@ async function captureAll() {
     ed.operation(() => {
       for (const t of mine) {
         if (t.source === 'param') {
-          // A device control moved in its window: `.param("Name", knob(...).record(...))`.
-          const id = writeParamTake(ed, t);
+          // A device control moved in its window: `.param("Name", knob(...).record(...))` - or, for
+          // a kit() setting, the take written in its place in the call (see writeKitTake).
+          const id = kitTakeTarget(t) ? writeKitTake(ed, t) : writeParamTake(ed, t);
           if (id) { ids.push(id); lengths.add(t.cycles); byHand = true; }
           continue;
         }
@@ -7857,12 +7911,20 @@ function showDevicePanel(trackLabel, slot, panel, { raise = true } = {}) {
       // The picture first, then whatever knobs it did not replace: an envelope's curve stands in
       // for its four knobs, while a filter's response curve joins its six.
       drawFigures(sectionEl, section.figures);
+      let widgetsEl = null;
       if (section.widgets.length || pickers.length) {
-        const widgets = document.createElement('div');
-        widgets.className = 'device-widgets';
-        for (const widget of [...pickers, ...section.widgets]) widgets.appendChild(deviceWidget(trackLabel, slot, widget));
-        sectionEl.appendChild(widgets);
+        widgetsEl = document.createElement('div');
+        widgetsEl.className = 'device-widgets';
+        for (const widget of [...pickers, ...section.widgets]) {
+          // A kit() sends its Kit the sounds itself, as the code's rows say: nothing to show or set.
+          if (panel.id === 'Kit' && widget.id === 'sounds' && kitCallFor(trackLabel)) continue;
+          widgetsEl.appendChild(deviceWidget(trackLabel, slot, widget));
+        }
+        sectionEl.appendChild(widgetsEl);
       }
+      // A Kit played by a kit() in the code: the kit's own pitch and decay beside Spread and Drift,
+      // and a column for each of its sounds (see the Kit window section).
+      if (panel.id === 'Kit' && section.title === 'Sounds') kitWindowParts(trackLabel, slot, sectionEl, widgetsEl);
       rowEl.appendChild(sectionEl);
     }
     if (rowEl.childElementCount) deviceSectionsEl.appendChild(rowEl);
@@ -8281,6 +8343,7 @@ function deviceWidget(trackLabel, slot, widget, { bare = false } = {}) {
   if (plain && setByCodeOnly(trackLabel, slot, widget)) widget = { ...widget, modulatedBy: 'code' };
   deviceWidgetSpecs.set(widget.id, widget);
   if (widget.text != null) deviceParamTexts.set(widget.id, widget.text);
+  const builtValue = widget.value; // where it was when the window was drawn (see kitOwnsParam)
   const cell = document.createElement('div');
   cell.className = bare ? 'device-widget device-widget-bare' : 'device-widget';
   if (widget.modulatedBy) cell.classList.add('driven');
@@ -8365,10 +8428,13 @@ function deviceWidget(trackLabel, slot, widget, { bare = false } = {}) {
   const send = (body, commit, moved = false) => {
     if (inFlight) { queued = [body, commit, moved]; return; }
     inFlight = true;
-    const filed = commit && !windowWritesParam(trackLabel, slot, widget.id);
+    // Spread and Drift on a Kit played by a kit() are that call's options: what a turn writes.
+    const kitOwned = kitOwnsParam(trackLabel, slot, widget.id);
+    const filed = commit && !kitOwned && !windowWritesParam(trackLabel, slot, widget.id);
     api('POST', '/api/deviceParam', { trackId: trackLabel, slot, id: widget.id, commit: filed, ...body })
       .then((res) => {
-        writeWindowParam(trackLabel, slot, res);
+        if (kitOwned && Number.isFinite(res.value)) writeKitOption(trackLabel, widget.id, res.value, { final: commit, unchangedFrom: builtValue });
+        else writeWindowParam(trackLabel, slot, res);
         if (Number.isFinite(res.value)) widget = { ...widget, value: res.value, position: res.position ?? widget.position };
         if (moved) setPosition(res.position, res.value, res.text);
         if (res.text != null) deviceParamTexts.set(widget.id, res.text);
@@ -8600,6 +8666,285 @@ function deviceWidget(trackLabel, slot, widget, { bare = false } = {}) {
   return cell;
 }
 
+// ---------------------------------------------------------------------------------------------
+// The Kit window.
+//
+// A Kit played by a kit() call (pattern-core's kit.mjs) takes its sounds, and its Spread and
+// Drift, from that call - so what the window turns is written there, and heard by evaluating:
+// as it moves (a little behind the hand) and again when it is let go.
+//
+//   - a column per sound: its type, and its pitch, decay, click, noise and tone - the row's own
+//     setting where one is written beside it, else what its name gives. A turn writes the row's
+//     setting (`rim_2c9: ["x . x .", { pitch: 3 }]`); alt-click takes it away again, back to the
+//     sound's own, as alt-click puts any control in the window back where it starts.
+//   - the kit's pitch and decay, the whole kit at once, and the device's own Spread and Drift:
+//     the call's `{ pitch, decay, spread, drift }`. Alt-click takes pitch and decay out of the call.
+// ---------------------------------------------------------------------------------------------
+
+// The controls each sound's column has, as the Drum's own (web-engine's drum.mjs) are.
+const KIT_WINDOW_FIELDS = [
+  { id: 'pitch', name: 'pitch', min: -48, max: 48, unit: 'st', curve: 'lin' },
+  { id: 'decay', name: 'decay', min: 0.01, max: 4, unit: 's', curve: 'exp' },
+  { id: 'click', name: 'click', min: 0, max: 1, curve: 'lin' },
+  { id: 'noise', name: 'noise', min: 0, max: 1, curve: 'lin' },
+  { id: 'noisetone', name: 'tone', min: 100, max: 16000, unit: 'Hz', curve: 'exp' },
+];
+// The kit's own, over every sound at once (Kit's kitSoundsList): semitones, and a factor on the decays.
+const KIT_WINDOW_OPTIONS = [
+  { id: 'pitch', name: 'Pitch', min: -24, max: 24, unit: 'st', curve: 'lin', def: 0 },
+  { id: 'decay', name: 'Decay', min: 0.25, max: 4, curve: 'exp', def: 1 },
+];
+
+/** Where a kit setting's knob sits for `v`, 0..1, and back. */
+const kitKnobPos = (f, v) => (f.curve === 'exp'
+  ? Math.log(v / f.min) / Math.log(f.max / f.min)
+  : (v - f.min) / (f.max - f.min));
+const kitKnobValue = (f, pos) => {
+  const p = Math.min(1, Math.max(0, pos));
+  return f.curve === 'exp' ? f.min * (f.max / f.min) ** p : f.min + p * (f.max - f.min);
+};
+
+/** A kit setting as its readout prints it, in units a value typed in reads back. */
+function kitValueText(f, v) {
+  if (f.unit === 'st') return `${v > 0 ? '+' : ''}${v.toFixed(1)} st`;
+  if (f.unit === 's') return v < 1 ? `${Math.round(v * 1000)} ms` : `${v.toFixed(2)} s`;
+  if (f.unit === 'Hz') return v >= 1000 ? `${(v / 1000).toFixed(1)} kHz` : `${Math.round(v)} Hz`;
+  return v.toFixed(2);
+}
+
+// Whether a drag in the window is writing the kit() right now (see refreshDevicePanel), and the
+// evaluation it has waiting.
+const kitWindowDrag = { on: false, pending: false, timer: null };
+const KIT_EVAL_MS = 120;
+
+/**
+ * The kit() call in a track's code - its block has one - as `{ ed, code, call, parsed, rowsOpen,
+ * rows, opts }`, every offset into `code`: the call's arguments, the `{` its rows are written in
+ * (-1 when they are not an object) and those rows, and its options object, or null. Null for a
+ * track with no kit().
+ */
+function kitCallFor(trackLabel) {
+  const calls = inlineWidgetsMod?.calls;
+  if (!calls?.matrixRows || !labelsMod) return null;
+  const { ed, label } = deckTrackParts(trackLabel);
+  if (!ed) return null;
+  const code = ed.getValue();
+  const block = blockForTrack(code, label);
+  if (!block) return null;
+  const call = calls.findWidgetCalls(code).find((c) => c.kind === 'kit' && !c.method && c.at >= block.start && c.at < block.end);
+  if (!call) return null;
+  const parsed = calls.callArgs(code, call.open);
+  if (!parsed) return null;
+  const rowsArg = calls.positionalArgs('kit', parsed.args)[0] ?? null;
+  const rowsOpen = rowsArg && rowsArg.text[0] === '{' ? rowsArg.from : -1;
+  const oi = calls.optionsIndex('kit', parsed.args);
+  return { ed, code, call, parsed, rowsOpen, rows: rowsOpen >= 0 ? calls.matrixRows(code, rowsOpen) : [], opts: oi >= 0 ? parsed.args[oi] : null };
+}
+
+/**
+ * A kit() option as the code writes it: `{ value }` for a number, `{ text }` for anything else (a
+ * pattern, a variable - which the window shows and leaves alone), or null when it is not written.
+ */
+function kitOptionNow(kit, key) {
+  if (!kit?.opts) return null;
+  const calls = inlineWidgetsMod.calls;
+  const masked = calls.optionsMask(kit.opts.text);
+  const m = new RegExp(`(?:^|[{,\\s])${key}\\s*:\\s*`).exec(masked);
+  if (!m) return null;
+  const rest = kit.opts.text.slice(m.index + m[0].length);
+  const num = /^[-+]?(?:\d+\.?\d*|\.\d+)(?=\s*[,}\n])/.exec(rest);
+  if (num) return { value: Number(num[0]) };
+  const end = masked.slice(m.index + m[0].length).search(/[,}]/);
+  return { text: rest.slice(0, end < 0 ? undefined : end).trim() };
+}
+
+/** Whether a turn of this control is a kit() option rather than the device's (see deviceWidget). */
+function kitOwnsParam(trackLabel, slot, id) {
+  return slot === 0 && devicePanelAt?.deviceId === 'Kit' && (id === 'spread' || id === 'drift') && !!kitCallFor(trackLabel);
+}
+
+/**
+ * Writes one edit (`{ from, to, text }` over the kit's code, or null) and has it heard: soon after,
+ * while `final` is false (a drag still going), at once when it is.
+ */
+function applyKitEdit(kit, edit, { final }) {
+  if (edit) {
+    const { ed } = kit;
+    const from = ed.posFromIndex(edit.from);
+    const to = ed.posFromIndex(edit.to);
+    if (ed.getRange(from, to) !== edit.text) ed.replaceRange(edit.text, from, to, '+kitwindow');
+    refoldAll(ed);
+  }
+  kitWindowDrag.on = !final;
+  clearTimeout(kitWindowDrag.timer);
+  kitWindowDrag.timer = null;
+  const hear = () => {
+    kitWindowDrag.timer = null;
+    evalEditor(kit.ed);
+  };
+  if (final) {
+    if (edit || kitWindowDrag.pending) hear();
+    kitWindowDrag.pending = false;
+  } else if (edit) kitWindowDrag.timer = setTimeout(hear, KIT_EVAL_MS);
+}
+
+/**
+ * Sets (or, with null, takes out) a kit() option of the track's, and has it heard. An option not
+ * written yet is not written at `unchangedFrom`, where the control already was: a click on a knob
+ * that never moved it puts nothing in the code.
+ */
+function writeKitOption(trackLabel, key, value, { final, unchangedFrom = null }) {
+  const kit = kitCallFor(trackLabel);
+  if (!kit) return;
+  const now = kitOptionNow(kit, key);
+  if (now?.text != null) return; // a pattern is the code's, not the window's
+  const calls = inlineWidgetsMod.calls;
+  const same = now == null && value != null && unchangedFrom != null && calls.formatNumber(value, 2) === calls.formatNumber(unchangedFrom, 2);
+  const edit = same ? null : value == null
+    ? calls.optionDrop('kit', kit.parsed, key)
+    : calls.optionEdit('kit', kit.parsed, key, calls.formatNumber(value, 2));
+  applyKitEdit(kit, edit, { final });
+}
+
+/** Sets (or, with null, takes away) one setting of a kit() row's sound, and has it heard. */
+function writeKitRowSetting(trackLabel, key, field, value, { final }) {
+  const kit = kitCallFor(trackLabel);
+  if (!kit || kit.rowsOpen < 0) return;
+  applyKitEdit(kit, inlineWidgetsMod.calls.kitRowEdit(kit.code, kit.rowsOpen, key, field, value), { final });
+}
+
+/**
+ * One kit setting's knob and readout, in the window's own controls (deviceKnob): dragged, typed
+ * into on a double-click, put back by alt-click. `write(value, final)` writes it, `clear()` takes
+ * it away; `set` says whether it is written in the code (its readout is the brighter for it), and
+ * `locked` that the code says it some other way, which is shown and not turned.
+ */
+function kitKnob(f, value, { name = null, set = true, locked = false, trackLabel, write, clear }) {
+  const cell = document.createElement('div');
+  cell.className = 'device-widget device-kit-knob';
+  if (locked) cell.classList.add('driven');
+  if (name) {
+    const label = document.createElement('div');
+    label.className = 'device-widget-name';
+    label.textContent = name;
+    cell.appendChild(label);
+  }
+  const readout = document.createElement('div');
+  readout.className = 'device-widget-value';
+  readout.classList.toggle('device-kit-own', !set);
+  const show = (v) => { readout.textContent = locked ? String(locked) : kitValueText(f, v); };
+  let current = value;
+  const spec = { min: f.min, max: f.max, unit: f.unit ?? null };
+  let setPosition = () => {};
+  let moved = false;
+  const knob = deviceKnob({ position: kitKnobPos(f, value), reach: [0, 1], defaultPosition: null, modulatedBy: locked || null }, {
+    onDrag: (pos) => { moved = true; current = kitKnobValue(f, pos); show(current); write(current, false); },
+    // A press that never moved the knob writes nothing: the first click of a double-click, or a
+    // click to look, is not a setting.
+    onCommit: (pos) => {
+      if (!moved) return;
+      moved = false;
+      current = kitKnobValue(f, pos);
+      show(current);
+      write(current, true);
+    },
+    register: (fn) => { setPosition = fn; },
+    onType: () => typeValue(readout, {
+      text: typedStart(readout.textContent),
+      parse: (text) => {
+        const r = unitsMod?.typedValue?.(text, spec) ?? null;
+        return r && Number.isFinite(r.value) ? r : null;
+      },
+      commit: (r) => {
+        current = r.value;
+        setPosition(kitKnobPos(f, current));
+        show(current);
+        write(current, true);
+      },
+    }),
+  });
+  // Alt-click is the window's "back where it starts": here, the setting taken out of the code. On
+  // the cell, in capture, so it is heard before the knob's own alt-click (a default it has none of).
+  if (!locked) onAltClick(cell, () => clear(), (e) => knob.contains(e.target));
+  cell.append(knob, readout);
+  show(value);
+  return cell;
+}
+
+// A kit setting turned in the window, kept for the header's capture as a device control moved by
+// hand is (the hosts' kitMove): the capture writes its take where the setting is written.
+function kitMoved(trackLabel, f, value, where) {
+  api('POST', '/api/kitMove', { trackId: trackLabel, ...where, name: f.name, min: f.min, max: f.max, curve: f.curve, value }).catch(() => {});
+}
+
+/**
+ * The parts of a Kit's window that are its kit()'s: the kit's pitch and decay among the Sounds
+ * section's knobs, and a column per sound under them. Nothing for a Kit no kit() plays.
+ */
+function kitWindowParts(trackLabel, slot, sectionEl, widgetsEl) {
+  const kit = kitCallFor(trackLabel);
+  if (!kit || slot !== 0) return;
+  const calls = inlineWidgetsMod.calls;
+  if (!widgetsEl) {
+    widgetsEl = document.createElement('div');
+    widgetsEl.className = 'device-widgets';
+    sectionEl.appendChild(widgetsEl);
+  }
+  for (const f of KIT_WINDOW_OPTIONS) {
+    const now = kitOptionNow(kit, f.id);
+    widgetsEl.appendChild(kitKnob(f, now?.value ?? f.def, {
+      name: f.name,
+      set: now != null,
+      // A pattern shows as written; a call (a recorded take, a knob) as code.
+      locked: now?.text == null ? false : now.text.includes('(') ? 'code' : now.text,
+      write: (v, final) => {
+        kitMoved(trackLabel, f, v, { option: f.id });
+        writeKitOption(trackLabel, f.id, v, { final });
+      },
+      clear: () => writeKitOption(trackLabel, f.id, null, { final: true }),
+    }));
+  }
+
+  const rows = kit.rows.slice(0, calls.KIT_SOUNDS ?? 8);
+  if (!rows.length) return;
+  const grid = document.createElement('div');
+  grid.className = 'device-kit-sounds';
+  grid.style.setProperty('--kit-sounds', String(rows.length));
+  // The field names down the left, once for the row of knobs beside them.
+  grid.appendChild(document.createElement('div'));
+  for (const row of rows) {
+    const head = document.createElement('div');
+    head.className = 'device-widget-name device-kit-sound';
+    head.textContent = calls.parseKitSound(row.key)?.type ?? row.key;
+    head.title = row.key;
+    grid.appendChild(head);
+  }
+  for (const f of KIT_WINDOW_FIELDS) {
+    const label = document.createElement('div');
+    label.className = 'device-widget-name device-kit-field';
+    label.textContent = f.name;
+    grid.appendChild(label);
+    for (const row of rows) {
+      const own = calls.kitRowOverrides(row);
+      // A setting written as anything but a number - a pattern, a recorded take - is left as the
+      // code says it; the row's others are the window's still.
+      const written = calls.kitRowSettings(row).some((x) => x.key === f.id);
+      const editable = row.form !== 'code' && (!written || f.id in own);
+      const value = own[f.id] ?? calls.kitSound(row.key, own)[f.id];
+      grid.appendChild(kitKnob(f, value, {
+        set: f.id in own,
+        locked: editable ? false : 'code',
+        write: (v, final) => {
+          kitMoved(trackLabel, f, v, { row: row.key, field: f.id });
+          writeKitRowSetting(trackLabel, row.key, f.id, v, { final });
+        },
+        clear: () => writeKitRowSetting(trackLabel, row.key, f.id, null, { final: true }),
+      }));
+    }
+  }
+  sectionEl.appendChild(grid);
+}
+
 /**
  * Redraws the open panel from the engine, after something else may have changed what is in the
  * slot. An evaluation is the usual something else: it can load a different device there, or set
@@ -8607,6 +8952,9 @@ function deviceWidget(trackLabel, slot, widget, { bare = false } = {}) {
  */
 function refreshDevicePanel() {
   if (!devicePanelAt) return;
+  // Not under a hand: a kit setting dragged in the window is evaluated as it moves, and the
+  // window rebuilt then would take the knob out from under it. Redrawn once it is let go.
+  if (kitWindowDrag.on) { kitWindowDrag.pending = true; return; }
   const { trackLabel, slot } = devicePanelAt;
   // A redraw, not an opening: the slot is not taken by hand again (see the hosts' showEditor).
   api('POST', '/api/showEditor', { trackId: trackLabel, slot, refresh: true })

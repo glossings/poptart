@@ -64,9 +64,13 @@
 // Decay. The noise, the click and the filter are left as they are. No drift, no tracking, and the
 // modes start at zero phase as they always do.
 //
-// Translated line for line into native/devices/own/drum.cc for the desktop, and held to it by
-// native-device-parity.test.mjs. Everything is computed in double and written to the output once
-// per sample, as the C++ does.
+// THE VOICE IS SHARED with the Kit (kit.mjs), which strikes it with the sound a note picks rather
+// than with these controls: DrumVoice takes what a hit is struck with as plain numbers
+// (DRUM_HIT_FIELDS), and DrumSynth reads them from its controls at the strike.
+//
+// Translated line for line into native/devices/own/drum.cc and own/dsp/drum.h (the voice) for the
+// desktop, and held to it by native-device-parity.test.mjs. Everything is computed in double and
+// written to the output once per sample, as the C++ does.
 
 import { defineDevice } from '../descriptor.mjs';
 import { at } from '../dsp/control.mjs';
@@ -317,7 +321,7 @@ export const DRUM = defineDevice({
  * One stream of xorshift32 with unsigned shifts throughout, which is the same sequence here (with
  * `>>> 0` after each shift that can carry into the sign) and in C++ (on an unsigned int).
  */
-class DrumNoise {
+export class DrumNoise {
   constructor() { this.state = 1; }
   seed(s) { this.state = (s >>> 0) || 1; }
   white() {
@@ -330,7 +334,18 @@ class DrumNoise {
   }
 }
 
-class DrumVoice {
+/**
+ * What a hit is struck with: every sound control the voice reads at the strike, by its Drum id.
+ * The Drum reads them from its controls; the Kit from the sound a note picks.
+ */
+export const DRUM_HIT_FIELDS = Object.freeze([
+  'pitch', 'material', 'edge', 'decay', 'ring', 'drop', 'click', 'clickpitch', 'clickhp', 'clicklp',
+  'noise', 'noisetone', 'noiselength', 'noisetail', 'stutter', 'fm', 'fmratio', 'cutoff', 'resonance',
+  'filtersweep', 'filterdecay', 'drive',
+]);
+
+/** One hit ringing: the body, the noise, the click, the filter and the drive. Shared with the Kit. */
+export class DrumVoice {
   constructor(sampleRate, character, slot) {
     this.sampleRate = sampleRate;
     this.character = character;
@@ -376,6 +391,7 @@ class DrumVoice {
     this.sweepG = 0;
     this.filtered = false;
     this.topRatio = 0;
+    this.gain = 1;
     this.ladder = new Ladder(sampleRate);
     this.reset();
   }
@@ -403,10 +419,12 @@ class DrumVoice {
   }
 
   /**
-   * Starts a hit, reading every sound control at sample `j` of the block's values `p` - the
-   * strike. The hit keeps them for as long as it rings.
+   * Starts a hit struck with `h`, one number for each of DRUM_HIT_FIELDS: the sound controls as
+   * they stood at the strike. The hit keeps them for as long as it rings. `gain` scales the
+   * whole hit, under Level: the Kit's per-sound level (1 for the Drum).
    */
-  noteOn(note, velocity, seed, p, j, sample) {
+  noteOn(note, velocity, seed, h, sample, gain = 1) {
+    this.gain = gain;
     this.reset();
     this.note = note;
     this.velocity = velocity;
@@ -420,21 +438,21 @@ class DrumVoice {
     if (on) this.cv.noteOn(note);
     this.detune = on ? this.cv.spreadCents[0] / 100 : 0;
     const es = on ? this.cv.envScale[0] : 1;
-    this.norm = drumModes(at(p.material, j), at(p.edge, j), this.ratios, this.levels);
-    const decay = Math.max(MIN_SEC, at(p.decay, j)) * es;
+    this.norm = drumModes(h.material, h.edge, this.ratios, this.levels);
+    const decay = Math.max(MIN_SEC, h.decay) * es;
     const d = decay * sr;
-    const tilt = 1 - Math.min(1, Math.max(0, at(p.ring, j)));
+    const tilt = 1 - Math.min(1, Math.max(0, h.ring));
     for (let k = 0; k < DRUM_MODES; k++) this.gains[k] = Math.exp((-LN1000 * Math.pow(this.ratios[k], tilt)) / d);
     this.dropG = Math.exp(-1 / (DROP_SHARE * decay * sr));
-    this.pitch = at(p.pitch, j);
-    this.drop = at(p.drop, j);
-    this.clickLevel = at(p.click, j);
+    this.pitch = h.pitch;
+    this.drop = h.drop;
+    this.clickLevel = h.click;
     // The click sample, and the click's filters: a sample's highpass never below the body's start.
     this.sample = sample;
-    const st = Math.min(DRUM_CLICK_PITCH_ST, Math.max(-DRUM_CLICK_PITCH_ST, at(p.clickpitch, j)));
+    const st = Math.min(DRUM_CLICK_PITCH_ST, Math.max(-DRUM_CLICK_PITCH_ST, h.clickpitch));
     this.sstep = sample !== null ? (sample.sampleRate / sr) * Math.pow(2, st / 12) : 1;
     const floor = sample !== null ? midiToHz(note + this.pitch + Math.max(0, this.drop)) : 0;
-    const hpHz = Math.min(0.45 * sr, Math.max(floor, at(p.clickhp, j)));
+    const hpHz = Math.min(0.45 * sr, Math.max(floor, h.clickhp));
     this.hpOn = hpHz > DRUM_CLICK_HP_MIN;
     if (this.hpOn) {
       // Second-order Butterworth, the cookbook's.
@@ -448,33 +466,33 @@ class DrumVoice {
       this.ha1 = (-2 * cw) / a0;
       this.ha2 = (1 - alpha) / a0;
     }
-    const lpHz = at(p.clicklp, j);
+    const lpHz = h.clicklp;
     this.lpOn = lpHz < DRUM_CLICK_LP_MAX;
     this.kLp = 1 - Math.exp((-DRUM_TWO_PI * Math.min(0.49 * sr, Math.max(1, lpHz))) / sr);
-    this.mix = Math.min(1, Math.max(0, at(p.noise, j)));
-    const tone = at(p.noisetone, j);
+    this.mix = Math.min(1, Math.max(0, h.noise));
+    const tone = h.noisetone;
     this.filter.setCutoff(tone, NOISE_RES);
     this.toneGain = noiseGain(tone, sr);
-    const snap = Math.max(MIN_SEC, at(p.noiselength, j));
+    const snap = Math.max(MIN_SEC, h.noiselength);
     this.tailG = Math.exp(-LN1000 / (snap * sr));
     this.burstG = Math.exp(-LN1000 / (Math.min(BURST_SEC, snap) * sr));
-    const tail = Math.min(1, Math.max(0, at(p.noisetail, j)));
+    const tail = Math.min(1, Math.max(0, h.noisetail));
     this.slowLevel = TAIL_LEVEL * tail * tail;
     this.slowG = Math.exp(-LN1000 / (TAIL_LENGTH * snap * sr));
-    this.drive = Math.min(1, Math.max(0, at(p.drive, j)));
-    this.fm = DRUM_FM_DEPTH * Math.min(1, Math.max(0, at(p.fm, j)));
-    this.fmRatio = at(p.fmratio, j);
-    this.cutoff = at(p.cutoff, j);
-    this.resonance = at(p.resonance, j);
-    this.sweep = at(p.filtersweep, j);
-    this.sweepG = Math.exp(-LN1000 / (Math.max(MIN_SEC, at(p.filterdecay, j)) * sr));
+    this.drive = Math.min(1, Math.max(0, h.drive));
+    this.fm = DRUM_FM_DEPTH * Math.min(1, Math.max(0, h.fm));
+    this.fmRatio = h.fmratio;
+    this.cutoff = h.cutoff;
+    this.resonance = h.resonance;
+    this.sweep = h.filtersweep;
+    this.sweepG = Math.exp(-LN1000 / (Math.max(MIN_SEC, h.filterdecay) * sr));
     this.sweepEnv = 1;
     this.filtered = !(this.cutoff >= DRUM_CUTOFF_TOP && this.sweep >= 0);
     if (this.filtered) this.tune(this.cutoff);
     // The highest mode sounding, for how far the FM's sidebands reach.
     this.topRatio = 0;
     for (let k = 0; k < DRUM_MODES; k++) if (this.levels[k] > 0 && this.ratios[k] > this.topRatio) this.topRatio = this.ratios[k];
-    const gap = Math.min(1, Math.max(0, at(p.stutter, j))) * DRUM_GAP_SEC * sr;
+    const gap = Math.min(1, Math.max(0, h.stutter)) * DRUM_GAP_SEC * sr;
     for (let b = 0; b < DRUM_BURSTS; b++) this.burstAt[b] = Math.round(b * gap);
     this.nextBurst = 0;
     this.tailAt = Math.round(DRUM_BURSTS * gap);
@@ -590,7 +608,7 @@ class DrumVoice {
         x = this.ladder.next(x) * (1 + DRUM_RES_MAKEUP * this.ladder.k);
       }
       this.sweepEnv *= this.sweepG;
-      const v = drive(x, this.drive) * at(p.level, j);
+      const v = drive(x, this.drive) * at(p.level, j) * this.gain;
       outL[i] += v;
       outR[i] += v;
     }
@@ -611,8 +629,12 @@ class DrumVoice {
 }
 
 export class DrumSynth {
-  constructor(sampleRate) {
+  /** `descriptor` is the device whose controls it keeps: the Drum's, or the Kit's (kit.mjs). */
+  constructor(sampleRate, descriptor = DRUM) {
     this.sampleRate = sampleRate;
+    this.descriptor = descriptor;
+    // What the next hit is struck with (see startNote), kept rather than made per hit.
+    this.hit = Object.fromEntries(DRUM_HIT_FIELDS.map((id) => [id, 0]));
     this.character = new Character(sampleRate);
     this.voices = Array.from({ length: 16 }, (_, i) => new DrumVoice(sampleRate, this.character, i));
     this.voiceCount = 8;
@@ -623,7 +645,7 @@ export class DrumSynth {
     this.bendArray = null;
     this.samples = [];        // option index -> a loaded click
     this.state = {
-      values: Object.fromEntries(DRUM.params.map((p) => [p.id, p.default])),
+      values: Object.fromEntries(descriptor.params.map((p) => [p.id, p.default])),
       bendArray: null,
       bendAt: (i) => (this.bendArray ? this.bendArray[i] : this.bend),
     };
@@ -632,7 +654,7 @@ export class DrumSynth {
   /** The controls in real units: a number, or a block of values for one a signal is moving. */
   setParams(values) {
     const s = this.state;
-    for (const p of DRUM.params) {
+    for (const p of this.descriptor.params) {
       const v = values[p.id];
       if (v === undefined) continue;
       if (typeof v === 'number' ? Number.isFinite(v) : v.length > 0) s.values[p.id] = v;
@@ -712,7 +734,10 @@ export class DrumSynth {
     const voice = this.allocate();
     voice.age = this.clock++;
     this.seed = (this.seed * 1664525 + 1013904223) >>> 0;
-    voice.noteOn(note, velocity, this.seed, this.state.values, j, this._sample(j));
+    const p = this.state.values;
+    const hit = this.hit;
+    for (const id of DRUM_HIT_FIELDS) hit[id] = at(p[id], j);
+    voice.noteOn(note, velocity, this.seed, hit, this._sample(j));
   }
 
   /** Renders one block, split wherever a queued hit falls. */

@@ -819,6 +819,12 @@ export function createHost({
 
     // The header's capture: the latest phrase of every drawn control's movement, as takes.
     'POST /api/captureMotion': async () => ({ takes: patternCore.captureMotion() }),
+    // A kit() setting turned in the Kit's window, kept for the capture as a device control moved
+    // by hand is (see pattern-core's kitMove).
+    'POST /api/kitMove': async (body) => {
+      patternCore.feedParamMove(patternCore.kitMove(body));
+      return {};
+    },
 
     // What a track has had played on it lately, held keys closed at now - the roll's capture.
     // A track's pads take as piano roll notes (see the desktop's route and pattern-core's padsRollNotes).

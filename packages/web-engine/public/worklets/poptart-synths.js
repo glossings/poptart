@@ -10802,9 +10802,13 @@ class HatSynth {
 // Decay. The noise, the click and the filter are left as they are. No drift, no tracking, and the
 // modes start at zero phase as they always do.
 //
-// Translated line for line into native/devices/own/drum.cc for the desktop, and held to it by
-// native-device-parity.test.mjs. Everything is computed in double and written to the output once
-// per sample, as the C++ does.
+// THE VOICE IS SHARED with the Kit (kit.mjs), which strikes it with the sound a note picks rather
+// than with these controls: DrumVoice takes what a hit is struck with as plain numbers
+// (DRUM_HIT_FIELDS), and DrumSynth reads them from its controls at the strike.
+//
+// Translated line for line into native/devices/own/drum.cc and own/dsp/drum.h (the voice) for the
+// desktop, and held to it by native-device-parity.test.mjs. Everything is computed in double and
+// written to the output once per sample, as the C++ does.
 
 
 /** How many modes the body has. */
@@ -11063,6 +11067,17 @@ class DrumNoise {
   }
 }
 
+/**
+ * What a hit is struck with: every sound control the voice reads at the strike, by its Drum id.
+ * The Drum reads them from its controls; the Kit from the sound a note picks.
+ */
+const DRUM_HIT_FIELDS = Object.freeze([
+  'pitch', 'material', 'edge', 'decay', 'ring', 'drop', 'click', 'clickpitch', 'clickhp', 'clicklp',
+  'noise', 'noisetone', 'noiselength', 'noisetail', 'stutter', 'fm', 'fmratio', 'cutoff', 'resonance',
+  'filtersweep', 'filterdecay', 'drive',
+]);
+
+/** One hit ringing: the body, the noise, the click, the filter and the drive. Shared with the Kit. */
 class DrumVoice {
   constructor(sampleRate, character, slot) {
     this.sampleRate = sampleRate;
@@ -11109,6 +11124,7 @@ class DrumVoice {
     this.sweepG = 0;
     this.filtered = false;
     this.topRatio = 0;
+    this.gain = 1;
     this.ladder = new Ladder(sampleRate);
     this.reset();
   }
@@ -11136,10 +11152,12 @@ class DrumVoice {
   }
 
   /**
-   * Starts a hit, reading every sound control at sample `j` of the block's values `p` - the
-   * strike. The hit keeps them for as long as it rings.
+   * Starts a hit struck with `h`, one number for each of DRUM_HIT_FIELDS: the sound controls as
+   * they stood at the strike. The hit keeps them for as long as it rings. `gain` scales the
+   * whole hit, under Level: the Kit's per-sound level (1 for the Drum).
    */
-  noteOn(note, velocity, seed, p, j, sample) {
+  noteOn(note, velocity, seed, h, sample, gain = 1) {
+    this.gain = gain;
     this.reset();
     this.note = note;
     this.velocity = velocity;
@@ -11153,21 +11171,21 @@ class DrumVoice {
     if (on) this.cv.noteOn(note);
     this.detune = on ? this.cv.spreadCents[0] / 100 : 0;
     const es = on ? this.cv.envScale[0] : 1;
-    this.norm = drumModes(at(p.material, j), at(p.edge, j), this.ratios, this.levels);
-    const decay = Math.max(MIN_SEC, at(p.decay, j)) * es;
+    this.norm = drumModes(h.material, h.edge, this.ratios, this.levels);
+    const decay = Math.max(MIN_SEC, h.decay) * es;
     const d = decay * sr;
-    const tilt = 1 - Math.min(1, Math.max(0, at(p.ring, j)));
+    const tilt = 1 - Math.min(1, Math.max(0, h.ring));
     for (let k = 0; k < DRUM_MODES; k++) this.gains[k] = Math.exp((-LN1000 * Math.pow(this.ratios[k], tilt)) / d);
     this.dropG = Math.exp(-1 / (DROP_SHARE * decay * sr));
-    this.pitch = at(p.pitch, j);
-    this.drop = at(p.drop, j);
-    this.clickLevel = at(p.click, j);
+    this.pitch = h.pitch;
+    this.drop = h.drop;
+    this.clickLevel = h.click;
     // The click sample, and the click's filters: a sample's highpass never below the body's start.
     this.sample = sample;
-    const st = Math.min(DRUM_CLICK_PITCH_ST, Math.max(-DRUM_CLICK_PITCH_ST, at(p.clickpitch, j)));
+    const st = Math.min(DRUM_CLICK_PITCH_ST, Math.max(-DRUM_CLICK_PITCH_ST, h.clickpitch));
     this.sstep = sample !== null ? (sample.sampleRate / sr) * Math.pow(2, st / 12) : 1;
     const floor = sample !== null ? midiToHz(note + this.pitch + Math.max(0, this.drop)) : 0;
-    const hpHz = Math.min(0.45 * sr, Math.max(floor, at(p.clickhp, j)));
+    const hpHz = Math.min(0.45 * sr, Math.max(floor, h.clickhp));
     this.hpOn = hpHz > DRUM_CLICK_HP_MIN;
     if (this.hpOn) {
       // Second-order Butterworth, the cookbook's.
@@ -11181,33 +11199,33 @@ class DrumVoice {
       this.ha1 = (-2 * cw) / a0;
       this.ha2 = (1 - alpha) / a0;
     }
-    const lpHz = at(p.clicklp, j);
+    const lpHz = h.clicklp;
     this.lpOn = lpHz < DRUM_CLICK_LP_MAX;
     this.kLp = 1 - Math.exp((-DRUM_TWO_PI * Math.min(0.49 * sr, Math.max(1, lpHz))) / sr);
-    this.mix = Math.min(1, Math.max(0, at(p.noise, j)));
-    const tone = at(p.noisetone, j);
+    this.mix = Math.min(1, Math.max(0, h.noise));
+    const tone = h.noisetone;
     this.filter.setCutoff(tone, NOISE_RES);
     this.toneGain = noiseGain(tone, sr);
-    const snap = Math.max(MIN_SEC, at(p.noiselength, j));
+    const snap = Math.max(MIN_SEC, h.noiselength);
     this.tailG = Math.exp(-LN1000 / (snap * sr));
     this.burstG = Math.exp(-LN1000 / (Math.min(BURST_SEC, snap) * sr));
-    const tail = Math.min(1, Math.max(0, at(p.noisetail, j)));
+    const tail = Math.min(1, Math.max(0, h.noisetail));
     this.slowLevel = TAIL_LEVEL * tail * tail;
     this.slowG = Math.exp(-LN1000 / (TAIL_LENGTH * snap * sr));
-    this.drive = Math.min(1, Math.max(0, at(p.drive, j)));
-    this.fm = DRUM_FM_DEPTH * Math.min(1, Math.max(0, at(p.fm, j)));
-    this.fmRatio = at(p.fmratio, j);
-    this.cutoff = at(p.cutoff, j);
-    this.resonance = at(p.resonance, j);
-    this.sweep = at(p.filtersweep, j);
-    this.sweepG = Math.exp(-LN1000 / (Math.max(MIN_SEC, at(p.filterdecay, j)) * sr));
+    this.drive = Math.min(1, Math.max(0, h.drive));
+    this.fm = DRUM_FM_DEPTH * Math.min(1, Math.max(0, h.fm));
+    this.fmRatio = h.fmratio;
+    this.cutoff = h.cutoff;
+    this.resonance = h.resonance;
+    this.sweep = h.filtersweep;
+    this.sweepG = Math.exp(-LN1000 / (Math.max(MIN_SEC, h.filterdecay) * sr));
     this.sweepEnv = 1;
     this.filtered = !(this.cutoff >= DRUM_CUTOFF_TOP && this.sweep >= 0);
     if (this.filtered) this.tune(this.cutoff);
     // The highest mode sounding, for how far the FM's sidebands reach.
     this.topRatio = 0;
     for (let k = 0; k < DRUM_MODES; k++) if (this.levels[k] > 0 && this.ratios[k] > this.topRatio) this.topRatio = this.ratios[k];
-    const gap = Math.min(1, Math.max(0, at(p.stutter, j))) * DRUM_GAP_SEC * sr;
+    const gap = Math.min(1, Math.max(0, h.stutter)) * DRUM_GAP_SEC * sr;
     for (let b = 0; b < DRUM_BURSTS; b++) this.burstAt[b] = Math.round(b * gap);
     this.nextBurst = 0;
     this.tailAt = Math.round(DRUM_BURSTS * gap);
@@ -11323,7 +11341,7 @@ class DrumVoice {
         x = this.ladder.next(x) * (1 + DRUM_RES_MAKEUP * this.ladder.k);
       }
       this.sweepEnv *= this.sweepG;
-      const v = drive(x, this.drive) * at(p.level, j);
+      const v = drive(x, this.drive) * at(p.level, j) * this.gain;
       outL[i] += v;
       outR[i] += v;
     }
@@ -11344,8 +11362,12 @@ class DrumVoice {
 }
 
 class DrumSynth {
-  constructor(sampleRate) {
+  /** `descriptor` is the device whose controls it keeps: the Drum's, or the Kit's (kit.mjs). */
+  constructor(sampleRate, descriptor = DRUM) {
     this.sampleRate = sampleRate;
+    this.descriptor = descriptor;
+    // What the next hit is struck with (see startNote), kept rather than made per hit.
+    this.hit = Object.fromEntries(DRUM_HIT_FIELDS.map((id) => [id, 0]));
     this.character = new Character(sampleRate);
     this.voices = Array.from({ length: 16 }, (_, i) => new DrumVoice(sampleRate, this.character, i));
     this.voiceCount = 8;
@@ -11356,7 +11378,7 @@ class DrumSynth {
     this.bendArray = null;
     this.samples = [];        // option index -> a loaded click
     this.state = {
-      values: Object.fromEntries(DRUM.params.map((p) => [p.id, p.default])),
+      values: Object.fromEntries(descriptor.params.map((p) => [p.id, p.default])),
       bendArray: null,
       bendAt: (i) => (this.bendArray ? this.bendArray[i] : this.bend),
     };
@@ -11365,7 +11387,7 @@ class DrumSynth {
   /** The controls in real units: a number, or a block of values for one a signal is moving. */
   setParams(values) {
     const s = this.state;
-    for (const p of DRUM.params) {
+    for (const p of this.descriptor.params) {
       const v = values[p.id];
       if (v === undefined) continue;
       if (typeof v === 'number' ? Number.isFinite(v) : v.length > 0) s.values[p.id] = v;
@@ -11445,7 +11467,10 @@ class DrumSynth {
     const voice = this.allocate();
     voice.age = this.clock++;
     this.seed = (this.seed * 1664525 + 1013904223) >>> 0;
-    voice.noteOn(note, velocity, this.seed, this.state.values, j, this._sample(j));
+    const p = this.state.values;
+    const hit = this.hit;
+    for (const id of DRUM_HIT_FIELDS) hit[id] = at(p[id], j);
+    voice.noteOn(note, velocity, this.seed, hit, this._sample(j));
   }
 
   /** Renders one block, split wherever a queued hit falls. */
@@ -11470,6 +11495,843 @@ class DrumSynth {
     }
     if (next >= events.length) events.length = 0;
     else this.events = events.slice(next).map((e) => ({ ...e, at: Math.max(0, e.at - count) }));
+  }
+}
+
+// ---- src/dsp/prng.mjs --------------------------------------------
+// A counter-based random number generator: the n-th number of a stream is a hash of its seed and
+// n, in 32-bit integer arithmetic, so the same stream comes out of every engine sample for sample
+// - nothing here reads the clock or Math.random. The hash is a two-round multiply-xorshift
+// integer mixer; the counter is spread over the seed by the golden-ratio constant first.
+//
+// Translated line for line into native/devices/own/dsp/prng.h (uint32_t arithmetic there, Math.imul
+// and >>> 0 here, which are the same thing).
+
+/** The mixer: 32 bits in, 32 well-scattered bits out. */
+function hash32(x) {
+  x = (x ^ (x >>> 16)) >>> 0;
+  x = Math.imul(x, 0x7feb352d) >>> 0;
+  x = (x ^ (x >>> 15)) >>> 0;
+  x = Math.imul(x, 0x846ca68b) >>> 0;
+  x = (x ^ (x >>> 16)) >>> 0;
+  return x;
+}
+
+class Prng {
+  constructor(seed) {
+    this.seed = seed >>> 0;
+    this.n = 0;
+  }
+
+  reset() {
+    this.n = 0;
+  }
+
+  /** The next 32 bits. */
+  nextU32() {
+    const v = hash32((this.seed + Math.imul(this.n, 0x9e3779b9)) >>> 0);
+    this.n = (this.n + 1) >>> 0;
+    return v;
+  }
+
+  /** The next number in [0, 1). */
+  next() {
+    return this.nextU32() / 4294967296;
+  }
+
+  /** The next number in [-1, 1). */
+  bipolar() {
+    return this.next() * 2 - 1;
+  }
+}
+
+// ---- src/dsp/filterbank.mjs --------------------------------------
+// The filter bank under Filterbank and Resonator: many band-passes side by side, each with its own level
+// every sample, and the moving picture those levels are read from.
+//
+// THE PICTURE. A row of cells, one per band (Resonator: one per note of its scale), holds a level
+// each, and the cells are driven by one control, Shape - any signal: an lfo, noise, a drawn curve,
+// a MIDI knob, audio patched onto it. How a signal that moves in TIME becomes a shape across the
+// SPECTRUM is the mode:
+//
+//   scroll   The cells remember Shape's recent past and cell k shows what Shape was k steps ago,
+//            so whatever Shape does travels up the bank. `Scroll` is how many cells a second it
+//            travels; a negative speed runs it down instead. The past is kept as one snapshot per
+//            cell crossed (not every sample), and read between snapshots, so a slow scroll needs
+//            no more memory than a fast one.
+//   ripple   A damped wave equation runs across the cells. Shape holds the cell at `Where` (a
+//            point between two cells holds both, in proportion), and what it does there spreads
+//            outwards as ripples that bounce off both ends - the ends reflect - cross and die
+//            away. `Wave speed` is cells per second, `Damping` how much of a ripple is lost as it
+//            travels. Held still, Shape settles the whole bank at its own level.
+//   random   Every cell follows a random line of its own, no two alike: a new point `Rate` times
+//            a second (or once a division of the beat, with `Sync`), and a smooth curve through
+//            the points - a four-point Hermite through the last, this and the next two - so the
+//            cells shimmer without a step. `Depth` is how far a cell swings: at 0 every cell sits
+//            at Shape's level, at 1 each one moves between silence and Shape's level. The cells
+//            take their new points at different moments (each its own offset along the line).
+//            A point is a hash of the cell, the side and the point's number (dsp/prng.mjs), so the
+//            same line comes out every time and on both engines, whatever came before.
+//
+// STABILITY. The wave is the explicit scheme u' = u + λ(u - u_prev) + C²·(left + right - 2u),
+// where λ = e^(-damping) per step and C (the Courant number) is the cells a ripple crosses in one
+// step. Its von Neumann condition is C² ≤ (1 + λ)/2, which λ ≥ 0 makes C ≤ 1/√2 sufficient at
+// every damping. C is wave speed / sample rate, so a speed that would break it is run in as many
+// sub-steps per sample as it takes to bring C under 1/√2: stable at every setting and every rate.
+//
+// STEREO. One control, Stereo, moves the right side's picture towards the left's mirror image: at
+// 0 the two sides are one picture, at 1 the right side scrolls the other way, or (ripple) is its
+// own wave, struck at the mirror of Where, or (random) follows random lines of its own. Between,
+// the right side reads the past from part way between the two, is struck part way between the
+// two points, or follows a line part way between the left's and its own.
+//
+// THE BANDS. A band is a two-pole band-pass (the trapezoidal state-variable filter, so its tuning
+// can be anything up to Nyquist) whose INPUT is scaled by its level: a band turned down mid-ring
+// rings out rather than clicking off, and a stepped level needs no smoothing. Each band is scaled
+// so that a bank of them, every level at 1, passes pink noise at about the level it came in: a
+// band given a share `dln` of the spectrum (in natural-log units) and a damping k = 1/Q passes
+// pink power in proportion to k·(its peak gain)², so it is scaled by sqrt(2/π · dln · k). A band
+// can be tuned a little differently on each side (the Resonator's Drift): each side is its own
+// band-pass then, scaled by its own damping.
+//
+// THE FILTER (the Resonator's Cutoff, Resonance and Slope). Not a filter on what the bank puts
+// out but a weight per band: a two-pole state-variable filter's magnitude response, read at the
+// band's own frequency - its pitch between the two sides when they drift apart. With r the band's
+// frequency over the cutoff, 1/Q the damping and D = sqrt((1 - r²)² + (r/Q)²), the low-pass is 1/D,
+// the band-pass √2·r/D (1 at the cutoff with no resonance) and the high-pass r²/D; Slope crosses
+// from the first to the second over its first half and to the third over its second. Resonance
+// takes Q from 1/√2 (no peak) to 8, so the bands at the cutoff are weighted up by about that much.
+// The top octave of Cutoff, from 10 kHz, also carries the corner on past the top of the range,
+// so that at 20 kHz a low-pass weighs every band at exactly 1 and the bank plays as it did before
+// there was a filter. The weight is worked out when the bands are tuned and each band follows it
+// over a few milliseconds (WEIGHT_TIME), so a cutoff swept a block at a time does not click. It
+// multiplies a band's input (sustain: what a band holds rings out) or its output (choke: a band
+// is silenced at once, tail and all).
+//
+// LEVELS. On top of Shape, a band's level is multiplied by a list of levels a pattern hands in:
+// one cycle of the pattern, laid across the bank low to high - band k of n reads the step under
+// (k + 0.5) / n, a rest reads 0. The list arrives as [start, end, value] triples (the cycle's
+// steps), in an option slot of its own control, the way a drawn curve does (see the engines'
+// list path); with none, every band is at 1.
+//
+// Translated line for line into osc-engine/native/devices/own/dsp/filterbank.h, and held to it
+// by native-device-parity.test.mjs through devices/filterbank.mjs and devices/resonator.mjs.
+
+
+/** The modes, as the controls name them. */
+const BANK_MODES = Object.freeze(['scroll', 'ripple', 'random']);
+
+/** The ends of the audible range, which a scale is laid across. */
+const AUDIBLE_LOW = 20;
+const AUDIBLE_HIGH = 20000;
+
+const TWO_OVER_PI = 2 / Math.PI;
+/** Where the top of Cutoff starts carrying the corner past the top of the range. */
+const FILTER_OPEN_FROM = 10000;
+/** Resonance's Q at 1, over its Q at 0 (1/√2): Q runs from 1/√2 to 8. */
+const RESONANCE_SPAN = 8 * Math.SQRT2;
+/** The time constant a band's weight follows a new setting with, in seconds. */
+const WEIGHT_TIME = 0.005;
+
+const clamp01 = (x) => (x < 0 ? 0 : (x > 1 ? 1 : x));
+const PHI_INV = (Math.sqrt(5) - 1) / 2;
+
+/** The smooth curve through four points, at `t` (0..1) between the middle two. */
+function bankHermite(a, b, c, d, t) {
+  const c1 = 0.5 * (c - a);
+  const c2 = a - 2.5 * b + 2 * c - 0.5 * d;
+  const c3 = 0.5 * (d - a) + 1.5 * (b - c);
+  return ((c3 * t + c2) * t + c1) * t + b;
+}
+
+/** Point number `j` of the random line `seed`, 0..1: the same number every time. */
+function linePoint(seed, j) {
+  return hash32((seed + Math.imul(j, 0x9e3779b9)) >>> 0) / 4294967296;
+}
+
+/** The random line a cell's side follows, and where along it the cell takes its new points. */
+const cellSeed = (k, side) => hash32((0x68e31da4 + Math.imul(2 * k + side, 0x85ebca6b)) >>> 0);
+const cellOffset = (k, side) => {
+  const v = (2 * k + side + 1) * PHI_INV;
+  return v - Math.floor(v);
+};
+
+/**
+ * Arrays of doubles that grow and keep what they held. The native side grows its arrays off the
+ * audio thread; what it keeps is the same, which is what the parity test needs.
+ */
+class Store {
+  constructor(names) {
+    this.cap = 0;
+    this.names = names;
+    for (const n of names) this[n] = new Float64Array(0);
+  }
+
+  ensure(n) {
+    if (n <= this.cap) return;
+    for (const name of this.names) {
+      const next = new Float64Array(n);
+      next.set(this[name]);
+      this[name] = next;
+    }
+    this.cap = n;
+  }
+}
+
+/**
+ * The value of a list of levels at `pos` (0..1 across the bank): the last [start, end, value]
+ * triple that covers it, 0 where none does, and 1 everywhere when there is no list.
+ */
+function listLevel(table, pos) {
+  if (!table) return 1;
+  let v = 0;
+  for (let t = 0; t + 2 < table.length; t += 3) {
+    if (pos >= table[t] && pos < table[t + 1]) v = table[t + 2];
+  }
+  return v;
+}
+
+/** A pitch, as a fractional MIDI note, in hertz. */
+function pitchHz(pitch) {
+  return 440 * Math.pow(2, (pitch - 69) / 12);
+}
+
+/**
+ * The filter's weight for a band at `freq` Hz: Cutoff in Hz, Resonance and Slope 0..1 (low-pass,
+ * band-pass, high-pass). Exactly 1 for every band with a low-pass at 20 kHz and no resonance.
+ */
+function filterWeight(freq, cutoff, resonance, slope) {
+  const fc = cutoff < AUDIBLE_LOW ? AUDIBLE_LOW : (cutoff > AUDIBLE_HIGH ? AUDIBLE_HIGH : cutoff);
+  const open = clamp01(Math.log2(fc / FILTER_OPEN_FROM));
+  const r = open >= 1 ? 0 : (freq / fc) * (1 - open * open);
+  const q = Math.SQRT1_2 * Math.pow(RESONANCE_SPAN, clamp01(resonance));
+  const rq = r / q;
+  const e = 1 - r * r;
+  const d = Math.sqrt(e * e + rq * rq);
+  const s = clamp01(slope);
+  const bp = (Math.SQRT2 * r) / d;
+  if (s < 0.5) {
+    const lp = 1 / d;
+    return lp + (bp - lp) * (2 * s);
+  }
+  return bp + ((r * r) / d - bp) * (2 * s - 1);
+}
+
+/** The moving picture: one level per cell for each side, every sample. */
+class ShapeField {
+  constructor() {
+    // hist holds n + 1 snapshots (scroll); u/p/x the wave now, a step ago and the next step,
+    // per side (ripple); lvL/lvR what each cell reads this sample.
+    // rk/ra..rd are each cell's random line (random): which point it is past, plus one (0 for
+    // none yet), and the four points the curve is drawn through.
+    this.cells = new Store(['hist', 'uL', 'pL', 'xL', 'uR', 'pR', 'xR', 'lvL', 'lvR',
+      'rkL', 'raL', 'rbL', 'rcL', 'rdL', 'rkR', 'raR', 'rbR', 'rcR', 'rdR']);
+    this.n = 0;
+    this.phase = 0;
+    this.mode = 0;
+    this.adv = 0;
+    this.reverse = false;
+    this.stereo = 0;
+    this.whereL = 0;
+    this.whereR = 0;
+    this.sub = 1;
+    this.c2 = 0;
+    this.lambda = 1;
+    this.primed = false;
+    // How many cells hold the picture: past them, a bank that has just grown.
+    this.filled = 0;
+    // How far along the random lines are, in points; and the share of a second one sample is.
+    this.line = 0;
+    this.perSample = 0;
+  }
+
+  reset() {
+    const c = this.cells;
+    for (const name of c.names) c[name].fill(0);
+    this.phase = 0;
+    this.primed = false;
+    this.filled = 0;
+    this.line = 0;
+  }
+
+  /** Room for n cells (and the n + 1 snapshots a scroll keeps). */
+  ensure(n) { this.cells.ensure(n + 1); }
+
+  /**
+   * The settings for a block. `scroll` is cells per second, `speed` too; `where` and `stereo` are
+   * 0..1 and `damping` the share of a ripple lost per cell it crosses, 0..1.
+   */
+  setup(n, sampleRate, mode, scroll, where, speed, damping, stereo) {
+    this.n = n;
+    this.mode = mode;
+    this.perSample = 1 / sampleRate;
+    this.adv = Math.abs(scroll) / sampleRate;
+    this.reverse = scroll < 0;
+    this.stereo = clamp01(stereo);
+    this.whereL = clamp01(where);
+    this.whereR = this.whereL + this.stereo * ((1 - this.whereL) - this.whereL);
+    const raw = Math.max(0, speed) / sampleRate;
+    this.sub = Math.max(1, Math.ceil(raw * Math.SQRT2));
+    const c = raw / this.sub;
+    this.c2 = c * c;
+    // A ripple crosses 1/c steps per cell; over them its speed is kept by λ^(1/c) = (1 - damping)².
+    this.lambda = Math.pow(1 - clamp01(damping), 2 * c);
+  }
+
+  /**
+   * One sample: Shape's value now in, every cell's level out (cells.lvL / cells.lvR). `rate` is
+   * how many new points a second the random lines take and `depth` how far they swing, 0..1.
+   */
+  tick(shape, rate, depth) {
+    const n = this.n;
+    if (n <= 0) return;
+    const c = this.cells;
+    if (!this.primed) {
+      // A device that has only just started has a past of Shape's first value, not of silence:
+      // a bank held at one level is at that level from its first sample.
+      for (let k = 0; k <= n; k++) {
+        c.hist[k] = shape;
+        c.uL[k] = shape; c.pL[k] = shape; c.uR[k] = shape; c.pR[k] = shape;
+      }
+      this.primed = true;
+      this.filled = n;
+    }
+    if (n < this.filled) this.filled = n;
+    if (n > this.filled) {
+      // Bands just added carry on from the top of the bank as it was, rather than starting silent
+      // and waiting for Shape to scroll or ripple into them.
+      const top = this.filled - 1;
+      for (let k = this.filled; k <= n; k++) {
+        c.hist[k] = c.hist[this.filled];
+        c.uL[k] = c.uL[top]; c.pL[k] = c.pL[top]; c.uR[k] = c.uR[top]; c.pR[k] = c.pR[top];
+      }
+      this.filled = n;
+    }
+    if (this.mode === 1) {
+      for (let s = 0; s < this.sub; s++) {
+        this.stepSide(c.uL, c.pL, c.xL, this.whereL, shape);
+        if (this.stereo > 0) this.stepSide(c.uR, c.pR, c.xR, this.whereR, shape);
+      }
+      for (let k = 0; k < n; k++) {
+        c.lvL[k] = clamp01(c.uL[k]);
+        if (this.stereo > 0) {
+          c.lvR[k] = clamp01(c.uR[k]);
+        } else {
+          // One wave for both sides, and the right side's ready to part from it where it is.
+          c.uR[k] = c.uL[k];
+          c.pR[k] = c.pL[k];
+          c.lvR[k] = c.lvL[k];
+        }
+      }
+      return;
+    }
+    if (this.mode === 2) {
+      this.line += Math.max(0, rate) * this.perSample;
+      const dp = clamp01(depth);
+      const stereo = this.stereo;
+      for (let k = 0; k < n; k++) {
+        let u = this.lineAt(k, 0, c.rkL, c.raL, c.rbL, c.rcL, c.rdL);
+        c.lvL[k] = clamp01(shape * (1 - dp + dp * u));
+        if (stereo > 0) {
+          u += stereo * (this.lineAt(k, 1, c.rkR, c.raR, c.rbR, c.rcR, c.rdR) - u);
+          c.lvR[k] = clamp01(shape * (1 - dp + dp * u));
+        } else {
+          c.lvR[k] = c.lvL[k];
+        }
+      }
+      return;
+    }
+    const hist = c.hist;
+    this.phase += this.adv;
+    while (this.phase >= 1) {
+      this.phase -= 1;
+      for (let j = n; j > 0; j--) hist[j] = hist[j - 1];
+      hist[0] = shape;
+    }
+    const last = n - 1;
+    for (let k = 0; k < n; k++) {
+      const fwd = this.reverse ? last - k : k;
+      const back = last - fwd;
+      c.lvL[k] = clamp01(this.ageValue(shape, fwd));
+      c.lvR[k] = clamp01(this.ageValue(shape, fwd + this.stereo * (back - fwd)));
+    }
+  }
+
+  /**
+   * Where cell `k`'s random line on `side` (0 left, 1 right) is now, 0..1. Its four points are
+   * kept until the line passes the next one; they are the same whenever they are worked out.
+   */
+  lineAt(k, side, rk, ra, rb, rc, rd) {
+    const at = this.line + cellOffset(k, side);
+    const j = Math.floor(at);
+    if (rk[k] !== j + 1) {
+      const seed = cellSeed(k, side);
+      ra[k] = linePoint(seed, j - 1);
+      rb[k] = linePoint(seed, j);
+      rc[k] = linePoint(seed, j + 1);
+      rd[k] = linePoint(seed, j + 2);
+      rk[k] = j + 1;
+    }
+    return clamp01(bankHermite(ra[k], rb[k], rc[k], rd[k], at - j));
+  }
+
+  /** What Shape was `age` cells ago: now, the snapshots, and straight lines between them. */
+  ageValue(shape, age) {
+    const ph = this.phase;
+    const hist = this.cells.hist;
+    if (age <= ph) return ph > 0 ? shape + (hist[0] - shape) * (age / ph) : shape;
+    const x = age - ph;
+    const j = Math.floor(x);
+    const f = x - j;
+    const a = hist[j];
+    return a + (hist[j + 1] - a) * f;
+  }
+
+  /** One step of one side's wave, struck at `where` by `drive`. The ends reflect. */
+  stepSide(u, p, nx, where, drive) {
+    const n = this.n;
+    const last = n - 1;
+    const lam = this.lambda;
+    const c2 = this.c2;
+    for (let k = 0; k < n; k++) {
+      const left = k > 0 ? u[k - 1] : (n > 1 ? u[1] : u[0]);
+      const right = k < last ? u[k + 1] : (n > 1 ? u[last - 1] : u[last]);
+      const uk = u[k];
+      nx[k] = uk + lam * (uk - p[k]) + c2 * (left + right - 2 * uk);
+    }
+    const at = where * last;
+    const j = Math.floor(at);
+    const f = at - j;
+    nx[j] += (1 - f) * (drive - nx[j]);
+    if (j < last) nx[j + 1] += f * (drive - nx[j + 1]);
+    for (let k = 0; k < n; k++) {
+      p[k] = u[k];
+      u[k] = nx[k];
+    }
+  }
+
+  /** A cell's level at a fractional cell `x` (0..n-1), or 1 with no cells. */
+  levelAt(lv, x) {
+    const n = this.n;
+    if (n <= 0) return 1;
+    const j = Math.floor(x);
+    const f = x - j;
+    if (f === 0 || j >= n - 1) return lv[j < n ? j : n - 1];
+    return lv[j] + (lv[j + 1] - lv[j]) * f;
+  }
+
+  /** Whether the wave has gone somewhere a number cannot follow. */
+  playable() {
+    const c = this.cells;
+    let s = this.phase + this.line;
+    for (let k = 0; k < this.n; k++) s += c.uL[k] + c.uR[k] + c.hist[k];
+    return Number.isFinite(s);
+  }
+}
+
+/**
+ * The bands: a tuning and a level each, and a stereo band-pass apiece.
+ *
+ * `x` is the cell a band reads its level from, `amp` what multiplies it (the list, a tilt, a
+ * note's velocity), `gL`/`gR` the band's output scale on each side, and `on` whether it is below
+ * Nyquist - a band at or past it cannot be tuned there, and plays nothing. `w` is the filter's
+ * weight a band is at and `wt` the one it is heading for (see filter()).
+ */
+class BandBank {
+  constructor() {
+    this.bands = new Store(['a1', 'a2', 'a3', 'b1', 'b2', 'b3', 'gL', 'gR', 'x', 'amp', 'on',
+      'ic1L', 'ic2L', 'ic1R', 'ic2R', 'note', 'vel', 'held', 'hz', 'w', 'wt']);
+    this.count = 0;
+    // The filter: off on a bank that never sets it (the Filterbank's).
+    this.weighting = false;
+    this.choke = false;
+    this.weighted = 0;
+    this.wCoef = 0;
+  }
+
+  reset() {
+    const b = this.bands;
+    for (const name of ['ic1L', 'ic2L', 'ic1R', 'ic2R']) b[name].fill(0);
+  }
+
+  ensure(n) { this.bands.ensure(n); }
+
+  /**
+   * Band `i` tuned to `freq` with damping `k` (1/Q), given a share `dln` of the spectrum, panned
+   * by `pan` (-1..1: unity in the middle, +3 dB at either side). The right side can be tuned to
+   * `freqR` with damping `kR` instead; `hz`, for the window, is then the pitch between the two.
+   */
+  tune(i, freq, k, dln, pan, sampleRate, freqR = freq, kR = k) {
+    const b = this.bands;
+    b.hz[i] = freqR === freq ? freq : Math.sqrt(freq * freqR);
+    const nyquist = sampleRate * 0.5;
+    if (!(freq > 0 && freq < nyquist && freqR > 0 && freqR < nyquist)) {
+      b.on[i] = 0;
+      return;
+    }
+    let g = Math.tan((Math.PI * freq) / sampleRate);
+    b.a1[i] = 1 / (1 + g * (g + k));
+    b.a2[i] = g * b.a1[i];
+    b.a3[i] = g * b.a2[i];
+    g = Math.tan((Math.PI * freqR) / sampleRate);
+    b.b1[i] = 1 / (1 + g * (g + kR));
+    b.b2[i] = g * b.b1[i];
+    b.b3[i] = g * b.b2[i];
+    const angle = ((pan + 1) * Math.PI) / 4;
+    b.gL[i] = Math.sqrt(TWO_OVER_PI * dln * k) * Math.SQRT2 * Math.cos(angle);
+    b.gR[i] = Math.sqrt(TWO_OVER_PI * dln * kR) * Math.SQRT2 * Math.sin(angle);
+    b.on[i] = 1;
+  }
+
+  /**
+   * The filter's weights, after the bands are tuned: each band's from its `hz`. A band the bank
+   * did not have last time starts at its weight; the rest follow it over WEIGHT_TIME. `choke`
+   * puts the weight on a band's output instead of its input.
+   */
+  filter(cutoff, resonance, slope, choke, sampleRate) {
+    const b = this.bands;
+    this.weighting = true;
+    this.choke = choke;
+    this.wCoef = 1 - Math.exp(-1 / (WEIGHT_TIME * sampleRate));
+    for (let i = 0; i < this.count; i++) {
+      const t = filterWeight(b.hz[i], cutoff, resonance, slope);
+      b.wt[i] = t;
+      if (i >= this.weighted) b.w[i] = t;
+    }
+    this.weighted = this.count;
+  }
+
+  /**
+   * One sample through every band: `xl`/`xr` in, the sum of the bands out on `out[0]`/`out[1]`.
+   * Each band's level is the field's cell at its `x`, times its `amp`, and the filter's weight
+   * on its input or its output.
+   */
+  run(field, xl, xr, out) {
+    const b = this.bands;
+    const lvL = field.cells.lvL;
+    const lvR = field.cells.lvR;
+    const weighting = this.weighting;
+    const choke = this.choke;
+    const wc = this.wCoef;
+    let yl = 0;
+    let yr = 0;
+    for (let i = 0; i < this.count; i++) {
+      let w = 1;
+      if (weighting) {
+        w = b.w[i] + (b.wt[i] - b.w[i]) * wc;
+        b.w[i] = w;
+      }
+      if (b.on[i] === 0) continue;
+      let levL = field.levelAt(lvL, b.x[i]) * b.amp[i];
+      let levR = field.levelAt(lvR, b.x[i]) * b.amp[i];
+      if (!choke) {
+        levL *= w;
+        levR *= w;
+      }
+      const wo = choke ? w : 1;
+      let a1 = b.a1[i];
+      let a2 = b.a2[i];
+      let a3 = b.a3[i];
+      let ic1 = b.ic1L[i];
+      let ic2 = b.ic2L[i];
+      let v3 = xl * levL - ic2;
+      let v1 = a1 * ic1 + a2 * v3;
+      let v2 = ic2 + a2 * ic1 + a3 * v3;
+      b.ic1L[i] = 2 * v1 - ic1;
+      b.ic2L[i] = 2 * v2 - ic2;
+      yl += v1 * b.gL[i] * wo;
+      a1 = b.b1[i];
+      a2 = b.b2[i];
+      a3 = b.b3[i];
+      ic1 = b.ic1R[i];
+      ic2 = b.ic2R[i];
+      v3 = xr * levR - ic2;
+      v1 = a1 * ic1 + a2 * v3;
+      v2 = ic2 + a2 * ic1 + a3 * v3;
+      b.ic1R[i] = 2 * v1 - ic1;
+      b.ic2R[i] = 2 * v2 - ic2;
+      yr += v1 * b.gR[i] * wo;
+    }
+    out[0] = yl;
+    out[1] = yr;
+  }
+
+  /**
+   * What the bands are doing, for the device window's picture: each sounding band's frequency and
+   * the level it is being fed at, both sides averaged - Shape's picture times the band's own `amp`,
+   * times the filter's weight.
+   */
+  report(field) {
+    const b = this.bands;
+    const hz = [];
+    const level = [];
+    for (let i = 0; i < this.count; i++) {
+      if (b.on[i] === 0) continue;
+      hz.push(b.hz[i]);
+      const w = this.weighting ? b.w[i] : 1;
+      level.push(((field.levelAt(field.cells.lvL, b.x[i]) + field.levelAt(field.cells.lvR, b.x[i])) / 2) * b.amp[i] * w);
+    }
+    return { hz, level };
+  }
+
+  playable() {
+    const b = this.bands;
+    let s = 0;
+    for (let i = 0; i < this.count; i++) s += b.ic1L[i] + b.ic2L[i] + b.ic1R[i] + b.ic2R[i];
+    return Number.isFinite(s);
+  }
+}
+
+// ---- src/devices/kit.mjs -----------------------------------------
+// The Kit: eight struck sounds on one track, each the Drum's body and noise, every hit a little
+// different and every sound slowly wandering.
+//
+// THE SOUNDS live inside the device, eight of them, each the Drum's sound controls (KIT_FIELDS)
+// and a level of its own. The sounds sit an octave apart: sound i is at home on note 36 + 12i (36,
+// 48, 60 ... 120), and owns the notes from six below its home to five above it, a fractional note
+// as well; the notes below the first sound's are its own, and so are the notes above the last's.
+// At its home note a sound is struck as it is stored: the body at middle C plus its Pitch. A note
+// off home moves the whole sound by as many semitones - the body's pitch, Noise Tone and Click
+// Pitch together, Cutoff left where it is - so transposing a pattern on a Kit moves its pitch
+// rather than swapping its sounds. Two hits on the same sample can be two different sounds, which
+// one Drum with its controls moved per note could not be.
+//
+// Sounds is a list: one cycle of a pattern, read value by value, eight sounds of KIT_FIELDS.length
+// numbers each in KIT_FIELDS's order, in the Drum's own units. A value past the end of the list
+// leaves that field of that sound where KIT_SOUNDS has it, so a short list sets the first sounds
+// and leaves the rest alone; a value outside the Drum's range is held at its end.
+//
+// SPREAD gives every hit small random offsets of its own on top of its sound: Pitch, Decay,
+// Click, Noise Tone and the sound's level, as far as KIT_SPREAD says at the top. The offsets come
+// from one xorshift32 stream (the Drum's noise generator) that every hit draws five numbers from,
+// so the same hits come out the same on every run and on both engines. At zero every hit is its
+// sound exactly.
+//
+// DRIFT moves each sound's Pitch, Decay, Click, Noise Tone and Material on slow random lines of
+// their own, one per sound and field, each taking a new point every 4 to 14 seconds (the line's
+// own hash says which) and drawn through them with the filter bank's four-point Hermite, so they
+// wander smoothly over tens of seconds, as far as KIT_DRIFT says at the top. The lines are read
+// at the strike, where the device is in samples played, as the Resonator's drift lines are, so
+// both engines agree. At zero there is no drift.
+//
+// Spread and Drift are read at the strike, as every sound control of the Drum is. Level and the
+// track's bend follow as the hit plays. Velocity, the voices, note offs and character() are the
+// Drum's: this is the Drum's synth with the sound picked by the note rather than by its controls.
+//
+// Translated line for line into native/devices/own/kit.cc for the desktop, and held to it by
+// native-device-parity.test.mjs.
+
+
+/** What each sound is: the Drum's sound controls by id, and the sound's own level, in this order. */
+const KIT_FIELDS = Object.freeze([
+  'pitch', 'material', 'edge', 'decay', 'ring', 'drop', 'click', 'noise', 'noisetone', 'noiselength',
+  'noisetail', 'stutter', 'fm', 'fmratio', 'cutoff', 'resonance', 'filtersweep', 'filterdecay', 'drive', 'level',
+]);
+/** How many sounds a Kit holds. */
+const KIT_SOUNDS_COUNT = 8;
+/** The first sound's home note; each next sound's is KIT_SOUND_SPACING above it. */
+const KIT_FIRST_NOTE = 36;
+const KIT_SOUND_SPACING = 12;
+/** The note every body is struck at, before the sound's Pitch. */
+const KIT_BODY_NOTE = 60;
+
+/** Each field's range: the Drum control's of the same id. */
+const KIT_RANGES = Object.freeze(KIT_FIELDS.map((id) => {
+  const p = DRUM.params.find((one) => one.id === id);
+  return Object.freeze([p.min, p.max]);
+}));
+
+const kitDrumDefault = (id) => DRUM.params.find((p) => p.id === id).default;
+
+/** A sound as KIT_FIELDS numbers: the Drum's defaults with these changed. */
+const kitSoundOf = (changes) => Object.freeze(KIT_FIELDS.map((id) => (id in changes ? changes[id] : kitDrumDefault(id))));
+
+/**
+ * The sounds a Kit plays until a list says otherwise, by note from 36: a low boom, a rim, a
+ * snare, a clap, a clave, a tom, a wood block and a conga - the Drum's presets of those names,
+ * each at a level of its own.
+ */
+const KIT_SOUNDS = Object.freeze([
+  kitSoundOf({ ...DRUM.presets.boom, level: 0.9 }),
+  kitSoundOf({ ...DRUM.presets.rim, level: 0.6 }),
+  kitSoundOf({ ...DRUM.presets.snare, level: 0.7 }),
+  kitSoundOf({ ...DRUM.presets.clap, level: 0.7 }),
+  kitSoundOf({ ...DRUM.presets.clave, level: 0.5 }),
+  kitSoundOf({ ...DRUM.presets.midtom, level: 0.8 }),
+  kitSoundOf({ ...DRUM.presets.woodblock, level: 0.5 }),
+  kitSoundOf({ ...DRUM.presets.conga, level: 0.8 }),
+]);
+
+/**
+ * Spread at one: how far each hit is moved, either way at most. Pitch in semitones, Decay and
+ * Noise Tone in octaves, Click in its own units, the level in decibels.
+ */
+const KIT_SPREAD = Object.freeze({ pitch: 1.5, decay: 0.4, click: 0.2, noisetone: 0.5, level: 3 });
+/** Drift at one: how far each sound wanders, either way at most, in the same units (Material in its own). */
+const KIT_DRIFT = Object.freeze({ pitch: 2, decay: 0.5, click: 0.25, noisetone: 0.75, material: 0.2 });
+/** The fields Drift moves, in the order their lines are numbered. */
+const KIT_DRIFTED = ['pitch', 'decay', 'click', 'noisetone', 'material'];
+/** A drift line takes a new point every this many seconds, plus up to KIT_DRIFT_SPAN_SEC more. */
+const KIT_DRIFT_MIN_SEC = 4;
+const KIT_DRIFT_SPAN_SEC = 10;
+/** Where Spread's stream starts. */
+const KIT_SPREAD_SEED = 0x2f6b1d93;
+
+// Each field's place in KIT_FIELDS.
+const KIT_F = Object.fromEntries(KIT_FIELDS.map((id, i) => [id, i]));
+const KIT_F_LEVEL = KIT_F.level;
+
+/** The sound a note plays, 0..7: the one whose home it is nearest, six below to five above. */
+function kitSound(note) {
+  const x = note - (KIT_FIRST_NOTE - KIT_SOUND_SPACING / 2);
+  let s = Math.floor(x / KIT_SOUND_SPACING);
+  // Checked by multiplying back, which is exact: the desktop's build may divide by multiplying by
+  // the reciprocal, which can put a note on a home a hair below it and in the sound before.
+  if (x - KIT_SOUND_SPACING * s >= KIT_SOUND_SPACING) s += 1;
+  else if (x - KIT_SOUND_SPACING * s < 0) s -= 1;
+  return s < 0 ? 0 : (s > KIT_SOUNDS_COUNT - 1 ? KIT_SOUNDS_COUNT - 1 : s);
+}
+
+/** How far a note is from sound `s`'s home, in semitones. */
+function kitOffset(note, s) {
+  return note - (KIT_FIRST_NOTE + KIT_SOUND_SPACING * s);
+}
+
+/**
+ * Field `f` of sound `s` from a Sounds list (`table`, its [start, end, value] triples, or null):
+ * the list's value where it reaches that far and is a number, held to the field's range, and
+ * KIT_SOUNDS's otherwise.
+ */
+function kitValue(table, s, f) {
+  const t = 3 * (s * KIT_FIELDS.length + f) + 2;
+  const v = table !== null && t < table.length ? table[t] : NaN;
+  if (!Number.isFinite(v)) return KIT_SOUNDS[s][f];
+  const r = KIT_RANGES[f];
+  return v < r[0] ? r[0] : (v > r[1] ? r[1] : v);
+}
+
+/** Drift line `k` of sound `s`: its seed, how many seconds between its points, and where it starts. */
+function kitLine(s, k) {
+  const seed = hash32((0x6b1d5e37 + Math.imul(s * KIT_DRIFTED.length + k, 0x85ebca6b)) >>> 0);
+  const spacing = KIT_DRIFT_MIN_SEC + KIT_DRIFT_SPAN_SEC * (hash32((seed ^ 0x2545f491) >>> 0) / 4294967296);
+  const offset = hash32((seed ^ 0x68e31da4) >>> 0) / 4294967296;
+  return { seed, spacing, offset };
+}
+
+/** Where a drift line is at `sec` seconds, -1..1. */
+function kitDrift(line, sec) {
+  const pos = sec / line.spacing + line.offset;
+  const j = Math.floor(pos);
+  const y = 2 * bankHermite(linePoint(line.seed, j - 1), linePoint(line.seed, j), linePoint(line.seed, j + 1), linePoint(line.seed, j + 2), pos - j) - 1;
+  return y < -1 ? -1 : (y > 1 ? 1 : y);
+}
+
+/** Click Pitch's range: a sound does not store it (it is 0, the Drum's default), but a note off home moves it. */
+const KIT_CLICK_PITCH_RANGE = (() => {
+  const p = DRUM.params.find((one) => one.id === 'clickpitch');
+  return Object.freeze([p.min, p.max]);
+})();
+
+const kitClamp = (x, r) => (x < r[0] ? r[0] : (x > r[1] ? r[1] : x));
+
+const KIT_GROUP_SOUNDS = 'Sounds';
+const KIT_GROUP_VOICE = 'Voice';
+
+const KIT = defineDevice({
+  id: 'Kit',
+  kind: 'synth',
+  version: 1,
+  license: 'AGPL-3.0-only',
+  processor: 'poptart-kit',
+  description: 'Eight struck sounds on one track, each the Drum\'s body and noise: one sound an octave from 36 up, the note off its home transposing it, every hit a little different and every sound slowly wandering.',
+  channels: { in: 0, out: 2 },
+  params: [
+    { id: 'sounds', name: 'Sounds', default: 0, options: ['default'], takes: 'list', saved: false, rate: 'k', group: KIT_GROUP_SOUNDS,
+      description: 'The eight sounds: one cycle of a pattern read value by value, twenty a sound: nineteen of the Drum\'s settings and a level. A short list leaves the sounds it does not reach as they are.' },
+    { id: 'spread', latch: true, name: 'Spread', min: 0, max: 1, default: 0.2, group: KIT_GROUP_SOUNDS,
+      description: 'How different each hit is from the last: its pitch, decay, click, noise tone and level moved a little at random.' },
+    { id: 'drift', latch: true, name: 'Drift', min: 0, max: 1, default: 0.2, group: KIT_GROUP_SOUNDS,
+      description: 'How far each sound wanders over the bars: its pitch, decay, click, noise tone and material on slow lines of their own.' },
+    { id: 'level', name: 'Level', min: 0, max: 1, default: 0.7, group: KIT_GROUP_VOICE },
+    { id: 'voices', name: 'Voices', min: 1, open: true, uiMax: DRUM_VOICES_KNOB, default: 8, step: 1, rate: 'k', ui: 'number', group: KIT_GROUP_VOICE,
+      description: 'How many hits ring at once. A hit past that takes the oldest one\'s place.' },
+  ],
+  panel: { rows: [[KIT_GROUP_SOUNDS], [KIT_GROUP_VOICE]] },
+});
+
+class KitSynth extends DrumSynth {
+  constructor(sampleRate) {
+    super(sampleRate, KIT);
+    // The Sounds lists, by option slot (see the engines' list path).
+    this.tables = [];
+    // Samples played before this block: where the drift lines are read.
+    this.frames = 0;
+    this.spreadRng = new DrumNoise();
+    this.spreadRng.seed(KIT_SPREAD_SEED);
+    this.lines = Array.from({ length: KIT_SOUNDS_COUNT }, (_, s) => KIT_DRIFTED.map((_, k) => kitLine(s, k)));
+    // Every Drum control a hit is struck with that a sound does not set: the Drum's default.
+    for (const id of DRUM_HIT_FIELDS) this.hit[id] = kitDrumDefault(id);
+  }
+
+  /** A Sounds list, already in its option slot. */
+  loadShape(paramId, index, table) {
+    if (paramId === 'sounds') this.tables[index] = table;
+  }
+
+  /** Starts a hit of the sound the note picks, struck with Spread and Drift at sample `j`. */
+  startNote(note, velocity, j) {
+    const voice = this.allocate();
+    voice.age = this.clock++;
+    this.seed = (this.seed * 1664525 + 1013904223) >>> 0;
+    const p = this.state.values;
+    const slot = Math.round(at(p.sounds, j));
+    const table = slot >= 1 ? (this.tables[slot] ?? null) : null;
+    const s = kitSound(note);
+    const hit = this.hit;
+    for (let f = 0; f < KIT_F_LEVEL; f++) hit[KIT_FIELDS[f]] = kitValue(table, s, f);
+    let level = kitValue(table, s, KIT_F_LEVEL);
+    // The note off the sound's home moves the whole sound: the body, the noise and the click.
+    const offset = kitOffset(note, s);
+    hit.pitch += offset;
+    hit.noisetone *= Math.pow(2, offset / 12);
+    hit.clickpitch = kitClamp(offset, KIT_CLICK_PITCH_RANGE);
+    // Spread: five draws a hit, whatever it is set to, so the stream does not move with it.
+    const spread = Math.min(1, Math.max(0, at(p.spread, j)));
+    const rng = this.spreadRng;
+    const r0 = rng.white();
+    const r1 = rng.white();
+    const r2 = rng.white();
+    const r3 = rng.white();
+    const r4 = rng.white();
+    let pitch = hit.pitch + spread * KIT_SPREAD.pitch * r0;
+    let decay = hit.decay * Math.pow(2, spread * KIT_SPREAD.decay * r1);
+    let click = hit.click + spread * KIT_SPREAD.click * r2;
+    let tone = hit.noisetone * Math.pow(2, spread * KIT_SPREAD.noisetone * r3);
+    level *= Math.pow(10, (spread * KIT_SPREAD.level * r4) / 20);
+    let material = hit.material;
+    // Drift: where this sound's lines are at the strike.
+    const drift = Math.min(1, Math.max(0, at(p.drift, j)));
+    if (drift > 0) {
+      const sec = (this.frames + j) / this.sampleRate;
+      const lines = this.lines[s];
+      pitch += drift * KIT_DRIFT.pitch * kitDrift(lines[0], sec);
+      decay *= Math.pow(2, drift * KIT_DRIFT.decay * kitDrift(lines[1], sec));
+      click += drift * KIT_DRIFT.click * kitDrift(lines[2], sec);
+      tone *= Math.pow(2, drift * KIT_DRIFT.noisetone * kitDrift(lines[3], sec));
+      material += drift * KIT_DRIFT.material * kitDrift(lines[4], sec);
+    }
+    hit.pitch = kitClamp(pitch, KIT_RANGES[KIT_F.pitch]);
+    hit.decay = kitClamp(decay, KIT_RANGES[KIT_F.decay]);
+    hit.click = kitClamp(click, KIT_RANGES[KIT_F.click]);
+    hit.noisetone = kitClamp(tone, KIT_RANGES[KIT_F.noisetone]);
+    hit.material = kitClamp(material, KIT_RANGES[KIT_F.material]);
+    voice.noteOn(KIT_BODY_NOTE, velocity, this.seed, hit, null, level);
+  }
+
+  /** Renders one block (DrumSynth's), then counts it. */
+  process(outL, outR, count) {
+    super.process(outL, outR, count);
+    this.frames += count;
   }
 }
 
@@ -14877,6 +15739,7 @@ const SYNTHS = [
   [KICK, () => new KickSynth(sampleRate)],
   [HAT, () => new HatSynth(sampleRate)],
   [DRUM, () => new DrumSynth(sampleRate)],
+  [KIT, () => new KitSynth(sampleRate)],
   [PLUCK, () => new PluckSynth(sampleRate)],
   [ACID, () => new AcidSynth(sampleRate)],
   [DRONE, () => new DroneSynth(sampleRate)],

@@ -94,7 +94,9 @@ let learning = null;
 // redraw of its rings when it moves.
 let focusKey = null;
 const focusRepaints = new Set();
-const FOCUSABLE = new Set(['steps', 'matrix', 'acid']);
+const FOCUSABLE = new Set(['steps', 'matrix', 'kit', 'acid']);
+// Two presses on a kit() this close together are a double-click: they open its Kit's window.
+const KIT_DOUBLE_MS = 350;
 
 // A matrix(): the rows one written as nothing starts with in an s(), how many cells a row added
 // has, and what a row added is named: after the last note, or the next of these not taken yet.
@@ -179,6 +181,7 @@ export function createInlineWidgets({
   say = null,
   onPadsKeys = null,
   evaluate = null,
+  openDevice = null,
   typedValue = null,
   doc = typeof document !== 'undefined' ? document : null,
   win = typeof window !== 'undefined' ? window : null,
@@ -205,6 +208,8 @@ export function createInlineWidgets({
   // The seed and knobs each acid() line was thrown by, by the line's text: a fold is built again
   // whenever the buffer is evaluated, and its knobs have to keep moving the line they made.
   const acidSeeds = new Map(); // text -> { seed, knobs }
+  // The kit() sounds held through a throw, by name: a fold is built again on every evaluation.
+  const kitHeld = new Set();
 
   // ---------------------------------------------------------------------------- the code side
 
@@ -510,7 +515,7 @@ export function createInlineWidgets({
     const at = locate(w);
     const a = at?.pos[0];
     if (!a) return undefined;
-    if (w.kind === 'matrix') {
+    if (w.kind === 'matrix' || w.kind === 'kit') {
       if (a.text[0] !== '{') return undefined;
       const rows = {};
       for (const r of calls.matrixRows(a.text, 0)) if (r.form === 'text' && !(r.key in rows)) rows[r.key] = at.base + a.from + r.from;
@@ -1690,6 +1695,133 @@ export function createInlineWidgets({
         lightCells(w, els, on);
       };
       w.lit = '';
+      return root;
+    },
+
+    // A kit() (see pattern-core's kit.mjs): [new] and the Kit's spread and drift over the matrix
+    // of its rows, each row named for its sound. A row's name plays its sound; shift-click holds
+    // it, so [new] throws the others again and leaves it be. A kit written as nothing is thrown by its
+    // evaluation, and what was thrown is written into the call (see adoptKit).
+    kit(w) {
+      const root = BUILDERS.matrix(w);
+      const head = el('span', 'iw-acid-head iw-kit-head');
+      const roll = el('button', 'small iw-acid-roll');
+      roll.type = 'button';
+      roll.textContent = 'new';
+      roll.title = 'new sounds for every one not held';
+      head.append(roll);
+      root.prepend(head);
+      root.classList.add('iw-kit');
+      // A kit has its eight sounds: no row is added, and a sound's name is renamed by [new], not
+      // typed over - a double-click on one opens the window, as anywhere on the kit.
+      root.querySelector('.iw-matrix-add')?.remove();
+      root.addEventListener('dblclick', (e) => {
+        if (e.target.closest('.iw-mlabel')) e.stopPropagation();
+      }, true);
+      // A double-click anywhere on the kit but [new] and its sliders opens the Kit's window. Told
+      // from two presses, on the way down, rather than from the browser's double-click: a click on a
+      // cell rewrites the code and the cell is drawn again, and the browser sees two clicks on two
+      // different cells. On a cell the two presses switch it and switch it back, so the groove is as
+      // it was; on a sound's name they play it.
+      let lastPress = null;
+      root.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 || e.target.closest('button, .pr-box-slider')) {
+          lastPress = null;
+          return;
+        }
+        const now = e.timeStamp;
+        const near = lastPress && now - lastPress.t < KIT_DOUBLE_MS && Math.hypot(e.clientX - lastPress.x, e.clientY - lastPress.y) < 6;
+        lastPress = near ? null : { t: now, x: e.clientX, y: e.clientY };
+        if (!near) return;
+        const start = startOf(w);
+        if (start && openDevice) setTimeout(() => openDevice(cm.indexFromPos(start)), 0);
+      }, true);
+      const rowsNow = () => {
+        const at = locate(w);
+        const a = at?.pos[0];
+        if (!a || a.text[0] !== '{') return [];
+        return calls.matrixRows(a.text, 0).map((r) => ({ ...r, abs: at.base + a.from }));
+      };
+      // New sounds for the slots not held, each row renamed in place, then heard.
+      roll.addEventListener('click', () => {
+        const rows = rowsNow();
+        if (!rows.length) return;
+        const names = rows.map((r) => r.key);
+        const held = new Set(names.map((n, i) => (kitHeld.has(n) ? i : -1)).filter((i) => i >= 0));
+        const next = calls.throwKitSounds(calls.newKitSeed(), names, held);
+        asOneStep(() => cm.operation(() => {
+          for (let i = rows.length - 1; i >= 0; i--) {
+            if (next[i] && next[i] !== names[i]) replaceIdx(rows[i].abs + rows[i].keyFrom, rows[i].abs + rows[i].keyTo, next[i]);
+          }
+        }));
+        w.dirty = true;
+        evaluate?.();
+      });
+      // Spread and drift: the value where the hand is across the box, written into the call's
+      // options and heard once the hand lets go.
+      const KNOBS = [{ key: 'spread', def: 0.2 }, { key: 'drift', def: 0.2 }];
+      const knobEls = KNOBS.map((k) => {
+        const box = el('span', 'pr-box-slider iw-acid-box');
+        const fill = el('span', 'pr-box-fill');
+        const val = el('span', 'pr-box-val');
+        box.append(fill, val);
+        head.append(box);
+        let rect = null;
+        const setAt = (e) => {
+          const t = Math.min(1, Math.max(0, (e.clientX - rect.left) / Math.max(1, rect.width)));
+          writeOption(w, k.key, calls.formatNumber(t, 2));
+          w.dirty = true;
+        };
+        onDrag(box, {
+          down: (e) => {
+            rect = box.getBoundingClientRect();
+            box.classList.add('dragging');
+            setAt(e);
+            return true;
+          },
+          move: (e) => { if (rect) setAt(e); },
+          up: () => {
+            rect = null;
+            box.classList.remove('dragging');
+            evaluate?.();
+          },
+        });
+        return { k, fill, val };
+      });
+      // The rows' names, as the matrix draws them, made the sounds' own: the type alone, a click
+      // that plays it and a shift-click that holds it. Done again whenever the matrix redraws them.
+      const render = w.render;
+      w.render = () => {
+        adoptKit(w);
+        render();
+        const names = rowsNow().map((r) => r.key);
+        root.querySelectorAll('.iw-mlabel').forEach((label, i) => {
+          const name = names[i];
+          if (name == null) return;
+          label.classList.toggle('held', kitHeld.has(name));
+          if (label.dataset.kit === name) return;
+          label.dataset.kit = name;
+          label.classList.add('iw-kit-chip');
+          label.textContent = calls.parseKitSound(name)?.type ?? name;
+          label.title = `${name}: click plays it, shift-click holds it through [new]`;
+          label.onpointerdown = (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (e.shiftKey) {
+              if (kitHeld.has(name)) kitHeld.delete(name);
+              else kitHeld.add(name);
+              w.dirty = true;
+              return;
+            }
+            push(w, { pad: i, vel: 1 });
+          };
+        });
+        for (const { k, fill, val } of knobEls) {
+          const v = optionOf(w, k.key) ?? k.def;
+          fill.style.width = `${Math.min(1, Math.max(0, v)) * 100}%`;
+          val.textContent = `${k.key} ${calls.formatNumber(v, 2)}`;
+        }
+      };
       return root;
     },
 
@@ -3164,6 +3296,23 @@ export function createInlineWidgets({
     const text = `{ ${names.map((n) => `${keyText(n)}: ${MATRIX_ADD_STEPS}`).join(', ')} }`;
     if (!writeQuietly(argEdits(w, [[0, text]]), w)) return;
     w.dirty = true;
+    evaluate?.();
+  }
+
+  // A kit() written as nothing and just evaluated: the sounds and groove its evaluation threw,
+  // written into the call - once per evaluation, outside the undo history - and evaluated again.
+  function adoptKit(w) {
+    const k = keyEntryOf(w);
+    const thrown = k?.entry?.value;
+    if (!k || k.adopted || !thrown || typeof thrown !== 'object') return;
+    k.adopted = true;
+    if (locate(w)?.pos[0]) return; // its rows are written already
+    const names = Object.keys(thrown);
+    if (!names.length) return;
+    writeQuietly(argEdits(w, [[0, calls.kitRowsText(names, names.map((n) => thrown[n]))]]), w);
+    w.dirty = true;
+    // Heard again as written: the lines it adds move every call after it, and one of those
+    // (another control written as nothing) is drawn again from the new evaluation.
     evaluate?.();
   }
 

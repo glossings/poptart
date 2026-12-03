@@ -16,11 +16,13 @@ export { CURVES, positionOnCurve, valueOnCurve } from './curves.mjs';
 // A MIDI controller moving the controls, and learning which one does: the editor drives them.
 export { HARDWARE_KINDS, HARDWARE_OPTIONS, BINDING_KEYS, HARDWARE_RELEASE_MS, GRID_KINDS, MIDI_OPTION, MIDI_KEYED, MIDI_KEYS, OLD_BINDING_KEYS, bindingOptions, midiObjectText, hardwareBinding, hardwareMatches, gridNumber, gridItem, driveHardware, learnHardware, traceHardware, withBinding } from './widget-hardware.mjs';
 // acid()'s row and the randomize that throws it, which the editor runs with the same code.
+// kit()'s sounds and grooves, thrown by the editor with the same code (see kit.mjs).
+export { KIT_SOUNDS, KIT_STEPS, KIT_FIELDS, kitNoteOf, KIT_TYPES, parseKitSound, throwKitSounds, throwKitGroove, kitRowsText, newKitSeed, kitPartOf, kitSound } from './kit.mjs';
 export { ACID_KNOBS, ACID_DEFAULT_STEPS, acidLoop, setAcidLoop, acidKnob, throwAcidRow, newAcidSeed, parseAcidRow, acidNotes, mutateAcidRow, setAcidStep, acidToken, acidPoolFor } from './acid.mjs';
 // The euclid layout steps({ pulses, rotate }) writes its cells with, the same one .euclid() plays.
 import { euclidHits } from './mini.mjs';
 
-export const INPUT_WIDGETS = Object.freeze(['slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'sliders', 'matrix', 'shiftreg', 'acid', 'switcher']);
+export const INPUT_WIDGETS = Object.freeze(['slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'sliders', 'matrix', 'kit', 'shiftreg', 'acid', 'switcher']);
 
 /** Calls that draw what a pattern is doing - its sound, or its events and values. */
 export const DISPLAY_WIDGETS = Object.freeze(['scope', 'spectrum', 'waveform', 'imager', 'meter', 'punchcard', 'plot', 'chroma']);
@@ -29,13 +31,13 @@ export const DISPLAY_WIDGETS = Object.freeze(['scope', 'spectrum', 'waveform', '
 export const AUDIO_DISPLAYS = Object.freeze(['scope', 'spectrum', 'waveform', 'imager', 'meter']);
 
 /** Input widgets whose first argument is the control's DATA, written out as plain text rather than mini notation. */
-export const RAW_TEXT_WIDGETS = Object.freeze(['steps', 'sliders', 'matrix', 'shiftreg', 'acid']);
+export const RAW_TEXT_WIDGETS = Object.freeze(['steps', 'sliders', 'matrix', 'kit', 'shiftreg', 'acid']);
 
 /**
  * The input widgets the editor draws IN PLACE of their call: the text folds away under the control
  * (it stays in the buffer, and is still what is evaluated), and right-clicking the control opens it.
  */
-export const FOLDED_WIDGETS = Object.freeze(['steps', 'sliders', 'matrix', 'shiftreg', 'acid']);
+export const FOLDED_WIDGETS = Object.freeze(['steps', 'sliders', 'matrix', 'kit', 'shiftreg', 'acid']);
 
 /**
  * Every input widget's size, in CSS pixels: what it is drawn at unless its call says `{ size }`,
@@ -56,6 +58,7 @@ export const INPUT_SIZES = Object.freeze({
   steps: Object.freeze({ size: 16, min: 8, max: 48 }),
   sliders: Object.freeze({ size: 64, min: 24, max: 240 }),
   matrix: Object.freeze({ size: 16, min: 8, max: 48 }),
+  kit: Object.freeze({ size: 16, min: 8, max: 48 }),
   shiftreg: Object.freeze({ size: 16, min: 8, max: 48 }),
   acid: Object.freeze({ size: 64, min: 24, max: 240 }),
 });
@@ -93,6 +96,7 @@ export const WIDGET_BOXES = Object.freeze({
   button: Object.freeze({ width: INPUT_SIZES.button, height: side(null, 14, 96), lone: 'width' }),
   steps: Object.freeze({ width: INPUT_SIZES.steps, height: INPUT_SIZES.steps, lone: 'both' }),
   matrix: Object.freeze({ width: INPUT_SIZES.matrix, height: INPUT_SIZES.matrix, lone: 'both' }),
+  kit: Object.freeze({ width: INPUT_SIZES.kit, height: INPUT_SIZES.kit, lone: 'both' }),
   shiftreg: Object.freeze({ width: INPUT_SIZES.shiftreg, height: INPUT_SIZES.shiftreg, lone: 'both' }),
   // A bar's width and height, as sliders()'s.
   acid: Object.freeze({ width: side(16, 6, 48), height: INPUT_SIZES.acid, lone: 'height' }),
@@ -238,7 +242,7 @@ export function findWidgetCalls(code, masking = null) {
     const call = { kind: name, name, at, open, method, input, lit: lit ? lit.contentStart : -1 };
     // A matrix's rows are each their own literal, inside the object: where each one's text starts,
     // by row name, so a row's cells can carry the spans the highlighter lights, as steps() cells do.
-    if (name === 'matrix' && src[k] === '{') {
+    if ((name === 'matrix' || name === 'kit') && src[k] === '{') {
       const rows = {};
       for (const r of matrixRows(src, k)) if (r.form === 'text' && !(r.key in rows)) rows[r.key] = r.from;
       if (Object.keys(rows).length) call.rows = rows;
@@ -676,6 +680,10 @@ export function rowSource(text) {
  * `text` is it; 'count' for `bd: 8`, where from/to span the number and `text` is that many rests;
  * 'code' for any other value, which only an evaluation can read (`text` is empty). Keys may be
  * plain words, numbers or quoted. `open` is the index of the object's `{`.
+ *
+ * A kit()'s row can carry its sound's settings after its cells - `rim: ["x . x .", { pitch: 3 }]` -
+ * read as the cells (text or count, from/to inside the brackets) with `overrides`: `{ from, to,
+ * text }` spanning the settings' object. `valueFrom`/`valueTo` span the whole value either way.
  */
 export function matrixRows(code, open) {
   const src = String(code);
@@ -724,11 +732,38 @@ export function matrixRows(code, open) {
     if (!key) continue;
     let vs = colon + 1;
     while (vs < b && /\s/.test(src[vs])) vs++;
-    const value = rowSource(src.slice(vs, b));
-    const row = { key, keyFrom, keyTo: keyFrom + key.length, form: value.form, from: vs, to: b, text: '' };
-    if (value.form === 'text') Object.assign(row, { from: vs + value.from, to: vs + value.to, text: value.text });
+    // `[cells, { settings }]`: the cells read as any row's are, the settings kept beside them.
+    let cs = vs;
+    let ce = b;
+    let overrides = null;
+    if (src[vs] === '[' && src[b - 1] === ']') {
+      let d = 0;
+      let comma = -1;
+      for (let i = vs; i < b; i++) {
+        const ch = masked[i];
+        if ('([{'.includes(ch)) d++;
+        else if (')]}'.includes(ch)) d--;
+        else if (ch === ',' && d === 1) { comma = i; break; }
+      }
+      if (comma > 0) {
+        cs = vs + 1;
+        ce = comma;
+        let os = comma + 1;
+        let oe = b - 1;
+        while (os < oe && /\s/.test(src[os])) os++;
+        while (oe > os && /\s/.test(src[oe - 1])) oe--;
+        if (src[os] === '{' && src[oe - 1] === '}') overrides = { from: os, to: oe, text: src.slice(os, oe) };
+        while (cs < ce && /\s/.test(src[cs])) cs++;
+        while (ce > cs && /\s/.test(src[ce - 1])) ce--;
+      }
+    }
+    const value = rowSource(src.slice(cs, ce));
+    const row = { key, keyFrom, keyTo: keyFrom + key.length, form: value.form, from: cs, to: ce, text: '', valueFrom: vs, valueTo: b };
+    if (value.form === 'text') Object.assign(row, { from: cs + value.from, to: cs + value.to, text: value.text });
     else if (value.form === 'count') Object.assign(row, { text: restRow(value.count), count: value.count, valid: value.valid });
     else row.form = 'code';
+    if (overrides && row.form !== 'code') row.overrides = overrides;
+    else if (cs !== vs) row.form = 'code'; // brackets that are not [cells, { settings }]
     rows.push(row);
   }
   return rows;
@@ -743,12 +778,15 @@ export function matrixRows(code, open) {
  */
 export function foldable(kind, args) {
   const pos = positionalArgs(kind, args);
-  if (kind === 'matrix') {
+  // A kit() with nothing written folds too: its evaluation throws its rows, and they are written in.
+  if (kind === 'kit' && !pos[0]) return true;
+  if (kind === 'matrix' || kind === 'kit') {
     const a = pos[0];
     if (!a) return true; // written as nothing: its rows are thrown empty and written in
     if (a.text[0] !== '{') return false;
     const rows = matrixRows(a.text, 0);
-    return rows.length > 0 && rows.every((r) => r.form !== 'code');
+    // A sound's settings beside a row are a kit()'s; a matrix's row written so is code to read.
+    return rows.length > 0 && rows.every((r) => r.form !== 'code' && (kind === 'kit' || !r.overrides));
   }
   return rowSource(pos[0]?.text).form !== 'code';
 }
@@ -774,7 +812,7 @@ export function foldRange(kind, call, parsed) {
  */
 export function optionsIndex(kind, args) {
   const isObj = (a) => !!a && a.text[0] === '{';
-  if (kind === 'matrix') return isObj(args[1]) ? 1 : -1;
+  if (kind === 'matrix' || kind === 'kit') return isObj(args[1]) ? 1 : -1;
   for (let i = args.length - 1; i >= 0; i--) if (isObj(args[i])) return i;
   return -1;
 }
@@ -1273,4 +1311,69 @@ export function colorCallEdit(call, hex) {
   if (call.lit) return { from: call.lit.from, to: call.lit.to, text: hex };
   if (call.arg) return { from: call.arg.from, to: call.arg.to, text: JSON.stringify(hex) };
   return { from: call.open + 1, to: call.close, text: JSON.stringify(hex) };
+}
+
+/**
+ * A kit() row's settings as written, `[{ key, text }]` in order, from matrixRows' `overrides`: each
+ * of the object's own entries with the code of its value - a number, or anything else (a pattern, a
+ * recorded take). What is inside a value is its own: the `cycles` of a `.record({ cycles })` is no
+ * setting.
+ */
+export function kitRowSettings(row) {
+  const text = row?.overrides?.text ?? '';
+  if (text[0] !== '{') return [];
+  const masked = maskCode(text).masked;
+  const out = [];
+  const entry = (a, b) => {
+    const colon = masked.indexOf(':', a);
+    if (colon < 0 || colon >= b) return;
+    const key = text.slice(a, colon).trim();
+    if (/^[A-Za-z_$][\w$]*$/.test(key)) out.push({ key, text: text.slice(colon + 1, b).trim() });
+  };
+  let depth = 0;
+  let from = 1;
+  for (let i = 0; i < masked.length; i++) {
+    const ch = masked[i];
+    if ('([{'.includes(ch)) depth++;
+    else if (')]}'.includes(ch)) {
+      depth--;
+      if (depth === 0) {
+        entry(from, i);
+        break;
+      }
+    } else if (ch === ',' && depth === 1) {
+      entry(from, i);
+      from = i + 1;
+    }
+  }
+  return out;
+}
+
+const KIT_NUMBER = /^[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?$/;
+
+/** A kit() row's settings written as numbers, `{ field: value }`, from matrixRows' `overrides`. */
+export function kitRowOverrides(row) {
+  const out = {};
+  for (const { key, text } of kitRowSettings(row)) if (KIT_NUMBER.test(text)) out[key] = Number(text);
+  return out;
+}
+
+/**
+ * The one edit that sets a kit() row's setting `field` to `value` - a number, written with up to
+ * three places, or text, written as it is (a recorded take: `knob(3, -48, 48).record({ ... })`) -
+ * or takes it away (null): `{ from, to, text }` over `code`, where `open` is the rows' `{`. A row
+ * with no settings is wrapped - `rim: ["x . x .", { pitch: 3 }]` - and one left with none is
+ * written plain again. The other settings stay as they are written. Null when the row is not there.
+ */
+export function kitRowEdit(code, open, key, field, value) {
+  const src = String(code);
+  const row = matrixRows(src, open).find((r) => r.key === key);
+  if (!row || row.form === 'code') return null;
+  const now = new Map(kitRowSettings(row).map((s) => [s.key, s.text]));
+  if (value === null || value === undefined) now.delete(field);
+  else now.set(field, typeof value === 'string' ? value : String(Math.round(Number(value) * 1000) / 1000));
+  const cells = src.slice(row.overrides ? row.valueFrom + 1 : row.valueFrom, row.overrides ? src.lastIndexOf(',', row.overrides.from) : row.valueTo).trim();
+  const entries = [...now];
+  const text = entries.length ? `[${cells}, { ${entries.map(([k, v]) => `${k}: ${v}`).join(', ')} }]` : cells;
+  return { from: row.valueFrom, to: row.valueTo, text };
 }

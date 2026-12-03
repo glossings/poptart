@@ -62,6 +62,7 @@ import { KickSynth } from '../web-engine/src/devices/kick.mjs';
 import { parseShapePoints, sampleShapeTable } from '../pattern-core/src/shape.mjs';
 import { HatSynth } from '../web-engine/src/devices/hat.mjs';
 import { DrumSynth } from '../web-engine/src/devices/drum.mjs';
+import { KIT_FIELDS, KitSynth } from '../web-engine/src/devices/kit.mjs';
 import { PluckSynth } from '../web-engine/src/devices/pluck.mjs';
 import { AcidSynth } from '../web-engine/src/devices/acid.mjs';
 import { DRONE_CHORDS, DRONE_DELAY_MODES, DroneSynth } from '../web-engine/src/devices/drone.mjs';
@@ -118,6 +119,7 @@ const PROCESSORS = {
   Kick: KickSynth,
   Hat: HatSynth,
   Drum: DrumSynth,
+  Kit: KitSynth,
   Pluck: PluckSynth,
   Acid: AcidSynth,
   Drone: DroneSynth,
@@ -874,7 +876,7 @@ for (const one of devices.filter((d) => !STOCK_NODES.has(d.id))) {
 // spread alone, tracking alone, and all three between.
 
 /** The synths character() reaches, and what it reaches in them (see each synth's header). */
-const CHARACTERFUL = ['Analog', 'FM', 'Wavetable', 'Additive', 'Acid', 'Formant', 'Pluck', 'Granular', 'Noise', 'Kick', 'Drum', 'Hat', 'Drone'];
+const CHARACTERFUL = ['Analog', 'FM', 'Wavetable', 'Additive', 'Acid', 'Formant', 'Pluck', 'Granular', 'Noise', 'Kick', 'Drum', 'Kit', 'Hat', 'Drone'];
 
 const CHARACTER_SETTINGS = [
   { seed: 12345, drift: 1, spread: 1, tracking: 1 },
@@ -2536,6 +2538,51 @@ test('Resonator weighs its bands by its filter the same on both engines, the cut
 // round landing 20 blocks late, and has to come out the same as the browser - no band missing.
 
 const LATE = ['-W', '20'];
+
+// ---- the Kit: eight sounds, picked by the note ---------------------------------------------------
+//
+// A Sounds list in its option slot, as the engines hand one over: a whole kit (with values out of
+// range, held at the Drum's ends) and a short one that reaches into the second sound only. Played
+// for a few seconds with hits on every sound, at home and transposed, off the block edges, two on
+// one sample, so Spread's stream and Drift's lines are read where the device is on both engines.
+
+test('Kit plays a Sounds list, with Spread and Drift, the same on both engines', { skip: compiler ? false : 'no clang++' }, () => {
+  const binary = buildHarness(devices);
+  const { device } = devices.find((d) => d.id === 'Kit');
+  const frames = SAMPLE_RATE * 3;
+  const input = new Float32Array(frames * 2);
+  const notes = [];
+  // Every sound at home and off it, a fractional note, and notes past both ends.
+  const offsets = [0, 3, -5, 0, 2.5, -6, 5, 0];
+  for (let i = 0; i < 40; i++) notes.push({ frame: i * 3517 + (i % 3) * 41, note: 36 + 12 * (i % 8) + offsets[(i * 3) % 8], velocity: 0.4 + 0.6 * ((i * 7) % 10) / 10 });
+  notes.push({ frame: 20000, note: 120, velocity: 1 });
+  notes.push({ frame: 60000, note: 20, velocity: 0.9 });
+  notes.push({ frame: 90000, note: 131.5, velocity: 0.9 });
+  notes.sort((a, b) => a.frame - b.frame);
+  const triples = (values) => Float32Array.from(values.flatMap((v, i) => [i / values.length, (i + 1) / values.length, v]));
+  const whole = [];
+  for (let s = 0; s < 8; s++) {
+    whole.push(-20 + 7 * s, s / 7, (s % 3) / 2, 0.05 + 0.1 * s, s % 2 ? 0.5 : 0, s, 0.3, s % 4 ? 0.2 : 0.9, 800 + 900 * s, 0.03 + 0.02 * s,
+      s === 3 ? 0.5 : 0, s === 3 ? 0.8 : 0, s === 5 ? 0.6 : 0, 1 + s / 2, s === 0 ? 300 : 20000, s === 0 ? 0.7 : 0, s === 0 ? 36 : 0, 0.1, s === 6 ? 0.5 : 0, 0.5 + s / 16);
+  }
+  // Out of range: held at the ends on both engines.
+  whole[1 * KIT_FIELDS.length + 0] = 200;
+  whole[2 * KIT_FIELDS.length + 3] = -5;
+  whole[4 * KIT_FIELDS.length + 8] = 1e6;
+  const lists = [['a whole kit', triples(whole)], ['a short list', triples([3, 0.6, 0.2, 0.3, 0, 2, 0.5, 0.3, 3000, 0.05, 0, 0, 0, 1, 20000, 0, 0, 0.2, 0, 1, -9, 0.9])]];
+  const sounds = device.params.findIndex((p) => p.id === 'sounds');
+  const at = (pin) => device.params.map((p) => (p.id in pin ? pin[p.id] : p.default));
+  for (const [what, table] of lists) {
+    const file = writeFile(path.join(WORK, `Kit-${what.replace(/ /g, '-')}.f32`), table);
+    for (const pin of [{ spread: 0, drift: 0 }, { spread: 1, drift: 1 }, { spread: 0.3, drift: 0.6, voices: 3 }]) {
+      const values = at({ ...pin, sounds: 1 });
+      const { rmsA } = compare('Kit', `with ${what} at ${JSON.stringify(pin)}`,
+        runNative(binary, { id: 'Kit', values, input, frames, notes, shapes: [{ param: sounds, slot: 1, file }] }),
+        runBrowser(device, { values, input, frames, notes, shapes: [{ param: 'sounds', slot: 1, table }] }));
+      assert.ok(rmsA > 1e-3, `Kit with ${what}: nothing came out`);
+    }
+  }
+});
 
 test('Filterbank plays every band at once when the count jumps, its room made from the early word', { skip: compiler ? false : 'no clang++' }, () => {
   const binary = buildHarness(devices);

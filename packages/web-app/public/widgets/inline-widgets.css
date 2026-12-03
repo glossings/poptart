@@ -373,6 +373,22 @@ body.iw-learn .iw-fold.iw-learning .iw-bars {
   font-size: 10px;
 }
 
+/* kit(): [new] and the sliders over its rows; a row's name plays its sound, a held one in the accent. */
+.iw-kit {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.iw-mlabel.iw-kit-chip {
+  cursor: pointer;
+}
+.iw-mlabel.iw-kit-chip:hover {
+  color: var(--text);
+}
+.iw-mlabel.iw-kit-chip.held {
+  color: var(--accent);
+}
+
 /* ------------------------------------------------------------- blocks, under a call's line */
 
 .iw-row {

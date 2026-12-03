@@ -4898,7 +4898,7 @@ const BUILDER_NAMES = ['Signal', 'n', 'note', 'mini', 's', 'se', 'sr', 'sp', 'sa
   'struct', 'hold', 'seg', 'segment', 'chord', 'euclid',
   // The editor's inline widgets: controls drawn in the code, and the displays of the master output
   // (a display ON a pattern is a method). See pattern-core's widgets.mjs.
-  'slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'sliders', 'matrix', 'shiftreg', 'acid', 'switcher', 'scope', 'spectrum', 'waveform', 'imager', 'meter', 'punchcard', 'chroma',
+  'slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'sliders', 'matrix', 'kit', 'shiftreg', 'acid', 'switcher', 'scope', 'spectrum', 'waveform', 'imager', 'meter', 'punchcard', 'chroma',
   // Pure music-theory helpers (not signal builders, but handy when writing your own): note-name
   // -> MIDI, scale-degree -> MIDI, and the raw {rootMidi, intervals} of a scale name. Exposed by
   // name so a custom `Signal.prototype.chord = ...` can call them. Real in the browser prebake too
@@ -9208,6 +9208,12 @@ const routes = {
   // The header's capture: the latest phrase of every drawn control's movement, as takes for the
   // editor to write in as `.record({ cycles, take })` (pattern-core's captureMotion).
   'POST /api/captureMotion': async () => ({ status: 200, body: { takes: patternCore.captureMotion() } }),
+  // A kit() setting turned in the Kit's window, kept for the capture as a device control moved by
+  // hand is (see pattern-core's kitMove).
+  'POST /api/kitMove': async (body) => {
+    patternCore.feedParamMove(patternCore.kitMove(body));
+    return { status: 200, body: {} };
+  },
 
   // A one-off audition note from the piano roll editor. Body: { trackId, note, vel, isOn }. Unlike
   // keyNote it is NOT logged - a note auditioned while drawing is not a note played - but like it

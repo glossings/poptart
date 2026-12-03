@@ -11189,6 +11189,94 @@
       }
     },
     {
+      "id": "Kit",
+      "name": "Kit",
+      "kind": "synth",
+      "version": 1,
+      "sidechain": false,
+      "params": [
+        {
+          "id": "sounds",
+          "name": "Sounds",
+          "min": 0,
+          "max": 1,
+          "default": 0,
+          "step": 1,
+          "curve": "lin",
+          "curveExp": 2,
+          "unit": "",
+          "ui": "enum",
+          "group": "Sounds",
+          "rate": "k",
+          "options": [
+            "default"
+          ],
+          "takes": "list",
+          "open": true,
+          "saved": false
+        },
+        {
+          "id": "spread",
+          "name": "Spread",
+          "min": 0,
+          "max": 1,
+          "default": 0.2,
+          "step": 0,
+          "curve": "lin",
+          "curveExp": 2,
+          "unit": "",
+          "ui": "knob",
+          "group": "Sounds",
+          "rate": "a",
+          "latch": true
+        },
+        {
+          "id": "drift",
+          "name": "Drift",
+          "min": 0,
+          "max": 1,
+          "default": 0.2,
+          "step": 0,
+          "curve": "lin",
+          "curveExp": 2,
+          "unit": "",
+          "ui": "knob",
+          "group": "Sounds",
+          "rate": "a",
+          "latch": true
+        },
+        {
+          "id": "level",
+          "name": "Level",
+          "min": 0,
+          "max": 1,
+          "default": 0.7,
+          "step": 0,
+          "curve": "lin",
+          "curveExp": 2,
+          "unit": "",
+          "ui": "knob",
+          "group": "Voice",
+          "rate": "a"
+        },
+        {
+          "id": "voices",
+          "name": "Voices",
+          "min": 1,
+          "max": 128,
+          "default": 8,
+          "step": 1,
+          "curve": "lin",
+          "curveExp": 2,
+          "unit": "",
+          "ui": "number",
+          "group": "Voice",
+          "rate": "k",
+          "open": true
+        }
+      ]
+    },
+    {
       "id": "Limiter",
       "name": "Limiter",
       "kind": "fx",
