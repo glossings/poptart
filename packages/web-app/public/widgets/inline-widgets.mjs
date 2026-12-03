@@ -821,7 +821,7 @@ export function createInlineWidgets({
 
   // The option a value is on, for a knob or slider written straight into a control that picks from
   // a list (its index rounded, as the engines read it) - or null on any other control.
-  function optionAt(w, v) {
+  function listOptionAt(w, v) {
     const options = w.entry?.options;
     if (!Array.isArray(options) || !options.length) return null;
     return options[Math.min(options.length - 1, Math.max(0, Math.round(Number(v))))];
@@ -841,7 +841,11 @@ export function createInlineWidgets({
     const text = calls.formatNumber(v, decimals);
     if (Number(text) === s.value && at0(w)) return;
     w.value = Number(text);
-    writeArgs(w, [[0, text]]);
+    // One operation, so a euclid row this knob turns is written in the same undo step (see euclidTick).
+    cm.operation(() => {
+      writeArgs(w, [[0, text]]);
+      if (euclidReaders(w)) for (const f of folds) euclidTick(f);
+    });
     push(w, w.value);
     w.dirty = true;
   }
@@ -952,7 +956,7 @@ export function createInlineWidgets({
         // box while it is dragged or played (the code keeps its own short spelling).
         const fixed = (v) => Number(v).toFixed(decimals);
         // On a list control, the option's name, padded to the longest the box can land on.
-        const option = optionAt(w, shown.value);
+        const option = listOptionAt(w, shown.value);
         if (option != null) {
           const reach = w.entry.options.filter((o, i) => i >= Math.round(s.min) && i <= Math.round(s.max));
           val.textContent = option.padEnd(Math.max(option.length, ...reach.map((o) => o.length)), ' ');
@@ -990,7 +994,7 @@ export function createInlineWidgets({
       onWheel(root, w);
       onType(root, w, root, () => {
         const s = rangedState(w);
-        return optionAt(w, s.value) ?? calls.formatNumber(s.value, M.decimalsFor(s.min, s.max, s.step));
+        return listOptionAt(w, s.value) ?? calls.formatNumber(s.value, M.decimalsFor(s.min, s.max, s.step));
       });
       w.hw = rangedHand(w, root);
       addGrip(w, root, {
@@ -1008,7 +1012,7 @@ export function createInlineWidgets({
         root.style.width = root.style.height = `${n}px`;
         root.classList.toggle('iw-played', !!played);
         root.style.setProperty('--ang', `${-135 + t * 270}deg`);
-        root.title = `${optionAt(w, shown.value) ?? calls.formatNumber(shown.value, M.decimalsFor(s.min, s.max, s.step))}  (${s.min} - ${s.max})`;
+        root.title = `${listOptionAt(w, shown.value) ?? calls.formatNumber(shown.value, M.decimalsFor(s.min, s.max, s.step))}  (${s.min} - ${s.max})`;
       };
       return root;
     },
@@ -1212,12 +1216,16 @@ export function createInlineWidgets({
       let cells = [];
       let paint = null;
       const row = () => rowOfCall(w, calls.restRow);
+      // A euclid row (`{ pulses }`): a hit the hand adds is its own mark, kept when the knobs
+      // write the row again (see euclidTick).
+      const euclid = () => rowOptionOf(w, calls.PULSES_OPTION) !== null;
       const setCell = (i, on) => {
         const r = row();
         const parsed = calls.parseCells(r.text);
         if (!parsed[i] || parsed[i].on === on) return;
-        const next = calls.toggleCell(r.text, i);
+        const next = calls.toggleCell(r.text, i, euclid() ? calls.EUCLID_ADDED : null);
         r.write(next);
+        euclidNote(w, next);
         push(w, next);
         w.dirty = true;
       };
@@ -1226,6 +1234,7 @@ export function createInlineWidgets({
         const r = row();
         const next = calls.randomRow(r.text);
         r.write(next);
+        euclidNote(w, next);
         push(w, next);
         w.dirty = true;
       };
@@ -1235,6 +1244,7 @@ export function createInlineWidgets({
         const next = change(r.text);
         if (next === r.text) return;
         asOneStep(() => r.write(next));
+        euclidNote(w, next);
         push(w, next);
         w.dirty = true;
       };
@@ -1242,12 +1252,24 @@ export function createInlineWidgets({
       w.finer = () => resolve(calls.finerRow);
       w.canCoarsen = () => calls.parseCells(row().text).length > 1;
       // One pass of `mutate` (see mutateTick): written outside the undo history, heard as a click is.
+      // In a euclid row the hits it adds are the euclid's own, which the next turn of a knob writes over.
       w.mutate = (p) => {
         const r = row();
-        const { text: next, edits } = calls.mutateRow(r.text, p);
+        const { text: next, edits } = calls.mutateRow(r.text, p, Math.random, euclid() ? calls.EUCLID_HIT : null);
         if (!edits.length || !writeQuietly(rowEdits(w, r, next, edits), r.abs < 0 ? w : null)) return;
+        euclidNote(w, next);
         push(w, next);
         w.dirty = true;
+      };
+      // The knobs moved (see euclidTick): the row written again by its euclid, the hand's own hits kept.
+      w.regenerate = (pulses, rotate, quiet) => {
+        const r = row();
+        const { text: next, edits } = calls.euclidRow(r.text, pulses, rotate);
+        if (!edits.length) return r.text;
+        if (quiet ? !writeQuietly(rowEdits(w, r, next, edits), r.abs < 0 ? w : null) : !r.write(next)) return r.text;
+        push(w, next);
+        w.dirty = true;
+        return next;
       };
       // A pad on a controller: a click on its cell (see hardware below).
       w.hw = {
@@ -2916,6 +2938,7 @@ export function createInlineWidgets({
       // A fold's cells light as they sound once the call is playing - evaluated, and its deck running.
       f.tick?.(pos, running && keyOf(f) != null);
       mutateTick(f, running);
+      euclidTick(f, running);
     }
     if (switchers.length) dimControls();
     if (!running) {
@@ -2951,6 +2974,77 @@ export function createInlineWidgets({
     Promise.resolve(optionAt(f, calls.MUTATE_OPTION, pass))
       .then((p) => { if (p > 0 && !f.gone) return f.mutate(Math.min(1, p), pass); })
       .catch(() => {});
+  }
+
+  // ---------------------------------------------------------------------------- euclid rows
+
+  // A steps() whose call says `{ pulses, rotate }` is written by its euclid (pattern-core's
+  // euclidRow): when either value changes - a knob turned, a number typed, a midicc() or a pattern
+  // moving - the row is written again, the hits the hand added kept and the ones it took out given
+  // back. What each row text was last written or seen under is kept with the call's key (`seen`,
+  // text -> "pulses|rotate"), so a text the knobs did not make - typed, clicked, loaded, undone to -
+  // is the row as it stands and is not written over until a value moves. Knobs and typed numbers are
+  // read from the code at once; a value only the host can read is asked for at most every
+  // EUCLID_POLL_MS, at the moment the scheduler is about to read, and written outside the undo history.
+  const EUCLID_POLL_MS = 100;
+
+  // Whether some evaluated euclid row reads the knob or slider `w` (as `pulsesFrom` or `rotateFrom`).
+  function euclidReaders(w) {
+    return keys.some((k) => k.kind === 'steps' && (k.entry?.opts?.pulsesFrom === w.at || k.entry?.opts?.rotateFrom === w.at));
+  }
+
+  // The memory of a row's euclid, kept with its evaluated key: `{ seen, last }`.
+  function euclidMemo(f) {
+    const k = keyEntryOf(f);
+    if (!k) return null;
+    k.euclid ??= { seen: new Map(), last: null };
+    return k.euclid;
+  }
+
+  const euclidParams = (p, r) => `${Math.round(p)}|${Math.round(r)}`;
+
+  // A row text the hand (or mutation) wrote: made under the values the euclid last had.
+  function euclidNote(f, text) {
+    const m = keyEntryOf(f)?.euclid;
+    if (m?.last) m.seen.set(text, m.last);
+  }
+
+  function euclidTick(f, running = isPlaying()) {
+    if (f.kind !== 'steps' || !f.regenerate || f.gone) return;
+    const opts = keyEntryOf(f)?.entry?.opts;
+    if (!opts || !(calls.PULSES_OPTION in opts)) return;
+    const p = rowOptionOf(f, calls.PULSES_OPTION);
+    if (p === null) return;
+    const r = rowOptionOf(f, calls.ROTATE_OPTION) ?? 0;
+    if (p !== ON_HOST && r !== ON_HOST) {
+      euclidApply(f, p, r, false);
+      return;
+    }
+    const now = Date.now();
+    if (f.euclidAsking || now - (f.euclidAsked ?? 0) < EUCLID_POLL_MS) return;
+    f.euclidAsking = true;
+    f.euclidAsked = now;
+    const at = running && cycleAtMs ? cycleAtMs(now + calls.MUTATE_LEAD_SEC * 1000) : cyclePos();
+    Promise.all([optionAt(f, calls.PULSES_OPTION, at), r === ON_HOST ? optionAt(f, calls.ROTATE_OPTION, at) : r])
+      .then(([pv, rv]) => { if (Number.isFinite(pv) && !f.gone) euclidApply(f, pv, Number.isFinite(rv) ? rv : 0, true); })
+      .catch(() => {})
+      .finally(() => { f.euclidAsking = false; });
+  }
+
+  function euclidApply(f, p, r, quiet) {
+    const memo = euclidMemo(f);
+    if (!memo) return;
+    const params = euclidParams(p, r);
+    const text = rowOfCall(f, calls.restRow).text;
+    const was = memo.seen.get(text);
+    memo.last = params;
+    if (was === undefined) {
+      memo.seen.set(text, params); // the row as it stands: not the euclid's to write until a value moves
+      return;
+    }
+    if (was === params) return;
+    const next = f.regenerate(p, r, quiet);
+    memo.seen.set(next, params);
   }
 
   // A shiftreg() written as a count (or nothing) and just evaluated: the row its evaluation threw,
@@ -3781,6 +3875,12 @@ export function createInlineWidgets({
     const nextBacks = [];
     const nextSwitchers = [];
     const keep = new Set();
+    // A euclid row's memory (see euclidTick) goes on with the call: the new key where the old one was.
+    const memos = new Map();
+    for (const k of keys) {
+      const at = k.euclid && k.mark.find();
+      if (at) memos.set(`${k.kind}@${cm.indexFromPos(at)}`, k.euclid);
+    }
     for (const k of keys) k.mark.clear();
     keys = [];
     for (const { call, mark } of snap.marks) {
@@ -3791,7 +3891,8 @@ export function createInlineWidgets({
         continue;
       }
       if (FOLDED.has(entry.kind)) {
-        keys.push({ kind: entry.kind, at: entry.at, entry, mark });
+        const euclid = memos.get(`${entry.kind}@${cm.indexFromPos(pos)}`);
+        keys.push({ kind: entry.kind, at: entry.at, entry, mark, ...(euclid ? { euclid } : {}) });
         continue;
       }
       if (entry.kind === 'switcher') {

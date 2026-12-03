@@ -215,7 +215,7 @@ test('row options: deviation belongs to sliders only', () => {
   try {
     const { widgets } = evalLines('steps("x .", { deviation: 0.2 })', 0);
     assert.deepEqual(widgets.inputs[0].opts, {});
-    assert.ok(said.some((l) => /steps\(\) has no option "deviation" \(it has size, width, height, mutate, midi\)/.test(l)), said.join('\n'));
+    assert.ok(said.some((l) => /steps\(\) has no option "deviation" \(it has size, width, height, mutate, pulses, rotate, midi\)/.test(l)), said.join('\n'));
   } finally {
     setPatternWarn(null);
   }

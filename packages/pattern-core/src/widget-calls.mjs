@@ -17,6 +17,8 @@ export { CURVES, positionOnCurve, valueOnCurve } from './curves.mjs';
 export { HARDWARE_KINDS, HARDWARE_OPTIONS, BINDING_KEYS, HARDWARE_RELEASE_MS, GRID_KINDS, MIDI_OPTION, MIDI_KEYED, MIDI_KEYS, OLD_BINDING_KEYS, bindingOptions, midiObjectText, hardwareBinding, hardwareMatches, gridNumber, gridItem, driveHardware, learnHardware, traceHardware, withBinding } from './widget-hardware.mjs';
 // acid()'s row and the randomize that throws it, which the editor runs with the same code.
 export { ACID_KNOBS, ACID_DEFAULT_STEPS, acidLoop, setAcidLoop, acidKnob, throwAcidRow, newAcidSeed, parseAcidRow, acidNotes, mutateAcidRow, setAcidStep, acidToken, acidPoolFor } from './acid.mjs';
+// The euclid layout steps({ pulses, rotate }) writes its cells with, the same one .euclid() plays.
+import { euclidHits } from './mini.mjs';
 
 export const INPUT_WIDGETS = Object.freeze(['slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'sliders', 'matrix', 'shiftreg', 'acid', 'switcher']);
 
@@ -339,10 +341,11 @@ function cellOf(token, from) {
 /**
  * The row text with cell `index` switched on or off, written so nothing else in the row moves:
  * a one-character row stays one character per step, and a token row keeps its spacing - an
- * off cell becomes `.` padded to the width the hit had, a cell switched on takes `hit` (the
- * nearest hit's token to its left, else "x") when it fits the width the rest had.
+ * off cell becomes `.` padded to the width the hit had, a cell switched on takes the nearest
+ * hit's token to its left (else "x") when it fits the width the rest had - or `hit`, when given:
+ * a euclid row's hand-added hit (see EUCLID_ADDED).
  */
-export function toggleCell(text, index) {
+export function toggleCell(text, index, hit = null) {
   const src = String(text ?? '');
   const cells = parseCells(src);
   const cell = cells[index];
@@ -350,6 +353,7 @@ export function toggleCell(text, index) {
   const compact = !/\s/.test(src.trim());
   let token;
   if (cell.on) token = '.';
+  else if (hit) token = hit;
   else {
     const left = cells.slice(0, index).reverse().find((c) => c.on) ?? cells.find((c) => c.on);
     token = left ? left.token : 'x';
@@ -458,6 +462,44 @@ export function randomValues(text, min = 0, max = 1, decimals = 2, random = Math
   return src.slice(0, lead) + row.join(' ') + src.slice(src.length - trail);
 }
 
+// ---------------------------------------------------------------------------- euclid rows
+
+/** steps()'s options that write its cells as a euclid: `{ pulses: 5, rotate: 2 }`. */
+export const PULSES_OPTION = 'pulses';
+export const ROTATE_OPTION = 'rotate';
+
+/** A hit of a euclid row the hand added: kept when the euclid writes the row again. */
+export const EUCLID_ADDED = 'X';
+/** A hit of a euclid row the euclid wrote: the next turn of a knob writes it again, or not. */
+export const EUCLID_HIT = 'x';
+
+/**
+ * A steps() row written again as the euclid of `pulses` hits over its cells, turned `rotate`
+ * steps later (mini's euclidHits, the layout .euclid() plays). Only the euclid's own cells - `x`
+ * and the rests - are its to write: every other cell is the hand's and stays as it is - an added
+ * hit (EUCLID_ADDED), a number, a word. So hits the hand took out of the euclid come back, and
+ * hits it added stay. Written so the columns stay as toggleCell keeps them. `{ text, edits }` as
+ * mutateRow gives them. A row whose pulses are not a number is as it was.
+ */
+export function euclidRow(text, pulses, rotate = 0) {
+  const src = String(text ?? '');
+  const cells = parseCells(src);
+  const p = Number(pulses);
+  if (!cells.length || !Number.isFinite(p)) return { text: src, edits: [] };
+  const r = Number(rotate);
+  const hits = euclidHits(p, cells.length, Number.isFinite(r) ? r : 0);
+  const compact = !/\s/.test(src.trim());
+  const edits = [];
+  cells.forEach((cell, i) => {
+    if (cell.on && cell.token !== EUCLID_HIT) return; // the hand's
+    let token = hits[i] ? EUCLID_HIT : '.';
+    if (token === cell.token || (!cell.on && !hits[i])) return;
+    if (!compact && token.length < cell.to - cell.from) token = token.padEnd(cell.to - cell.from, ' ');
+    edits.push({ from: cell.from, to: cell.to, text: token });
+  });
+  return { text: applyEdits(src, edits), edits };
+}
+
 // ---------------------------------------------------------------------------- mutation
 
 /** The option that makes a row change a little every time it comes round: `{ mutate: 0.05 }`. */
@@ -496,9 +538,10 @@ function applyEdits(src, edits) {
  * nearest hit's token to its left in the row as it was (x when it had none); one switched off
  * becomes `.`, written so the columns stay as toggleCell keeps them. `{ text, edits }`: the new
  * row, and the edits over the old one that make it (`{ from, to, text }`, one per switched cell,
- * in order). `random` is the generator - one draw per cell, in order - for tests.
+ * in order). `random` is the generator - one draw per cell, in order - for tests. `hit`, when
+ * given, is the token every cell switched on takes (a euclid row's generated `x`).
  */
-export function mutateRow(text, p, random = Math.random) {
+export function mutateRow(text, p, random = Math.random, hit = null) {
   const src = String(text ?? '');
   const cells = parseCells(src);
   const prob = probability(p);
@@ -508,6 +551,7 @@ export function mutateRow(text, p, random = Math.random) {
     if (!(random() < prob)) return;
     let token;
     if (cell.on) token = '.';
+    else if (hit) token = hit;
     else {
       const left = cells.slice(0, i).reverse().find((c) => c.on) ?? cells.find((c) => c.on);
       token = left ? left.token : 'x';

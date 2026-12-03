@@ -30,6 +30,7 @@ import { ACID_DEFAULT_STEPS, ACID_ACCENT_VEL, ACID_PLAIN_VEL, throwAcidRow, newA
 import {
   INPUT_WIDGETS, DISPLAY_WIDGETS, AUDIO_DISPLAYS, INPUT_SIZES, DISPLAY_SIZES, WIDGET_BOXES,
   parseCells, cellCount, restRow, middleRow, randomRow, DEFAULT_CELL_COUNT, MUTATE_OPTION, DEVIATION_OPTION,
+  PULSES_OPTION, ROTATE_OPTION,
   switcherBranch,
 } from './widget-calls.mjs';
 
@@ -411,11 +412,13 @@ function splitArgs(kind, all) {
 // the nearest end of it.
 const CURVED = new Set(['slider', 'knob']);
 
-// The options a row of cells takes besides its size: how much it changes each pass, and - for
-// sliders() - how far a value thrown again lands from the one it had. The editor does the
-// changing (see inline-widgets.mjs); these are read here so a wrong one is said once.
+// The options a row of cells takes besides its size: how much it changes each pass, for
+// sliders() how far a value thrown again lands from the one it had, and for steps() the euclid
+// that writes its cells - its pulses and how far they turn (see widget-calls' euclidRow). The
+// editor does the changing and the writing (see inline-widgets.mjs); these are read here so a
+// wrong one is said once.
 const ROW_OPTIONS = {
-  steps: [MUTATE_OPTION],
+  steps: [MUTATE_OPTION, PULSES_OPTION, ROTATE_OPTION],
   matrix: [MUTATE_OPTION],
   shiftreg: [MUTATE_OPTION],
   acid: [MUTATE_OPTION],
@@ -482,8 +485,10 @@ function inputOpts(kind, opts, at = null, count = null) {
   return out;
 }
 
-// The range a row option's value is kept in.
-const optionRange = (key) => [0, key === MUTATE_OPTION ? 1 : Infinity];
+// The range a row option's value is kept in. A euclid's pulses and turn are any number, as
+// .euclid() takes them: negative pulses are the steps those hits leave out, a negative turn earlier.
+const EUCLID_OPTIONS = [PULSES_OPTION, ROTATE_OPTION];
+const optionRange = (key) => (EUCLID_OPTIONS.includes(key) ? [-Infinity, Infinity] : [0, key === MUTATE_OPTION ? 1 : Infinity]);
 
 // A row option's value into `out`. A number is that number. A knob() or slider() puts its call's
 // position with it as `<key>From`, so the editor reads where the control is set now. Any other
@@ -492,7 +497,7 @@ const optionRange = (key) => [0, key === MUTATE_OPTION ? 1 : Infinity];
 // row's call, null outside an evaluation.
 function rowOption(kind, key, raw, out, at = null) {
   const numeric = (t) => typeof t === 'string' && /^\s*[-+]?(?:\d+\.?\d*|\.\d+)\s*$/.test(t);
-  const wants = key === MUTATE_OPTION ? 'a chance from 0 to 1' : 'a number from 0 up';
+  const wants = key === MUTATE_OPTION ? 'a chance from 0 to 1' : EUCLID_OPTIONS.includes(key) ? 'a number' : 'a number from 0 up';
   const [lo, hi] = optionRange(key);
   let sig = raw instanceof Sig ? raw : null;
   if (typeof raw === 'string' && !numeric(raw)) {

@@ -649,7 +649,7 @@ const API_DOCS = {
   },
   steps: {
     kind: 'builder',
-    sig: 'steps(cells, { width, height, mutate }?)',
+    sig: 'steps(cells, { width, height, mutate, pulses, rotate }?)',
     desc: 'A row of step cells played as a pattern: x is a hit, . a rest.',
     eg: 's("bd").struct(steps("x . . x . . x ."))',
   },
@@ -821,7 +821,13 @@ const OPTION_DOCS = {
     bits: 'Bit depth of the output; 24 is off.',
     rate: 'The rate the output is held at, in Hz; 48000 is off.',
   },
-  steps: { mutate: CELL_MUTATE, ...CELL_SIZE, ...MIDI_OF.cells },
+  steps: {
+    mutate: CELL_MUTATE,
+    pulses: 'Writes the cells as a euclid of this many hits; a knob or pattern rewrites them as it moves.',
+    rotate: 'Turns the euclid\'s hits this many steps later; 0 when left out.',
+    ...CELL_SIZE,
+    ...MIDI_OF.cells,
+  },
   switcher: {
     on: 'Which pattern plays, from 1; can be a pattern or a signal. A click on a pattern writes its number.',
     midi: 'The MIDI controller that picks the pattern: { note, width, row, channel } for a pad a pattern, laid out as a row of cells\' notes are, or { cc, channel, pickup } for a knob stepping through them. Learn writes it.',

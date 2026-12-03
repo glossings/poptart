@@ -295,6 +295,27 @@ test('a widget dragged is rewritten when the hand lets go, not under it', () => 
   assert.equal(inCat.deferred.length, 0);
 });
 
+test('a euclid row\'s knob turned under cycles: the row and its knobs alternate as one call', () => {
+  const call = 'steps("x . . x . . x .", { pulses: knob(3, 0, 8, 1) })';
+  const { doc, deferred } = editor(`k: ${call}.s("bd")\n`, 2, 2);
+  // The knob's write, then the row its euclid writes, as the editor makes them in one gesture.
+  doc.replaceRange('5', at(doc, 'knob(3', 5), at(doc, 'knob(3', 6), '+widget');
+  doc.replaceRange('x . x x . x x .', at(doc, '"x . .', 1), at(doc, '"x . .', 16), '+widget');
+  assert.equal(doc.getValue(), 'k: steps("x . x x . x x .", { pulses: knob(5, 0, 8, 1) }).s("bd")\n', 'the writes go through');
+  assert.equal(deferred.length, 2);
+  // Both are the row's call; the editor keeps the first, which holds the call as it was.
+  assert.deepEqual(deferred.map((d) => d.start), [3, 3]);
+  assert.equal(deferred[0].oldCall, call);
+  const d = deferred[0];
+  const end = d.start + doc.getValue().slice(d.start).indexOf('.s(');
+  const out = catGesture(doc.getValue(), d.start, end, d.oldCall, 2, 2);
+  assert.equal(out.text, `cat(\n  ${call},\n  steps("x . x x . x x .", { pulses: knob(5, 0, 8, 1) }),\n)`);
+  // A knob in the options of a row with no euclid alternates on its own, as it did.
+  const plain = editor('k: steps("x . x .", { mutate: knob(0.1) })\n', 2, 2);
+  plain.doc.replaceRange('0.2', at(plain.doc, '0.1'), at(plain.doc, '0.1', 3), '+widget');
+  assert.equal(plain.deferred[0].oldCall, 'knob(0.1)');
+});
+
 test('a long cat() goes one slot per line, trailing commas, one level in from its line', () => {
   const row = 'steps("x . . . x . . x x . x . x . x .")';
   const { doc, deferred } = editor(`kick: ${row}.s("mbd")\n`, 2, 4);
