@@ -35870,7 +35870,7 @@ function deckHeadRender(state) {
       fader.classList.toggle('locked', !!dt.locked);
       fader.title = dt.locked
         ? `deck ${U} is following - the other deck leads the tempo; this fader takes over when that deck stops`
-        : `deck ${U} tempo - down speeds it up, up slows it down, over the range below; double-click to type a percentage, ${ALT_CLICK} resets`;
+        : `deck ${U} tempo - down speeds it up, up slows it down, over the range below; double-click resets`;
       document.getElementById(`mixTempoRange${U}`).textContent = dt.range === 100 ? 'wide' : `±${dt.range}`;
       // The tempo it works out to. A song deck's is its own playing tempo; a livecode deck's IS
       // the shared clock, which is what its patterns run at - so a pattern deck finally has a
@@ -37637,14 +37637,14 @@ const mixDeckCtl = (deck, ctl) => document.getElementById(
 // Real rotary knobs (drag up/down), stacked vertically like a mixer's channel strip, one column
 // per deck mirrored around the center. Each knob element carries a `value` property and fires
 // 'input', exactly like the range inputs it replaced - so the post throttle, the refresh sync,
-// typing, the alt-click reset and MIDI-learn all keep working against the same ids (mixTrimA, mixDjfB, ...).
+// dblclick-reset and MIDI-learn all keep working against the same ids (mixTrimA, mixDjfB, ...).
 const MIX_KNOB_DEFS = [
   // Hardware-desk order, top to bottom: trim, then the EQ high-first, then the filter.
-  ['trim', 'trim', 0, 2, `trim (deck-wide input gain) - drag up/down; double-click to type, ${ALT_CLICK} resets`],
-  ['eqhi', 'high', 0, 2, `high (0 is a true kill) - drag up/down; double-click to type, ${ALT_CLICK} resets`],
-  ['eqmid', 'mid', 0, 2, `mid (0 is a true kill) - drag up/down; double-click to type, ${ALT_CLICK} resets`],
-  ['eqlo', 'low', 0, 2, `low (0 is a true kill) - drag up/down; double-click to type, ${ALT_CLICK} resets`],
-  ['djf', 'filter', -1, 1, `one-knob filter: left sweeps a low-pass down, right a high-pass up; double-click to type, ${ALT_CLICK} resets`],
+  ['trim', 'trim', 0, 2, `trim (deck-wide input gain) - drag up/down; double-click resets`],
+  ['eqhi', 'high', 0, 2, `high (0 is a true kill) - drag up/down; double-click resets`],
+  ['eqmid', 'mid', 0, 2, `mid (0 is a true kill) - drag up/down; double-click resets`],
+  ['eqlo', 'low', 0, 2, `low (0 is a true kill) - drag up/down; double-click resets`],
+  ['djf', 'filter', -1, 1, `one-knob filter: left sweeps a low-pass down, right a high-pass up; double-click resets`],
   // Resonance is the filter's own control, not a function of how far the filter is swept: how
   // deep the sweep goes and how much it whistles are separate decisions, and the loudest peak
   // should not be forced on you at the end of the throw. Bottom of the range is a plain sweep.
@@ -37652,33 +37652,16 @@ const MIX_KNOB_DEFS = [
   // It rides BESIDE the filter rather than under it (the trailing flag): they are one filter,
   // and the knob column is already what sets the whole strip's height - a sixth row would take
   // that out of the editor for every DJ session, where the row has width to spare.
-  ['djres', 'res', 0, 1, `the filter's resonance - up for the whistle, off for a plain sweep; double-click to type, ${ALT_CLICK} resets`, true],
+  ['djres', 'res', 0, 1, `the filter's resonance - up for the whistle, off for a plain sweep; double-click resets`, true],
 ];
 
 /**
- * The desk's double-click: a value typed over control `el` (it has no readout of its own), as the
- * control's own number from `min` to `max`; `set(v)` sets it. Not while MIDI learn has the clicks.
+ * The desk's double-click: control `el` back to where it rests. The desk's controls reset rather
+ * than type a value (a double-click is a quick gesture mid-mix), so this stands in for the typed
+ * field the device windows open.
  */
-function mixTypeIn(el, min, max, set) {
-  const before = valueBeforeDouble(el, () => Number(el.value));
-  el.addEventListener('dblclick', () => {
-    if (mixLearnArmed) return;
-    const was = before();
-    if (was != null && was !== Number(el.value)) set(was); // the first press's jump, undone
-    typeValue(el, {
-      text: Number(el.value).toFixed(2),
-      parse: (text) => {
-        const r = unitsMod?.typedValue?.(text, { min, max }) ?? null;
-        return r && Number.isFinite(r.value) ? r.value : null;
-      },
-      commit: set,
-    });
-  });
-}
-
-/** The desk's alt-click: control `el` back to where it rests. Not while MIDI learn has the clicks. */
-function mixAltReset(el, reset) {
-  onAltClick(el, reset, () => !mixLearnArmed);
+function mixDblReset(el, reset) {
+  el.addEventListener('dblclick', reset);
 }
 
 function mixMakeKnob(id, min, max, neutral, title) {
@@ -37844,7 +37827,7 @@ const mixMeterDraw = {
 for (const deck of ['a', 'b']) {
   const faderCol = document.getElementById(deck === 'a' ? 'mixDfaderColA' : 'mixDfaderColB');
   const fader = mixMakeFader(`mixFader${deck.toUpperCase()}`,
-    `deck ${deck.toUpperCase()} channel fader (with the crossfader on top) - double-click to type, ${ALT_CLICK} resets`);
+    `deck ${deck.toUpperCase()} channel fader (with the crossfader on top) - double-click resets`);
   const flab = document.createElement('span');
   flab.textContent = 'fader';
   faderCol.append(fader, flab);
@@ -38160,7 +38143,7 @@ for (const deck of ['a', 'b']) {
   const U = deck.toUpperCase();
   const col = document.getElementById(`mixTempoCol${U}`);
   const fader = mixMakeFader(`mixTempo${U}`,
-    `deck ${U} tempo - down speeds it up, up slows it down, over the range below; double-click to type a percentage, ${ALT_CLICK} resets`,
+    `deck ${U} tempo - down speeds it up, up slows it down, over the range below; double-click resets`,
     0.5, 'mix-tempo-fader');
   const rangeBtn = document.createElement('button');
   rangeBtn.className = 'small mix-tempo-range';
@@ -38189,29 +38172,7 @@ for (const deck of ['a', 'b']) {
     }, 50);
   };
   fader.addEventListener('input', () => postFrac(tempoFracOf(fader.value)));
-  // Typed as the readout under it says it: a percentage (+ faster), within the range it is on.
-  const tempoBefore = valueBeforeDouble(fader, () => Number(fader.value));
-  fader.addEventListener('dblclick', () => {
-    if (mixLearnArmed) return;
-    const was = tempoBefore();
-    if (was != null && was !== Number(fader.value)) {
-      fader.value = was; // the first press's jump, undone
-      postFrac(tempoFracOf(was));
-    }
-    const range = deckTempoNow[deck].range;
-    typeValue(pct, {
-      text: typedStart(pct.textContent),
-      parse: (text) => {
-        const r = unitsMod?.typedValue?.(text, { unit: '%', min: -range, max: range }) ?? null;
-        return r && Number.isFinite(r.value) ? r.value / range : null;
-      },
-      commit: (frac) => {
-        fader.value = tempoValOf(frac);
-        postFrac(frac);
-      },
-    });
-  });
-  mixAltReset(fader, () => {
+  mixDblReset(fader, () => {
     fader.value = 0.5;
     postFrac(0);
   });
@@ -38426,7 +38387,7 @@ const MIX_FX_NEW = '\u0000new'; // the picker's "write a new one" row - can't co
 let mixFxNow = { chain: null, on: false, held: false, knob: 0, assign: 'ab', chains: [] };
 
 const mixFxKnob = mixMakeKnob('mixFxKnob', 0, 1, 0,
-  `the FX knob - the chain's fx1: its dry/wet, and whatever else the chain aims it at; drag up/down, double-click to type, ${ALT_CLICK} closes it`);
+  `the FX knob - the chain's fx1: its dry/wet, and whatever else the chain aims it at; drag up/down, double-click closes it`);
 document.getElementById('mixFxKnobWrap').appendChild(mixFxKnob);
 
 function mixFxPost(body, said) {
@@ -38443,11 +38404,7 @@ mixFxKnob.addEventListener('input', () => {
     mixFxPost({ knob: Number(mixFxKnob.value) });
   }, 50);
 });
-mixTypeIn(mixFxKnob, 0, 1, (v) => {
-  mixFxKnob.value = v;
-  mixFxPost({ knob: Number(mixFxKnob.value) });
-});
-mixAltReset(mixFxKnob, () => {
+mixDblReset(mixFxKnob, () => {
   mixFxKnob.value = 0; // closed: with the default dry/wet, the deck untouched
   mixFxPost({ knob: 0 });
 });
@@ -38515,9 +38472,9 @@ mixLearnAttach(mixFxKnob, 'fxknob');
 // they are not shown.
 const phonesKnobs = {
   level: mixMakeKnob('phonesLevel', 0, 1, 1,
-    `headphone level - drag up/down, double-click to type, ${ALT_CLICK} for full`),
+    `headphone level - drag up/down, double-click for full`),
   mix: mixMakeKnob('phonesMix', 0, 1, 0,
-    `headphone mix - left hears only what is cued, right only the main mix, both in between; double-click to type, ${ALT_CLICK} for cue only`),
+    `headphone mix - left hears only what is cued, right only the main mix, both in between; double-click for cue only`),
 };
 function phonesPost(body) {
   api('POST', '/api/mix/headphones', body).then(phonesRender).catch((e) => logLine(e.message ?? String(e), true));
@@ -38538,11 +38495,7 @@ for (const [key, label] of [['level', 'phones'], ['mix', 'cue / main']]) {
       phonesPost({ [key]: Number(knob.value) });
     }, 50);
   });
-  mixTypeIn(knob, 0, 1, (v) => {
-    knob.value = v;
-    phonesPost({ [key]: Number(knob.value) });
-  });
-  mixAltReset(knob, () => {
+  mixDblReset(knob, () => {
     knob.value = key === 'level' ? 1 : 0;
     phonesPost({ [key]: Number(knob.value) });
   });
@@ -38894,14 +38847,12 @@ function mixTrackRow(t, soloed, { depth = 0, group = false, carets = false } = {
     input.step = 0.01;
     input.value = t.controls[ctl] ?? MIX_NEUTRAL[ctl];
     input.className = `dj-fader mix-ctl mix-${ctl}`;
-    input.title = `${title} - double-click to type, ${ALT_CLICK} resets`;
+    input.title = `${title} - double-click resets`;
     input.addEventListener('input', () => mixPost(`${t.key}|${ctl}`, { key: t.key, name: ctl, value: Number(input.value) }));
-    const setTo = (v) => {
-      input.value = v;
-      mixPost(`${t.key}|${ctl}`, { key: t.key, name: ctl, value: Number(input.value) });
-    };
-    mixTypeIn(input, min, max, setTo);
-    mixAltReset(input, () => setTo(MIX_NEUTRAL[ctl]));
+    mixDblReset(input, () => {
+      input.value = MIX_NEUTRAL[ctl];
+      mixPost(`${t.key}|${ctl}`, { key: t.key, name: ctl, value: MIX_NEUTRAL[ctl] });
+    });
     row.appendChild(input);
   }
   return row;
@@ -39117,11 +39068,7 @@ for (const deck of ['a', 'b']) {
 }
 
 document.getElementById('crossfader').addEventListener('input', sendCrossfader);
-mixTypeIn(document.getElementById('crossfader'), -1, 1, (v) => {
-  document.getElementById('crossfader').value = v;
-  sendCrossfader();
-});
-mixAltReset(document.getElementById('crossfader'), () => {
+mixDblReset(document.getElementById('crossfader'), () => {
   document.getElementById('crossfader').value = 0; // home: the center detent, where the desk also opens
   sendCrossfader();
 });
@@ -39132,13 +39079,10 @@ for (const deck of ['a', 'b']) {
   for (const ctl of MIX_DECK_CONTROLS) {
     const el = mixDeckCtl(deck, ctl);
     el.addEventListener('input', () => mixPost(`${ctl}-${deck}`, { deck, name: ctl, value: Number(el.value) }));
-    const [lo, hi] = MIX_KNOB_DEFS.find((d) => d[0] === ctl)?.slice(2, 4) ?? [0, 1];
-    const setTo = (v) => {
-      el.value = v;
-      mixPost(`${ctl}-${deck}`, { deck, name: ctl, value: Number(el.value) });
-    };
-    mixTypeIn(el, lo, hi, setTo);
-    mixAltReset(el, () => setTo(MIX_NEUTRAL[ctl]));
+    mixDblReset(el, () => {
+      el.value = MIX_NEUTRAL[ctl];
+      mixPost(`${ctl}-${deck}`, { deck, name: ctl, value: MIX_NEUTRAL[ctl] });
+    });
   }
 }
 document.getElementById('deckBSong').addEventListener('click', () => openOrganize('b'));

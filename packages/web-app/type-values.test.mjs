@@ -132,9 +132,13 @@ test('inline knob: a number in its range, or an option by name, snapped as a dra
   assert.deepEqual(typedValue('ladder', mode), { value: 1 });
 });
 
+/** A line of the DJ desk's controls (tooltips and wiring), which still reset on double-click. */
+const isDeskLine = (line) => /mixDblReset|\$\{title\} - double-click|\b(trim|high|mid|low) \(|one-knob filter|filter's resonance|channel fader|deck \$\{U\} tempo|FX knob|headphone (level|mix)|crossfader/.test(line);
+
 test('every reset is on alt-click now, and the tooltips say so', () => {
   // A layout divider's double-click still puts its size back - that is not a value.
-  const values = SRC.split('\n').filter((line) => !/seam|resize/.test(line)).join('\n');
+  // The DJ desk keeps its double-click reset (see the next test), so its lines are left out.
+  const values = SRC.split('\n').filter((line) => !/seam|resize/.test(line) && !isDeskLine(line)).join('\n');
   assert.doesNotMatch(values, /double-click (resets|to reset|for (straight|as drawn|full|cue only|0))/);
   const html = fs.readFileSync(path.join(here, 'public', 'index.html'), 'utf8');
   assert.doesNotMatch(html, /double-click (a slot to put it back|for straight|for as drawn|a point or tab to reset)/);
@@ -191,4 +195,32 @@ test("a figure's press-to-place is put back before the field opens", () => {
   assert.deepEqual(figureRestore(was, was), [], 'nothing moved, nothing sent');
   // An answer still on its way: the pressed vertex alone is put back after it.
   assert.deepEqual(figureRestore(was, was, { band: band.band }).map((p) => p.id), [band.movesX, band.movesY].filter(Boolean));
+});
+
+// --- the DJ desk keeps double-click to reset ---------------------------------------------------
+
+test('DJ desk controls reset on double-click and never open a typing field', () => {
+  const reset = new Function(`${grab('mixDblReset')} return mixDblReset;`)();
+  const listeners = {};
+  const el = { addEventListener: (type, fn) => { listeners[type] = fn; } };
+  let resets = 0;
+  reset(el, () => { resets++; });
+  assert.deepEqual(Object.keys(listeners), ['dblclick'], 'the desk gesture is the double-click, nothing else');
+  listeners.dblclick();
+  assert.equal(resets, 1);
+
+  // Every desk wiring site goes through it, and the typing helpers the desk once had are gone.
+  assert.equal(SRC.includes('function mixTypeIn('), false);
+  assert.equal(SRC.includes('function mixAltReset('), false);
+  const desk = SRC.slice(SRC.indexOf('const MIX_KNOB_DEFS'));
+  assert.doesNotMatch(desk, /mixTypeIn|mixAltReset/);
+  for (const site of ["mixDblReset(mixFxKnob", "mixDblReset(knob", "mixDblReset(input", "mixDblReset(document.getElementById('crossfader')", "mixDblReset(el,", "mixDblReset(fader"]) {
+    assert.ok(desk.includes(site), `${site} - a desk control that no longer resets on double-click`);
+  }
+  // Their tooltips say double-click resets, not typing.
+  assert.match(desk, /\['eqhi', 'high', 0, 2, `high \(0 is a true kill\) - drag up\/down; double-click resets`\]/);
+
+  // A device window's knob still types on double-click.
+  const knob = SRC.slice(SRC.indexOf('function deviceKnob('), SRC.indexOf('function deviceNumber('));
+  assert.match(knob, /addEventListener\('dblclick', \(\) => onType\?\.\(\)\)/);
 });
