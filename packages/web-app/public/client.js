@@ -5333,11 +5333,16 @@ document.addEventListener('scroll', () => {
  * call out. A slot whose `.preset(...)` is a pattern is shown as such and not rewritten, as a
  * driven knob is not turned. The list is the preset panel's own, hung off the page like a curve
  * picker's (see deviceShapePicker).
+ *
+ * A Kit a kit() plays is the exception: its sounds are the call's, so its presets are too (see the
+ * Kit window's presets). Choosing one rewrites the kit() call's sounds, a name that matches nothing
+ * saves the sounds under it, and "none" puts them back to what their names give.
  */
 function devicePresetPicker(trackLabel, slot, panel) {
   const { ed: host, label } = deckTrackParts(trackLabel);
   const shipped = new Set(panel.presets ?? []);
   const NONE = '(none)';
+  const kitSounds = panel.id === KIT_PRESET_SCOPE && slot === 0 && !!kitCallFor(trackLabel);
   const make = (tag, cls, text) => {
     const el = document.createElement(tag);
     if (cls) el.className = cls;
@@ -5365,7 +5370,7 @@ function devicePresetPicker(trackLabel, slot, panel) {
   box.append(search, list);
   wrap.append(title, prev, name, next, btn, box);
 
-  const now = () => devicePresetNow(host.getValue(), label, slot);
+  const now = () => (kitSounds ? { name: kitPresetNow(trackLabel), driven: null } : devicePresetNow(host.getValue(), label, slot));
   // The plugin name the code calls this device by, which is what its presets are filed under.
   const scope = () => {
     const code = host.getValue();
@@ -5395,6 +5400,10 @@ function devicePresetPicker(trackLabel, slot, panel) {
    */
   const choose = (id) => {
     if (now().driven) return;
+    if (kitSounds) {
+      Promise.resolve(id == null ? restoreKitDefaults(trackLabel) : loadKitPreset(trackLabel, id)).then(showNow);
+      return;
+    }
     queueHandOp(() => api('POST', '/api/devicePreset', { trackId: trackLabel, slot, preset: id }).catch(() => {}).then(() => {
       const edit = devicePresetEdit(host.getValue(), label, slot, id);
       if (!edit) return;
@@ -5413,6 +5422,11 @@ function devicePresetPicker(trackLabel, slot, panel) {
     open: (id) => choose(id === NONE ? null : id),
     create: (id) => {
       if (DEF_ID_BAD.test(id)) return logLine(`a preset's name has to be one plain word - "${id}" isn't`, true);
+      if (kitSounds) {
+        saveKitPreset(trackLabel, id);
+        showNow();
+        return;
+      }
       choose(id);
     },
     refocus: () => {},
@@ -5455,18 +5469,21 @@ function devicePresetPicker(trackLabel, slot, panel) {
     e.stopPropagation();
   });
 
-  const { name: on, driven } = now();
-  head.syncHead();
-  if (driven) {
-    // A pattern of presets: said as written, and the list is not offered.
-    name.value = driven;
-    name.title = `driven by .preset("${driven}")`;
-    wrap.classList.add('driven');
-    btn.disabled = prev.disabled = next.disabled = true;
-  } else {
-    name.value = on ?? NONE;
-    name.title = on ? `${on}${shipped.has(on) ? ' - built in' : ''}` : 'no preset';
+  function showNow() {
+    const { name: on, driven } = now();
+    head.syncHead();
+    if (driven) {
+      // A pattern of presets: said as written, and the list is not offered.
+      name.value = driven;
+      name.title = `driven by .preset("${driven}")`;
+      wrap.classList.add('driven');
+      btn.disabled = prev.disabled = next.disabled = true;
+    } else {
+      name.value = on ?? NONE;
+      name.title = on ? `${on}${shipped.has(on) ? ' - built in' : ''}` : 'no preset';
+    }
   }
+  showNow();
   return { el: wrap };
 }
 
@@ -8690,18 +8707,26 @@ const KIT_WINDOW_FIELDS = [
   { id: 'noisetone', name: 'tone', min: 100, max: 16000, unit: 'Hz', curve: 'exp' },
 ];
 // The kit's own, over every sound at once (Kit's kitSoundsList): semitones, and a factor on the decays.
+// The decay goes down to 0.01, where every sound is as short as the Drum allows (it holds each decay
+// at its own 0.01 s floor), and its middle stays at 1x: an exponential each side of `mid`.
 const KIT_WINDOW_OPTIONS = [
   { id: 'pitch', name: 'Pitch', min: -24, max: 24, unit: 'st', curve: 'lin', def: 0 },
-  { id: 'decay', name: 'Decay', min: 0.25, max: 4, curve: 'exp', def: 1 },
+  { id: 'decay', name: 'Decay', min: 0.01, max: 4, mid: 1, curve: 'exp', def: 1 },
 ];
 
 /** Where a kit setting's knob sits for `v`, 0..1, and back. */
-const kitKnobPos = (f, v) => (f.curve === 'exp'
-  ? Math.log(v / f.min) / Math.log(f.max / f.min)
-  : (v - f.min) / (f.max - f.min));
+const kitKnobPos = (f, v) => {
+  if (f.curve !== 'exp') return (v - f.min) / (f.max - f.min);
+  if (f.mid == null) return Math.log(v / f.min) / Math.log(f.max / f.min);
+  return v < f.mid
+    ? 0.5 * (Math.log(v / f.min) / Math.log(f.mid / f.min))
+    : 0.5 + 0.5 * (Math.log(v / f.mid) / Math.log(f.max / f.mid));
+};
 const kitKnobValue = (f, pos) => {
   const p = Math.min(1, Math.max(0, pos));
-  return f.curve === 'exp' ? f.min * (f.max / f.min) ** p : f.min + p * (f.max - f.min);
+  if (f.curve !== 'exp') return f.min + p * (f.max - f.min);
+  if (f.mid == null) return f.min * (f.max / f.min) ** p;
+  return p < 0.5 ? f.min * (f.mid / f.min) ** (p * 2) : f.mid * (f.max / f.mid) ** (p * 2 - 1);
 };
 
 /** A kit setting as its readout prints it, in units a value typed in reads back. */
@@ -8799,10 +8824,12 @@ function writeKitOption(trackLabel, key, value, { final, unchangedFrom = null })
   const now = kitOptionNow(kit, key);
   if (now?.text != null) return; // a pattern is the code's, not the window's
   const calls = inlineWidgetsMod.calls;
-  const same = now == null && value != null && unchangedFrom != null && calls.formatNumber(value, 2) === calls.formatNumber(unchangedFrom, 2);
+  // Two places, or three below 0.1, where a kit's decay goes down to 0.01.
+  const places = (v) => (Math.abs(v) < 0.1 ? 3 : 2);
+  const same = now == null && value != null && unchangedFrom != null && calls.formatNumber(value, places(value)) === calls.formatNumber(unchangedFrom, places(value));
   const edit = same ? null : value == null
     ? calls.optionDrop('kit', kit.parsed, key)
-    : calls.optionEdit('kit', kit.parsed, key, calls.formatNumber(value, 2));
+    : calls.optionEdit('kit', kit.parsed, key, calls.formatNumber(value, places(value)));
   applyKitEdit(kit, edit, { final });
 }
 
@@ -8943,6 +8970,137 @@ function kitWindowParts(trackLabel, slot, sectionEl, widgetsEl) {
     }
   }
   sectionEl.appendChild(grid);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Kit window's presets.
+//
+// A kit preset is a kit's sounds under a name: each row's name and its settings, in row order,
+// and the kit-wide pitch, decay, spread and drift - not the groove. It is filed as any device's
+// preset is, a `_preset(name, "Kit", state)` definition, so the window's preset picker lists it,
+// its star puts it in the library, and it is kept with the buffer, all as for the others. The state
+// is the Kit's own format (see the web engine's getPluginState) with the sounds beside it under
+// `kit` (pattern-core's kitSoundsOf) and no params: the sounds are the kit() call's, so a
+// `.preset()` naming one loads nothing into the device. A setting written as a pattern or a
+// recorded take is kept as the code it is written as.
+//
+// Loading one rewrites the kit() call (kitSoundsEdit): row i takes sound i's name and settings and
+// keeps its own cells, and the kit-wide options are set, or taken out where the preset has none.
+// "(none)" in the picker puts the sounds back to what their names give: every row written plain
+// and those four options taken out. Each is one undo step, and heard.
+// ---------------------------------------------------------------------------------------------
+
+const KIT_PRESET_SCOPE = 'Kit';
+// The preset each track's kit was last put on from the library, which the buffer has no copy of to
+// compare with: shown as the one on while the kit still sounds as it did.
+const kitPresetLoaded = new Map();
+
+/** A kit's sounds as a preset's state, and back (null for a state that holds none). */
+function kitPresetState(kit) {
+  const json = JSON.stringify({ device: KIT_PRESET_SCOPE, version: 1, params: {}, files: {}, kit });
+  let binary = '';
+  for (const b of new TextEncoder().encode(json)) binary += String.fromCharCode(b);
+  return btoa(binary);
+}
+function kitPresetOf(state) {
+  try {
+    const s = String(state ?? '').trim();
+    let json = s;
+    if (!s.startsWith('{')) {
+      const binary = atob(s);
+      json = new TextDecoder().decode(Uint8Array.from(binary, (c) => c.charCodeAt(0)));
+    }
+    const kit = JSON.parse(json)?.kit;
+    return kit && Array.isArray(kit.sounds) ? { sounds: kit.sounds, options: kit.options ?? {} } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The name of the kit preset a track's kit() sounds as now, or null. */
+function kitPresetNow(trackLabel) {
+  const kit = kitCallFor(trackLabel);
+  if (!kit) return null;
+  const calls = inlineWidgetsMod.calls;
+  const now = calls.kitSoundsOf(kit.code, kit.call.open);
+  if (!now) return null;
+  // As far as both go: a preset with fewer sounds than the kit has rows leaves the rest as they were.
+  const sounds = (p) => {
+    if (!p) return false;
+    const n = Math.min(now.sounds.length, p.sounds.length);
+    return calls.sameKitSounds({ sounds: now.sounds.slice(0, n), options: now.options }, { sounds: p.sounds.slice(0, n), options: p.options });
+  };
+  for (const def of presetDefs.defsInBuffer(kit.code)) {
+    if (def.scope === KIT_PRESET_SCOPE && sounds(kitPresetOf(presetDefParts(kit.code, def).state))) return def.id;
+  }
+  const last = kitPresetLoaded.get(trackLabel);
+  return last && sounds(last.kit) ? last.id : null;
+}
+
+/** Gives a track's kit() the sounds `sounds` describes, as one undo step, and has it heard. */
+function writeKitSounds(trackLabel, sounds, said) {
+  const kit = kitCallFor(trackLabel);
+  if (!kit) return false;
+  const edit = inlineWidgetsMod.calls.kitSoundsEdit(kit.code, kit.call.open, sounds);
+  if (!edit) {
+    logLine(`${trackLabel}: the kit's rows are not written as an object, so its sounds can't be set here`, true);
+    return false;
+  }
+  if (kit.code.slice(edit.from, edit.to) !== edit.text) {
+    // An origin of its own, never merged with a knob's turns: the whole change is one undo step.
+    kit.ed.replaceRange(edit.text, kit.ed.posFromIndex(edit.from), kit.ed.posFromIndex(edit.to), 'kitsounds');
+    refoldAll(kit.ed);
+  }
+  logLine(said, 'ok');
+  evalEditor(kit.ed);
+  return true;
+}
+
+/** Puts a track's kit sounds back to what their names give. */
+function restoreKitDefaults(trackLabel) {
+  const kit = kitCallFor(trackLabel);
+  const now = kit && inlineWidgetsMod.calls.kitSoundsOf(kit.code, kit.call.open);
+  if (!now) return false;
+  kitPresetLoaded.delete(trackLabel);
+  return writeKitSounds(trackLabel, { sounds: now.sounds.map((s) => ({ name: s.name, settings: {} })), options: {} },
+    `${trackLabel}: kit sounds back to their defaults`);
+}
+
+/** Puts a track's kit on preset `id`: the buffer's definition, or the library's. */
+async function loadKitPreset(trackLabel, id) {
+  const { ed } = deckTrackParts(trackLabel);
+  if (!ed) return false;
+  const code = ed.getValue();
+  const def = presetDefs.findDef(code, id, KIT_PRESET_SCOPE);
+  let state = def ? presetDefParts(code, def).state : null;
+  if (!def) {
+    const src = await presetDefs.librarySource(id, KIT_PRESET_SCOPE);
+    if (!src) return false;
+    state = idLiteralValue(splitFirstArg(src.body)[1].trim()) ?? '';
+  }
+  const kit = kitPresetOf(state);
+  if (!kit) {
+    logLine(`preset "${id}" holds no kit sounds`, true);
+    return false;
+  }
+  if (def) kitPresetLoaded.delete(trackLabel);
+  else kitPresetLoaded.set(trackLabel, { id, kit });
+  return writeKitSounds(trackLabel, kit, `${trackLabel}: kit preset "${id}"`);
+}
+
+/** Saves a track's kit sounds as preset `id`, a new definition in its buffer. */
+function saveKitPreset(trackLabel, id) {
+  const kit = kitCallFor(trackLabel);
+  const now = kit && inlineWidgetsMod.calls.kitSoundsOf(kit.code, kit.call.open);
+  if (!now) {
+    logLine(`${trackLabel}: the kit's rows are not written as an object, so its sounds can't be saved`, true);
+    return false;
+  }
+  const edit = presetDefs.defsEdit(kit.code, [id], () => `${JSON.stringify(KIT_PRESET_SCOPE)}, ${JSON.stringify(kitPresetState(now))}`);
+  applyBufferEdits([edit], 'kitpreset', kit.ed);
+  refoldAll(kit.ed);
+  logLine(`${trackLabel}: kit sounds saved as preset "${id}"`, 'ok');
+  return true;
 }
 
 /**
@@ -15154,7 +15312,7 @@ function makeDefRegistry(opts) {
     }
   }
 
-  return { kind, label, section, defCall, useCall, legacyCall, libraryNote, idsIn, isIdString, isIdCall, defsInBuffer, findDef, idCalls, refCalls, runs, removalRange, defsEdit, allIds, inLibrary, materialize, create, remove, rename, duplicate, adopt, pinState, pin, unpin, withEditor };
+  return { kind, label, section, defCall, useCall, legacyCall, libraryNote, idsIn, isIdString, isIdCall, defsInBuffer, findDef, idCalls, refCalls, runs, removalRange, defsEdit, allIds, inLibrary, materialize, create, remove, rename, duplicate, adopt, librarySource, pinState, pin, unpin, withEditor };
 }
 
 

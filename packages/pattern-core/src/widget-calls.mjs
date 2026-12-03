@@ -21,6 +21,7 @@ export { KIT_SOUNDS, KIT_STEPS, KIT_FIELDS, kitNoteOf, KIT_TYPES, parseKitSound,
 export { ACID_KNOBS, ACID_DEFAULT_STEPS, acidLoop, setAcidLoop, acidKnob, throwAcidRow, newAcidSeed, parseAcidRow, acidNotes, mutateAcidRow, setAcidStep, acidToken, acidPoolFor } from './acid.mjs';
 // The euclid layout steps({ pulses, rotate }) writes its cells with, the same one .euclid() plays.
 import { euclidHits } from './mini.mjs';
+import { KIT_SOUNDS } from './kit.mjs';
 
 export const INPUT_WIDGETS = Object.freeze(['slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'sliders', 'matrix', 'kit', 'shiftreg', 'acid', 'switcher']);
 
@@ -1376,4 +1377,145 @@ export function kitRowEdit(code, open, key, field, value) {
   const entries = [...now];
   const text = entries.length ? `[${cells}, { ${entries.map(([k, v]) => `${k}: ${v}`).join(', ')} }]` : cells;
   return { from: row.valueFrom, to: row.valueTo, text };
+}
+
+/** The kit() options that shape its sounds - over every sound at once - and so travel with them. */
+export const KIT_SOUND_OPTIONS = Object.freeze(['pitch', 'decay', 'spread', 'drift']);
+
+// A setting or option as a kit's sounds hold it: a number as a number, anything else (a pattern,
+// a recorded take) as the code it is written as.
+const kitValueOf = (text) => (KIT_NUMBER.test(text) ? Number(text) : text);
+// ...and back into code: a number with up to three places, as kitRowEdit writes one.
+const kitValueText = (v) => (typeof v === 'number' ? String(Math.round(v * 1000) / 1000) : String(v));
+
+// Where option `key` is written in a call's options object, whatever its value is: `{ arg, from,
+// valueFrom, valueTo }`, offsets into `arg.text` - the entry from its key, and its value - or null.
+function optionEntry(kind, parsed, key) {
+  const o = optionsIndex(kind, parsed.args);
+  if (o < 0) return null;
+  const arg = parsed.args[o];
+  const masked = optionsMask(arg.text);
+  const m = new RegExp(`(^|[{,\\s])(${key}\\s*:\\s*)`).exec(masked);
+  if (!m) return null;
+  const from = m.index + m[1].length;
+  const valueFrom = from + m[2].length;
+  // The value runs to the next comma of the object's own, or to its closing brace.
+  let end = masked.length;
+  let depth = 0;
+  for (let i = valueFrom; i < masked.length; i++) {
+    const ch = masked[i];
+    if ('([{'.includes(ch)) depth++;
+    else if (')]}'.includes(ch)) {
+      if (depth === 0) { end = i; break; }
+      depth--;
+    } else if (ch === ',' && depth === 0) { end = i; break; }
+  }
+  let valueTo = end;
+  while (valueTo > valueFrom && /\s/.test(arg.text[valueTo - 1])) valueTo--;
+  return { arg, from, valueFrom, valueTo };
+}
+
+// The edit that sets option `key` to the code `text` whatever it is written as now, or (text null)
+// takes it out with the comma that went with it. Null when there is nothing to do.
+function optionWrite(kind, parsed, key, text) {
+  const e = optionEntry(kind, parsed, key);
+  if (text == null) {
+    if (!e) return null;
+    const masked = optionsMask(e.arg.text);
+    let from = e.from;
+    let to = e.valueTo;
+    const after = /^\s*,\s*/.exec(masked.slice(to));
+    if (after) to += after[0].length;
+    else {
+      const before = /,\s*$/.exec(masked.slice(0, from));
+      if (before) from -= before[0].length;
+    }
+    return { from: e.arg.from + from, to: e.arg.from + to, text: '' };
+  }
+  if (e) return { from: e.arg.from + e.valueFrom, to: e.arg.from + e.valueTo, text };
+  return optionEdit(kind, parsed, key, text);
+}
+
+/**
+ * What a kit() call's sounds are, as a preset holds them - `{ sounds: [{ name, settings }],
+ * options }`: each row's name and its settings (`{ field: value }`, in the order written), in row
+ * order, and the kit-wide pitch, decay, spread and drift that are written. Not the groove. A value
+ * is a number, or the code it is written as when it is anything else. `open` is the call's `(`;
+ * null when the rows are not written as an object.
+ */
+export function kitSoundsOf(code, open) {
+  const src = String(code);
+  const parsed = callArgs(src, open);
+  if (!parsed) return null;
+  const rowsArg = positionalArgs('kit', parsed.args)[0];
+  if (!rowsArg || rowsArg.text[0] !== '{') return null;
+  const sounds = matrixRows(src, rowsArg.from).slice(0, KIT_SOUNDS).map((row) => ({
+    name: row.key,
+    settings: Object.fromEntries(kitRowSettings(row).map(({ key, text }) => [key, kitValueOf(text)])),
+  }));
+  const options = {};
+  for (const key of KIT_SOUND_OPTIONS) {
+    const e = optionEntry('kit', parsed, key);
+    if (e) options[key] = kitValueOf(e.arg.text.slice(e.valueFrom, e.valueTo));
+  }
+  return { sounds, options };
+}
+
+/** Whether two kits' sounds (kitSoundsOf's) are the same: names in order, settings and options. */
+export function sameKitSounds(a, b) {
+  if (!a || !b || a.sounds.length !== b.sounds.length) return false;
+  const same = (x, y) => {
+    const kx = Object.keys(x ?? {});
+    return kx.length === Object.keys(y ?? {}).length && kx.every((k) => k in y && x[k] === y[k]);
+  };
+  return a.sounds.every((s, i) => s.name === b.sounds[i].name && same(s.settings, b.sounds[i].settings))
+    && same(a.options, b.options);
+}
+
+/**
+ * The one edit that gives a kit() call the sounds `kit` describes (kitSoundsOf's shape) - `{ from,
+ * to, text }` over `code`, spanning the call's parentheses, or null when its rows are not an
+ * object. Row i takes sound i's name and settings and keeps its own cells; rows past the last
+ * sound stay as they are, and sounds past the last row are dropped. A row written as code keeps
+ * its value and takes the name only. The kit-wide options are set where `kit.options` has them
+ * and taken out where it does not; every other option, and the groove, stay as written.
+ */
+export function kitSoundsEdit(code, open, kit) {
+  let src = String(code);
+  let parsed = callArgs(src, open);
+  if (!parsed) return null;
+  const rowsArg = positionalArgs('kit', parsed.args)[0];
+  if (!rowsArg || rowsArg.text[0] !== '{') return null;
+  const oldClose = parsed.close;
+  const apply = (e) => { if (e) src = src.slice(0, e.from) + e.text + src.slice(e.to); };
+  // The options first: they come after the rows, so the rows' offsets still hold once they are
+  // written. One at a time, measured again after each.
+  for (const key of KIT_SOUND_OPTIONS) {
+    const v = kit?.options?.[key];
+    apply(optionWrite('kit', parsed, key, v == null ? null : kitValueText(v)));
+    parsed = callArgs(src, open);
+  }
+  // An options object left empty by that goes with them.
+  const o = optionsIndex('kit', parsed.args);
+  if (o >= 0 && !parsed.args[o].text.slice(1, -1).trim()) {
+    apply({ from: parsed.args[o - 1].to, to: parsed.args[o].to, text: '' });
+    parsed = callArgs(src, open);
+  }
+  // Then the rows, last first, each value before its name.
+  const rows = matrixRows(src, rowsArg.from).slice(0, KIT_SOUNDS);
+  const sounds = kit?.sounds ?? [];
+  for (let i = Math.min(rows.length, sounds.length) - 1; i >= 0; i--) {
+    const row = rows[i];
+    const sound = sounds[i];
+    if (row.form !== 'code') {
+      const cells = src.slice(row.overrides ? row.valueFrom + 1 : row.valueFrom, row.overrides ? src.lastIndexOf(',', row.overrides.from) : row.valueTo).trim();
+      const entries = Object.entries(sound.settings ?? {});
+      const text = entries.length ? `[${cells}, { ${entries.map(([k, v]) => `${k}: ${kitValueText(v)}`).join(', ')} }]` : cells;
+      apply({ from: row.valueFrom, to: row.valueTo, text });
+    }
+    apply({ from: row.keyFrom, to: row.keyTo, text: String(sound.name) });
+  }
+  const close = callArgs(src, open)?.close;
+  if (close == null) return null;
+  return { from: open, to: oldClose + 1, text: src.slice(open, close + 1) };
 }

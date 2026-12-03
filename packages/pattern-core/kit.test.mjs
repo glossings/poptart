@@ -10,7 +10,7 @@ const {
   injectLocations, beginWidgets, takeWidgets, setWidgetValue,
   KIT_FIELDS, KIT_SOUNDS, KIT_FIRST_NOTE, kitSound, kitSoundValues, kitSoundsList, parseKitSound, kitSoundName,
   throwKitSounds, throwKitGroove, throwKitRow, kitRowsText, kitPartOf, KIT_TYPES, parseCells, matrixRows, foldable, callArgs,
-  kitRowEdit, kitRowOverrides, mini,
+  kitRowEdit, kitRowOverrides, mini, kitSoundsOf, kitSoundsEdit, sameKitSounds,
 } = core;
 
 function evalLine(code) {
@@ -231,4 +231,52 @@ test('the kit\'s pitch moves every sound and its decay scales every decay, a pat
   const c1 = sounds.stepsForCycle(1).map((s) => s.value);
   assert.equal(at(c0, 0, 'pitch') - at(c1, 0, 'pitch'), 12);
   assert.equal(at(c0, 0, 'decay'), Math.min(4, kitSound('rim').decay * 2));
+});
+
+test('a kit\'s sounds read as a preset holds them: names, settings and the kit-wide options, not the groove', () => {
+  const code = 'kit({ rim_a1: ["x . x .", { pitch: 3, decay: knob(0.1).record({ cycles: 2 }) }], boom: 8 }, { pitch: -2, width: 300, drift: "<0 0.5>" })';
+  const open = code.indexOf('(');
+  assert.deepEqual(kitSoundsOf(code, open), {
+    sounds: [{ name: 'rim_a1', settings: { pitch: 3, decay: 'knob(0.1).record({ cycles: 2 })' } }, { name: 'boom', settings: {} }],
+    options: { pitch: -2, drift: '"<0 0.5>"' },
+  });
+  assert.equal(kitSoundsOf('kit(rows)', 3), null);
+});
+
+test('restoring defaults writes every row plain and takes the kit-wide sound options out, cells and the rest kept', () => {
+  const code = 'kit({ rim_a1: ["x . x .", { pitch: 3 }], boom: [8, { decay: 0.2 }] }, { pitch: -2, decay: 0.5, width: 300, spread: 0.4, drift: "<0 0.5>", mutate: 0.1 })';
+  const open = code.indexOf('(');
+  const now = kitSoundsOf(code, open);
+  const e = kitSoundsEdit(code, open, { sounds: now.sounds.map((s) => ({ name: s.name, settings: {} })), options: {} });
+  const out = code.slice(0, e.from) + e.text + code.slice(e.to);
+  assert.equal(out, 'kit({ rim_a1: "x . x .", boom: 8 }, { width: 300, mutate: 0.1 })');
+  const bare = 'kit({ rim: ["x .", { pitch: 1 }] }, { decay: 2 }).fast(2)';
+  const e2 = kitSoundsEdit(bare, 3, { sounds: [{ name: 'rim', settings: {} }], options: {} });
+  assert.equal(bare.slice(0, e2.from) + e2.text + bare.slice(e2.to), 'kit({ rim: "x ." }).fast(2)', 'an options object left empty goes');
+});
+
+test('loading sounds: row i takes sound i\'s name and settings over its own cells; extra rows stay, extra sounds go', () => {
+  const code = 'kit({ rim_a1: "x . x .", boom: [". x", { pitch: 4 }], tick: "x x" }, { spread: 0.3, width: 200 })';
+  const open = code.indexOf('(');
+  const preset = {
+    sounds: [{ name: 'clap_zz', settings: { decay: 0.15, pitch: 'sine.range(0, 2)' } }, { name: 'thud', settings: {} }],
+    options: { pitch: 2, decay: 0.5 },
+  };
+  const e = kitSoundsEdit(code, open, preset);
+  const out = code.slice(0, e.from) + e.text + code.slice(e.to);
+  assert.equal(out, 'kit({ clap_zz: ["x . x .", { decay: 0.15, pitch: sine.range(0, 2) }], thud: ". x", tick: "x x" }, { width: 200, pitch: 2, decay: 0.5 })');
+  assert.ok(sameKitSounds(kitSoundsOf(out, open), { ...preset, sounds: [...preset.sounds, { name: 'tick', settings: {} }] }));
+  const more = { sounds: [{ name: 'a', settings: {} }, { name: 'b', settings: {} }, { name: 'c', settings: {} }, { name: 'd', settings: {} }], options: { spread: 0.1 } };
+  const e2 = kitSoundsEdit(code, open, more);
+  assert.equal(code.slice(0, e2.from) + e2.text + code.slice(e2.to), 'kit({ a: "x . x .", b: ". x", c: "x x" }, { spread: 0.1, width: 200 })');
+  const plain = 'kit({ rim: "x" })';
+  const e3 = kitSoundsEdit(plain, 3, { sounds: [{ name: 'rim', settings: {} }], options: { drift: 0.5 } });
+  assert.equal(plain.slice(0, e3.from) + e3.text + plain.slice(e3.to), 'kit({ rim: "x" }, { drift: 0.5 })');
+});
+
+test('two kits\' sounds compare by name, settings and options, whatever order the settings are written in', () => {
+  const a = { sounds: [{ name: 'rim', settings: { pitch: 1, decay: 0.2 } }], options: { spread: 0.1 } };
+  assert.ok(sameKitSounds(a, { sounds: [{ name: 'rim', settings: { decay: 0.2, pitch: 1 } }], options: { spread: 0.1 } }));
+  assert.ok(!sameKitSounds(a, { sounds: [{ name: 'rim', settings: { pitch: 1 } }], options: { spread: 0.1 } }));
+  assert.ok(!sameKitSounds(a, { sounds: [{ name: 'rim', settings: { pitch: 1, decay: 0.2 } }], options: {} }));
 });

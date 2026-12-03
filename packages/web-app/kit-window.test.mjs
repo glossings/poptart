@@ -17,7 +17,7 @@ const SRC = fs.readFileSync(path.join(here, 'public', 'client.js'), 'utf8');
 
 // A top-level function of client.js, up to the brace that closes it at the start of a line.
 function grab(name) {
-  const at = SRC.search(new RegExp(`^function ${name}\\(`, 'm'));
+  const at = SRC.search(new RegExp(`^(?:async )?function ${name}\\(`, 'm'));
   assert.ok(at >= 0, `${name} not found in client.js - this test needs updating`);
   const end = SRC.indexOf('\n}\n', at);
   return SRC.slice(at, end + 2);
@@ -190,4 +190,117 @@ test('capture writes a kit setting\'s take where the setting is: the kit\'s opti
   assert.equal(pat.lib.writeKitTake(pat.ed, { ...base, kit: { option: 'pitch' }, min: -24, max: 24, curve: 'lin', value: 1 }), null);
   assert.equal(pat.text(), 'drums: kit({ rim: "x" }, { pitch: "<0 2>" })');
   assert.equal(pat.said.length, 1);
+});
+
+// The Kit window's presets: the kit's sounds saved as a `_preset(name, "Kit", state)` definition,
+// loaded back into the kit() over its own cells, and "(none)" restoring the sounds' defaults.
+function presetRig(code, { library = {} } = {}) {
+  let text = code;
+  const evals = [];
+  const said = [];
+  const undo = [];
+  const ed = {
+    getValue: () => text,
+    posFromIndex: (i) => i,
+    operation: (fn) => fn(),
+    replaceRange: (s, from, to = from, origin) => { undo.push(origin); text = text.slice(0, from) + s + text.slice(to); },
+  };
+  // The registry's part of it, as makeDefRegistry gives it for presets: definitions found in the
+  // buffer with the plugin they belong to, a new one appended, and the library's bodies.
+  const defsInBuffer = (src) => [...src.matchAll(/_preset\(("[^"]*"), ("[^"]*"), "[^"]*"\)/g)].map((m) => {
+    const open = m.index + '_preset'.length;
+    return { id: JSON.parse(m[1]), scope: JSON.parse(m[2]), open, close: m.index + m[0].length - 1 };
+  });
+  const presetDefs = {
+    defsInBuffer,
+    findDef: (src, id, sc) => defsInBuffer(src).find((d) => d.id === id && d.scope === sc) ?? null,
+    defsEdit: (src, ids, body) => [src.length, src.length, `\n_preset(${JSON.stringify(ids[0])}, ${body(ids[0])})`],
+    librarySource: async (id) => (library[id] ? { scope: 'Kit', body: library[id] } : null),
+  };
+  const fns = ['kitCallFor', 'kitPresetState', 'kitPresetOf', 'kitPresetNow', 'writeKitSounds', 'restoreKitDefaults', 'loadKitPreset',
+    'saveKitPreset', 'applyBufferEdits', 'presetDefParts', 'splitFirstArg', 'idLiteralValue'];
+  const lib = new Function('inlineWidgetsMod', 'labelsMod', 'deckTrackParts', 'blockForTrack', 'presetDefs', 'refoldAll', 'evalEditor', 'logLine', `
+    const KIT_PRESET_SCOPE = 'Kit';
+    const kitPresetLoaded = new Map();
+    ${fns.map(grab).join('\n\n')}
+    return { ${fns.join(', ')} };
+  `)(
+    { calls: { ...calls, formatNumber } },
+    labelsMod,
+    (trackId) => ({ ed, label: trackId }),
+    (src, label) => labelsMod.splitLabeledBlocks(src).filter((b) => b.label === label).pop() ?? null,
+    presetDefs,
+    () => {},
+    () => evals.push(text),
+    (line) => said.push(line),
+  );
+  return { lib, text: () => text, set: (t) => { text = t; }, evals, said, undo };
+}
+
+const KIT_SET = 'drums: kit({\n  boom_1a: ["x . . .", { pitch: 3, decay: 0.2 }],\n  rim_fb3e: [". . x .", { click: knob(0.5).record({ cycles: 2, take: "t" }) }],\n}, { pitch: -2, width: 300, spread: 0.4, drift: "<0 0.5>", mutate: 0.1 })';
+
+test('restore defaults writes every row plain and takes the kit-wide sound options out: one edit, heard', () => {
+  const r = presetRig(KIT_SET);
+  assert.ok(r.lib.restoreKitDefaults('drums'));
+  assert.equal(r.text(), 'drums: kit({\n  boom_1a: "x . . .",\n  rim_fb3e: ". . x .",\n}, { width: 300, mutate: 0.1 })');
+  assert.deepEqual(r.undo, ['kitsounds'], 'one undo step, never merged with a knob\'s');
+  assert.equal(r.evals.length, 1);
+});
+
+test('a kit preset is saved as a Kit _preset definition holding the sounds, and loaded back over the cells', () => {
+  const r = presetRig(KIT_SET);
+  assert.equal(r.lib.kitPresetNow('drums'), null);
+  assert.ok(r.lib.saveKitPreset('drums', 'dusty'));
+  assert.match(r.text(), /\n_preset\("dusty", "Kit", "[A-Za-z0-9+/=]+"\)$/);
+  assert.equal(r.evals.length, 0, 'saving changes no sound');
+  assert.equal(r.lib.kitPresetNow('drums'), 'dusty');
+  const def = r.text().slice(r.text().lastIndexOf('\n_preset'));
+  const kit = r.lib.kitPresetOf(JSON.parse(def.match(/"([A-Za-z0-9+/=]+)"\)$/)[0].slice(0, -1)));
+  assert.deepEqual(kit, {
+    sounds: [
+      { name: 'boom_1a', settings: { pitch: 3, decay: 0.2 } },
+      { name: 'rim_fb3e', settings: { click: 'knob(0.5).record({ cycles: 2, take: "t" })' } },
+    ],
+    options: { pitch: -2, spread: 0.4, drift: '"<0 0.5>"' },
+  });
+
+  // Other sounds and a new groove, then the preset: the sounds come back, the new cells stay.
+  r.set(`drums: kit({\n  clap_9: "x x x x",\n  tick_2: ". x . x",\n  hiss: "x",\n}, { decay: 3, width: 300 })${def}`);
+  assert.equal(r.lib.kitPresetNow('drums'), null);
+  r.undo.length = 0;
+  return r.lib.loadKitPreset('drums', 'dusty').then((ok) => {
+    assert.ok(ok);
+    assert.equal(r.text(), `drums: kit({\n  boom_1a: ["x x x x", { pitch: 3, decay: 0.2 }],\n  rim_fb3e: [". x . x", { click: knob(0.5).record({ cycles: 2, take: "t" }) }],\n  hiss: "x",\n}, { width: 300, pitch: -2, spread: 0.4, drift: "<0 0.5>" })${def}`);
+    assert.deepEqual(r.undo, ['kitsounds']);
+    assert.equal(r.lib.kitPresetNow('drums'), 'dusty');
+  });
+});
+
+test('a library kit preset loads from its source, and is shown as the one on while the kit still sounds so', async () => {
+  const src = presetRig('drums: kit({ boom: "x", rim: ". x" }, { decay: 0.5 })');
+  src.lib.saveKitPreset('drums', 'lib1');
+  const body = src.text().match(/_preset\("lib1", ("Kit", "[^"]*")\)/)[1];
+  const r = presetRig('drums: kit({ thud: "x . x", snap: ". x" })', { library: { lib1: body } });
+  assert.ok(await r.lib.loadKitPreset('drums', 'lib1'));
+  assert.equal(r.text(), 'drums: kit({ boom: "x . x", rim: ". x" }, { decay: 0.5 })');
+  assert.equal(r.lib.kitPresetNow('drums'), 'lib1');
+  assert.equal(await r.lib.loadKitPreset('drums', 'missing'), false);
+});
+
+test('the kit-wide Decay knob reaches 0.01 at the bottom, 4 at the top, and 1x in the middle', () => {
+  const at = SRC.indexOf('const KIT_WINDOW_OPTIONS');
+  const end = SRC.indexOf('\n};\n', SRC.indexOf('const kitKnobValue', at)) + 4;
+  const { opts, pos, value } = new Function(`${SRC.slice(at, end)}\nreturn { opts: KIT_WINDOW_OPTIONS, pos: kitKnobPos, value: kitKnobValue };`)();
+  const decay = opts.find((f) => f.id === 'decay');
+  assert.equal(value(decay, 0), 0.01);
+  assert.ok(Math.abs(value(decay, 1) - 4) < 1e-9);
+  assert.ok(Math.abs(value(decay, 0.5) - 1) < 1e-9);
+  assert.ok(Math.abs(value(decay, 0.75) - 2) < 1e-9, 'the top half turns as it did');
+  for (const v of [0.01, 0.05, 0.25, 1, 3]) assert.ok(Math.abs(value(decay, pos(decay, v)) - v) < 1e-9);
+});
+
+test('the kit option a decay below 0.1 writes keeps three places', () => {
+  const r = rig(KIT);
+  r.lib.writeKitOption('drums', 'decay', 0.0234, { final: true });
+  assert.match(r.text(), /\{ decay: 0\.023 \}\)$/);
 });
