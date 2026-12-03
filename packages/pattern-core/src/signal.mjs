@@ -167,6 +167,9 @@ function assertPluginName(builder, pluginId) {
   }
 }
 
+/** How many octaves of its scale an acid() line's heights reach over, root to top. */
+export const ACID_OCTAVES = 2;
+
 export class Sig {
   /**
    * @param {(tSeconds: number, cps: number, cyclePos?: number) => *} sampleFn - `cyclePos` is
@@ -362,6 +365,8 @@ export class Sig {
     // were picked by. Metadata like the rest, so it rides through time transforms; .range(), .scale()
     // and a control read the heights back (see Sig#_acidHeights).
     this.acidLine = opts.acidLine ?? false;
+    // ...and how many octaves of its scale its heights reach over, 0 to 1 (see acidLine).
+    this.acidOctaves = opts.acidOctaves ?? ACID_OCTAVES;
   }
 
   _clone(overrides) {
@@ -433,6 +438,7 @@ export class Sig {
       groupOps: this.groupOps,
       stepCount: this.stepCount,
       acidLine: this.acidLine,
+      acidOctaves: this.acidOctaves,
     };
   }
 
@@ -560,7 +566,7 @@ export class Sig {
     if (names) scaleName = firstScaleName(names) ?? DEFAULT_SCALE;
     else parseScaleName(scaleName);
     // An acid() line picks its notes again, from this scale's degrees (see acidLine).
-    if (!names && this.acidLine) return acidLine(this._acidHeights(), acidScale(scaleName));
+    if (!names && this.acidLine) return acidLine(this._acidHeights(), acidScale(scaleName), this.acidOctaves);
     keys = literalWord(keys); // a "nearest" literal arrives wrapped by the editor's mini() transpile
     if (keys !== 'steps' && keys !== 'nearest') {
       warnUser(`[signal] .scale(${JSON.stringify(scaleName)}, ${JSON.stringify(keys)}) - live keys in a tuning are "steps" or "nearest". Using "steps".`);
@@ -7684,12 +7690,13 @@ export const acidSongScale = () => scaleAtOctave(globalScale() ?? 'c minor', ACI
 
 /**
  * An acid() line as notes: each bar's height, 0 to 1, picks a degree of `scaleName` from its root
- * (0) to two octaves above it (1), rounded to the nearest. The steps keep the height they were picked
+ * (0) to `octaves` octaves above it (1) - two unless said (seq()'s `{ octaves }`) - rounded to the
+ * nearest. The steps keep the height they were picked
  * by (acidHeight) beside the note (acidNote), so .range(), .scale() and a control can read the
  * heights back (see Sig#_acidHeights).
  */
-export function acidLine(heights, scaleName) {
-  const top = 2 * scaleSize(scaleName);
+export function acidLine(heights, scaleName, octaves = ACID_OCTAVES) {
+  const top = octaves * scaleSize(scaleName);
   const noteOf = (h) => degreeToMidi(Math.round(Math.min(1, Math.max(0, Number(h) || 0)) * top), scaleName);
   const base = heights.stepsForCycle;
   const stepsForCycle = base
@@ -7702,9 +7709,10 @@ export function acidLine(heights, scaleName) {
   const out = new Sig((t, cps, pos) => {
     const h = heights.sample(t, cps, pos);
     return h == null ? null : noteOf(h);
-  }, { ...heights._meta(), stepsForCycle, pitchKind: 'note', scaleName, scaleNames: null, acidLine: true });
+  }, { ...heights._meta(), stepsForCycle, pitchKind: 'note', scaleName, scaleNames: null, acidLine: true, acidOctaves: octaves });
   out.acidHeights = heights;
-  if (heights.sameEveryCycle) out.sameEveryCycle = true;
+  // Read through, since a live row's loop can change whether it is (see widgets.mjs's acid).
+  Object.defineProperty(out, 'sameEveryCycle', { get: () => !!heights.sameEveryCycle });
   if (heights.widgetLive) out.widgetLive = true;
   return out;
 }

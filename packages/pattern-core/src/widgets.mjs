@@ -17,7 +17,7 @@
 // Like macros.mjs this keeps its own store, apart from signal.mjs: the host writes it (POST
 // /api/widgets/set) and every widget signal reads it when it is sampled.
 
-import { Sig, GROUP_OWN_METHODS, mini, toSignal, selectorJoin, channelAt, soundingEnd, timeShift, warnPattern, noteLiveRead, clipsOwnerNow, withTrackGate, acidLine, acidSongScale } from './signal.mjs';
+import { Sig, GROUP_OWN_METHODS, mini, toSignal, selectorJoin, channelAt, soundingEnd, timeShift, warnPattern, noteLiveRead, clipsOwnerNow, withTrackGate, acidLine, acidSongScale, seq as joinSeq } from './signal.mjs';
 import { CURVES } from './curves.mjs';
 import { songSteps } from './arrange.mjs';
 import { notePress, forgetPresses, pressPosition, schedulingWindow } from './triggers.mjs';
@@ -28,10 +28,10 @@ import { configurePads, forgetPads, isPads, padHit, padSteps } from './pads.mjs'
 import { rowProbed } from './row-probe.mjs';
 import { KIT_SOUNDS, KIT_STEPS, kitNoteOf, newKitSeed, throwKitSounds, throwKitGroove, parseKitSound, kitSoundsList } from './kit.mjs';
 import { ACID_DEFAULT_STEPS, ACID_ACCENT_VEL, ACID_PLAIN_VEL, throwAcidRow, newAcidSeed, parseAcidRow, acidNotes, acidLoop } from './acid.mjs';
+import { SEQ_DEFAULT_STEPS, SEQ_OCTAVES, parseSeqRow, seqNotes, seqMonoNotes, seqRestRow } from './seq.mjs';
 import {
   INPUT_WIDGETS, DISPLAY_WIDGETS, AUDIO_DISPLAYS, INPUT_SIZES, DISPLAY_SIZES, WIDGET_BOXES,
-  parseCells, cellCount, restRow, middleRow, randomRow, DEFAULT_CELL_COUNT, MUTATE_OPTION, DEVIATION_OPTION,
-  PULSES_OPTION, ROTATE_OPTION,
+  parseCells, cellLoop, cellCount, restRow, middleRow, randomRow, DEFAULT_CELL_COUNT, MUTATE_OPTION, DEVIATION_OPTION,
   switcherBranch,
 } from './widget-calls.mjs';
 
@@ -44,6 +44,7 @@ const values = new Map(); // `${deck}:${at}` -> the live value (a number, a row'
 // row's cells carry the spans the highlighter lights without waiting for the next evaluation.
 const lits = new Map();
 const acidKeys = new Set(); // the keys acid() lines have had
+const seqKeys = new Set(); // ...and seq() rows
 // `${deck}:${at}` -> { [option]: Sig, block } - a row option written as a signal or a pattern, which
 // the editor asks the host for at each pass of the row (see widgetOption), and the block it is in.
 const optionSigs = new Map();
@@ -200,6 +201,8 @@ export function rowCellSpans(deck, at) {
   // an acid() line's steps are its tokens, its loop marks none of them
   if (acidKeys.has(key)) {
     if (lit >= 0) parseAcidRow(String(value ?? '')).forEach((st, i) => out.push([lit + st.from, lit + st.to, i]));
+  } else if (seqKeys.has(key)) {
+    if (lit >= 0) parseSeqRow(String(value ?? '')).forEach((st, i) => out.push([lit + st.from, lit + st.to, i]));
   } else if (typeof value === 'string') add(value, lit, 0);
   else if (value && typeof value === 'object' && !Array.isArray(value)) {
     let k = 0;
@@ -390,6 +393,7 @@ export function _input(loc, kind, ...all) {
     case 'kit': return kitWidget(where, args);
     case 'shiftreg': return shiftregWidget(where, args);
     case 'acid': return acidWidget(where, args);
+    case 'seq': return seqWidget(where, args);
     case 'switcher': return switcherWidget(where, args, opts);
     default: throw new Error(`[widgets] no input widget called ${kind}`);
   }
@@ -419,15 +423,14 @@ function splitArgs(kind, all) {
 // the nearest end of it.
 const CURVED = new Set(['slider', 'knob']);
 
-// The options a row of cells takes besides its size: how much it changes each pass, for
-// sliders() how far a value thrown again lands from the one it had, and for steps() the euclid
-// that writes its cells - its pulses and how far they turn (see widget-calls' euclidRow). The
-// editor does the changing and the writing (see inline-widgets.mjs); these are read here so a
-// wrong one is said once.
+// The options a row of cells takes besides its size: how much it changes each pass, and - for
+// sliders() - how far a value thrown again lands from the one it had. The editor does the
+// changing (see inline-widgets.mjs); these are read here so a wrong one is said once.
 const ROW_OPTIONS = {
-  steps: [MUTATE_OPTION, PULSES_OPTION, ROTATE_OPTION],
+  steps: [MUTATE_OPTION],
   matrix: [MUTATE_OPTION],
   kit: [MUTATE_OPTION, 'spread', 'drift', 'pitch', 'decay'],
+  seq: ['octaves', 'mono'],
   shiftreg: [MUTATE_OPTION],
   acid: [MUTATE_OPTION],
   sliders: [MUTATE_OPTION, DEVIATION_OPTION],
@@ -456,6 +459,10 @@ function inputOpts(kind, opts, at = null, count = null) {
     // in the list it sends: a number or a pattern, played as written.
     if (kind === 'kit' && (k === 'spread' || k === 'drift' || k === 'pitch' || k === 'decay')) {
       out[k] = raw;
+      continue;
+    }
+    if (kind === 'seq' && (k === 'octaves' || k === 'mono')) {
+      seqOption(k, raw, out);
       continue;
     }
     if (ROW_OPTIONS[kind]?.includes(k)) {
@@ -499,10 +506,26 @@ function inputOpts(kind, opts, at = null, count = null) {
   return out;
 }
 
-// The range a row option's value is kept in. A euclid's pulses and turn are any number, as
-// .euclid() takes them: negative pulses are the steps those hits leave out, a negative turn earlier.
-const EUCLID_OPTIONS = [PULSES_OPTION, ROTATE_OPTION];
-const optionRange = (key) => (EUCLID_OPTIONS.includes(key) ? [-Infinity, Infinity] : [0, key === MUTATE_OPTION ? 1 : Infinity]);
+// seq()'s own options into `out`: `octaves`, a whole number of them the heights reach over, and
+// `mono`, true to play one note at a time. Read once, as the code says them; anything else is said.
+function seqOption(key, raw, out) {
+  if (key === 'mono') {
+    const v = raw instanceof Sig ? raw.constVal : raw;
+    if (typeof v === 'boolean') out.mono = v;
+    else warnPattern(`[widgets] seq({ mono }) is true or false - got ${JSON.stringify(textOf(raw) ?? raw)}`);
+    return;
+  }
+  const v = numberOf(raw, NaN);
+  const kept = Math.min(SEQ_OCTAVES.max, Math.max(SEQ_OCTAVES.min, Math.round(v)));
+  if (!Number.isFinite(v)) warnPattern(`[widgets] seq({ octaves }) is a whole number from ${SEQ_OCTAVES.min} to ${SEQ_OCTAVES.max} - got ${JSON.stringify(textOf(raw) ?? raw)}`);
+  else {
+    if (kept !== v) warnPattern(`[widgets] seq({ octaves }) is a whole number from ${SEQ_OCTAVES.min} to ${SEQ_OCTAVES.max} - got ${v}, using ${kept}`);
+    out.octaves = kept;
+  }
+}
+
+// The range a row option's value is kept in.
+const optionRange = (key) => [0, key === MUTATE_OPTION ? 1 : Infinity];
 
 // A row option's value into `out`. A number is that number. A knob() or slider() puts its call's
 // position with it as `<key>From`, so the editor reads where the control is set now. Any other
@@ -511,7 +534,7 @@ const optionRange = (key) => (EUCLID_OPTIONS.includes(key) ? [-Infinity, Infinit
 // row's call, null outside an evaluation.
 function rowOption(kind, key, raw, out, at = null) {
   const numeric = (t) => typeof t === 'string' && /^\s*[-+]?(?:\d+\.?\d*|\.\d+)\s*$/.test(t);
-  const wants = key === MUTATE_OPTION ? 'a chance from 0 to 1' : EUCLID_OPTIONS.includes(key) ? 'a number' : 'a number from 0 up';
+  const wants = key === MUTATE_OPTION ? 'a chance from 0 to 1' : 'a number from 0 up';
   const [lo, hi] = optionRange(key);
   let sig = raw instanceof Sig ? raw : null;
   if (typeof raw === 'string' && !numeric(raw)) {
@@ -686,6 +709,7 @@ function itemCount(kind, args) {
     return typeof x === 'number' ? cellCount(x) ?? DEFAULT_CELL_COUNT : DEFAULT_CELL_COUNT;
   };
   if (kind === 'steps' || kind === 'sliders') return cellsOf(args[0]);
+  if (kind === 'seq') return args[0] === undefined ? SEQ_DEFAULT_STEPS : textOf(args[0]) !== null ? parseSeqRow(textOf(args[0])).length : cellCount(args[0]) ?? SEQ_DEFAULT_STEPS;
   if (kind === 'switcher') return args.length;
   if (kind === 'matrix' || kind === 'kit') {
     const rows = args[0];
@@ -749,17 +773,18 @@ function tokenValue(token) {
 // zeros, and the spans of the cells they light, from.
 // `probeKey`: the row's key, for a controller's playhead - while it is probed every cell is a hit,
 // rests too, each with its span, so a track's reading says where each cell plays (see row-probe.mjs).
-function cellPattern(readText, litAt, valueOf = tokenValue, { rests = false, probeKey = null } = {}) {
+function cellPattern(readText, litAt, valueOf = tokenValue, { rests = false, probeKey = null, loop = null } = {}) {
   let lastText = null;
   let lastBase = null;
   let steps = [];
   let count = 0;
   const probed = () => {
     const cells = parseCells(readText() ?? '');
+    count = cells.length;
     const litBase = litAt();
     const w = cells.length ? 1 / cells.length : 1;
     return cells.map((c, i) => {
-      const step = { start: i * w, end: (i + 1) * w, value: valueOf(c.on ? c.token : 'x') ?? 1 };
+      const step = { start: i * w, end: (i + 1) * w, value: valueOf(c.on ? c.token : 'x') ?? 1, cell: i };
       if (litBase >= 0) step.loc = [litBase + c.from, litBase + c.to];
       return step;
     });
@@ -776,18 +801,45 @@ function cellPattern(readText, litAt, valueOf = tokenValue, { rests = false, pro
       const w = cells.length ? 1 / cells.length : 1;
       steps = cells.map((c, i) => {
         const value = c.on ? valueOf(c.token) : null;
-        const step = { start: i * w, end: (i + 1) * w, value };
+        const step = { start: i * w, end: (i + 1) * w, value, cell: i };
         if (litBase >= 0) step.loc = [litBase + c.from, litBase + c.to];
         return step;
       }).filter((s) => rests || s.value != null);
     }
     return steps;
   };
-  const stepsForCycle = () => current().map((s) => ({ ...s }));
+  // The steps the row loops, `{ from, to }`, when `loop` says it has a part of it that loops - the
+  // row's own count of cells, as `loop()` gives them, kept inside the row.
+  const loopOf = () => {
+    const l = loop?.();
+    if (!l) return null;
+    const from = Math.min(l.from, count);
+    const to = Math.min(l.to, count);
+    return to > from && !(from === 0 && to === count) ? { from, to } : null;
+  };
+  // A step is 1/(the row's cells) of a cycle, loop or not; the cells of the loop play over and over,
+  // counted from cycle 0 (as acid()'s do), so a loop that does not divide the row drifts across it.
+  const stepsForCycle = (cycle = 0) => {
+    const base = current();
+    const lp = loop ? loopOf() : null;
+    if (!lp) return base.map(({ cell, ...s }) => s);
+    const span = lp.to - lp.from;
+    const g0 = Math.floor(cycle) * count;
+    const out = [];
+    for (const { cell, ...s } of base) {
+      if (cell < lp.from || cell >= lp.to) continue;
+      const at = cell - lp.from;
+      for (let k = Math.ceil((g0 - at) / span); k * span + at < g0 + count; k++) {
+        const g = k * span + at;
+        out.push({ ...s, start: (g - g0) / count, end: (g - g0 + 1) / count });
+      }
+    }
+    return out.sort((a, b) => a.start - b.start);
+  };
   const sample = (t, cps, pos) => {
     const p = pos ?? t * cps;
     const phase = p - Math.floor(p);
-    const hit = current().find((s) => s.value != null && phase >= s.start && phase < s.end);
+    const hit = stepsForCycle(Math.floor(p)).find((s) => s.value != null && phase >= s.start && phase < s.end);
     return hit ? hit.value : null;
   };
   // Its count of steps is its cells, rests and all, read as it stands - a row edited as it plays
@@ -808,7 +860,13 @@ function cellPattern(readText, litAt, valueOf = tokenValue, { rests = false, pro
     current();
     return count;
   };
-  sig.sameEveryCycle = true; // one cycle of cells, every cycle (see .advance()'s counting)
+  // One cycle of cells, every cycle (see .advance()'s counting) - unless a loop that does not divide
+  // the row goes round it.
+  Object.defineProperty(sig, 'sameEveryCycle', { get: () => {
+    current();
+    const lp = loop ? loopOf() : null;
+    return !lp || count % (lp.to - lp.from) === 0;
+  } });
   return sig;
 }
 
@@ -991,7 +1049,19 @@ function kitWidget(where, [rows]) {
   }
   const names = Object.keys(initial);
   const probeKey = where ? keyOf(currentDeck, where.at) : null;
-  const lanes = names.map((k, i) => cellPattern(() => read()[k] ?? '', () => litOfRow(k), () => kitNoteOf(i), { probeKey }));
+  // One loop for the whole kit: the first row's marks, as steps of every row (see cellLoop).
+  let loopText = null;
+  let loopNow = null;
+  const kitLoop = () => {
+    const t = read()[names[0]] ?? '';
+    if (t !== loopText) {
+      loopText = t;
+      const l = cellLoop(t);
+      loopNow = l.marked ? l : null;
+    }
+    return loopNow;
+  };
+  const lanes = names.map((k, i) => cellPattern(() => read()[k] ?? '', () => litOfRow(k), () => kitNoteOf(i), { probeKey, loop: kitLoop }));
   const stepsForCycle = (cycle) => [...lanes.flatMap((l) => l.stepsForCycle(cycle)), ...(padsSig ? padsSig.stepsForCycle(cycle) : [])]
     .sort((a, b) => a.start - b.start);
   const sample = (t, cps, pos) => {
@@ -1002,7 +1072,7 @@ function kitWidget(where, [rows]) {
     return null;
   };
   const sig = new Sig(sample, { stepsForCycle });
-  sig.sameEveryCycle = !padsSig;
+  Object.defineProperty(sig, 'sameEveryCycle', { get: () => !padsSig && lanes.every((l) => l.sameEveryCycle) });
   if (where) sig.widgetLive = true;
   // The eight sounds, as the Kit reads them: one cycle of their values, one step each - the kit's
   // pitch and decay read at the cycle's start, so a pattern on either moves the sounds cycle by cycle.
@@ -1184,49 +1254,136 @@ function acidWidget(where, [cells]) {
   }
   let lastText = null;
   let lastBase = null;
-  let steps = [];
+  // A step is a cycle over the whole row's count of steps, loop marks or not; the steps between the
+  // marks play over and over, counted from cycle 0, so a loop shorter than the row comes round
+  // inside the cycle and drifts across it.
+  let shape = { total: 1, span: 1, notes: [] };
   const current = () => {
     const t = read();
     const base = litAt();
     if (t !== lastText || base !== lastBase) {
       lastText = t;
       lastBase = base;
-      // Only the steps between the loop marks play, spread over the cycle.
       const row = parseAcidRow(t);
       const { from, to } = acidLoop(t);
-      const n = to - from || 1;
-      steps = acidNotes(row.slice(from, to)).map((nt) => {
-        const step = { start: nt.index / n, end: (nt.index + nt.length) / n, value: nt.value };
+      const notes = acidNotes(row.slice(from, to)).map((nt) => {
+        const step = { value: nt.value };
         if (nt.slide) step.slide = 1; // see Sig#slide
         // Every note says how hard it is played and how long it sounds for.
         step.vel = nt.accent ? ACID_ACCENT_VEL : ACID_PLAIN_VEL;
         step.clip = nt.gate;
         if (nt.octave) step.octave = nt.octave; // see Sig#octave
         if (base >= 0) step.loc = [base + row[nt.index + from].from, base + row[nt.index + from].to];
-        return step;
+        return { index: nt.index, length: nt.length, step };
       });
+      shape = { total: row.length || 1, span: to - from || 1, notes };
     }
-    return steps;
+    return shape;
   };
-  const stepsForCycle = () => current().map((st) => ({ ...st }));
+  return loopedLine(where, current);
+}
+
+// A row of steps that loops (acid(), seq()), as the notes it plays: `current()` is `{ total, span,
+// notes }` - the whole row's count of steps, the loop's, and each note's `{ index, length, step }`,
+// its place in the loop and its length in steps, and the step it plays. A step is a cycle over the
+// whole row's count; the loop's steps play over and over, counted from cycle 0, so a loop shorter
+// than the row comes round inside the cycle and drifts across it. Played as notes, each height a
+// degree of the song's scale (see acidLine); .range() and a control still read the heights.
+function loopedLine(where, current, octaves = undefined) {
+  const stepsForCycle = (cycle = 0) => {
+    const { total, span, notes } = current();
+    const c = Math.floor(cycle);
+    const g0 = c * total;
+    const g1 = g0 + total;
+    const out = [];
+    for (const nt of notes) {
+      // Every pass of the loop whose note sounds inside this cycle; one begun in the cycle before
+      // carries in as a tail.
+      const first = Math.floor((g0 - nt.length - nt.index) / span);
+      const last = Math.floor((g1 - 1 - nt.index) / span);
+      for (let k = first; k <= last; k++) {
+        const s = k * span + nt.index;
+        const e = s + nt.length;
+        if (e <= g0 || s >= g1) continue;
+        out.push(s >= g0
+          ? { ...nt.step, start: (s - g0) / total, end: (e - g0) / total }
+          : { ...nt.step, start: 0, end: (e - g0) / total, cont: true });
+      }
+    }
+    return out.sort((a, b) => a.start - b.start);
+  };
   const sample = (t, cps, pos) => {
     const p = pos ?? t * cps;
     const phase = p - Math.floor(p);
-    const hit = current().find((st) => phase >= st.start && phase < st.end);
+    const hit = stepsForCycle(Math.floor(p)).find((st) => phase >= st.start && phase < st.end);
     return hit ? hit.value : null;
   };
-  // Its count of steps is the steps between its loop marks (see Sig#pace).
-  const loopLength = () => {
-    const { from, to } = acidLoop(read());
-    return to - from || 1;
-  };
-  const stepCount = where ? new Sig(loopLength) : loopLength();
+  // Its count of steps is the whole row's, loop marks or not (see Sig#pace).
+  const rowLength = () => current().total;
+  const stepCount = where ? new Sig(rowLength) : rowLength();
   const sig = new Sig(sample, { stepsForCycle, stepCount });
-  sig.sameEveryCycle = true;
+  // The same every cycle when the loop goes into the row a whole number of times.
+  Object.defineProperty(sig, 'sameEveryCycle', { get: () => { const { total, span } = current(); return total % span === 0; } });
   if (where) sig.widgetLive = true;
-  // It plays notes: each height a degree of the song's scale (see acidLine). .range() and a control
-  // still read the heights.
-  return acidLine(sig, acidSongScale());
+  return acidLine(sig, acidSongScale(), octaves);
+}
+
+// A fixed row of steps (see seq.mjs): each off, or a hit with a height and a length in steps, held
+// or struck again on every step of it - played as notes, each height a degree of the song's scale
+// as acid()'s are, over `{ octaves }` of it (two unless said). Written as a count (or nothing), the
+// row is that many steps off. `{ mono: true }` plays one note at a time: each cuts off the last.
+function seqWidget(where, [cells], plainOpts = {}) {
+  const opts = where ? where.opts ?? {} : plainOpts;
+  const octaves = opts.octaves ?? SEQ_OCTAVES.default;
+  const text = cells === undefined ? seqRestRow(SEQ_DEFAULT_STEPS) : rowOf('seq', cells, seqRestRow, 'seq("0 . 0.4:3 . 0.7*2") or seq(16)');
+  let read = () => text;
+  let litAt = () => -1;
+  if (where) {
+    const key = seed(where.at, text, where.lit);
+    seqKeys.add(key);
+    register({ input: true, kind: 'seq', at: where.at, value: text, opts: where.opts ?? {} });
+    read = () => values.get(key) ?? text;
+    litAt = () => litOf(key);
+  }
+  let lastText = null;
+  let lastBase = null;
+  let shape = { total: 1, span: 1, notes: [] };
+  const current = () => {
+    const t = read();
+    const base = litAt();
+    if (t !== lastText || base !== lastBase) {
+      lastText = t;
+      lastBase = base;
+      const row = parseSeqRow(t);
+      const { from, to } = acidLoop(t);
+      // Every note carries the span of the token it is written as, a struck-again one too.
+      const played = seqNotes(row.slice(from, to));
+      const notes = (opts.mono ? seqMonoNotes(played, to - from) : played).map((nt) => {
+        const step = { value: nt.value };
+        if (base >= 0) step.loc = [base + row[nt.at + from].from, base + row[nt.at + from].to];
+        return { index: nt.index, length: nt.length, step };
+      });
+      shape = { total: row.length || 1, span: to - from || 1, notes };
+    }
+    return shape;
+  };
+  return loopedLine(where, current, octaves);
+}
+
+/**
+ * `seq("0 . 0.4:3 . 0.7*2")` or `seq(16)` - a step sequencer drawn in the code: each step off, or a
+ * note held or struck again over a length of steps, in the song's scale. Called with patterns,
+ * `seq(a, b)` is the join that splits each cycle between them (see signal.mjs's seq).
+ */
+export function seq(...all) {
+  // The same reading as the editor's (see widget-calls' isSeqWidgetCall): nothing, a count, or one
+  // row of steps, with options or not.
+  const { args, opts } = splitArgs('seq', all);
+  const widget = args.length === 0 || (args.length === 1 && (typeof args[0] === 'number' || typeof args[0] === 'string'));
+  if (!widget) return joinSeq(...all);
+  const plain = {};
+  for (const [k, v] of Object.entries(opts ?? {})) if (k === 'octaves' || k === 'mono') seqOption(k, v, plain);
+  return seqWidget(null, args, plain);
 }
 
 /** `acid("0 0! . 0.25 0~ 0.5'")` or `acid()` - an acid line drawn in the code: notes in the song's scale, with accents, long gates, slides and octaves. */

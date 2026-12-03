@@ -245,6 +245,10 @@ export function isPatternPosition(before, after, text = '') {
     }
     if (first[1] === 'slices') return 'divisions';
     if (NAME_ARG_CALLS.has(first[1])) return false;
+    // seq() with one string and nothing after it but its options is the step sequencer, whose row is
+    // the control's own data as steps()'s is; seq("a", "b") is the join, its strings patterns (see
+    // widget-calls' isSeqWidgetCall).
+    if (first[1] === 'seq' && /^\s*(?:\)|,\s*\{)/.test(after)) return false;
     // .wet(target, value) names a device first - the comma after the literal is what says this is
     // the two-argument form. A lone .wet("<1 0>") stays the value pattern it is.
     if (first[1] === 'wet' && /^\s*,/.test(after)) return false;

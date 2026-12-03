@@ -280,3 +280,74 @@ test('two kits\' sounds compare by name, settings and options, whatever order th
   assert.ok(!sameKitSounds(a, { sounds: [{ name: 'rim', settings: { pitch: 1 } }], options: { spread: 0.1 } }));
   assert.ok(!sameKitSounds(a, { sounds: [{ name: 'rim', settings: { pitch: 1, decay: 0.2 } }], options: {} }));
 });
+
+// ------------------------------------------------------------------------------------- the loop
+
+const { cellLoop, setCellLoop, toggleCell, mutateRow, randomRow, coarserRow, finerRow, acidLoop, setAcidLoop } = core;
+const { densityRow } = await import('./src/widget-calls.mjs');
+const rr = (x) => Math.round(x * 1e6) / 1e6;
+const hits = (sig, cycle) => sig.stepsForCycle(cycle).map((s) => [rr(s.start), s.value]);
+
+test('a row\'s cells ignore | and its loop is read as acid() reads it', () => {
+  assert.deepEqual(parseCells('x . | . x | . .').map((c) => c.token), ['x', '.', '.', 'x', '.', '.']);
+  assert.deepEqual(parseCells('x.|.x|..').map((c) => c.token), ['x', '.', '.', 'x', '.', '.']);
+  assert.deepEqual(cellLoop('x . | . x | . .'), { from: 2, to: 4, n: 6, marked: true });
+  assert.deepEqual(cellLoop('x . . x'), { from: 0, to: 4, n: 4, marked: false });
+  assert.deepEqual(cellLoop('x . | . x'), { from: 2, to: 4, n: 4, marked: true }, 'a lone mark loops to the end');
+  for (const t of ['x . | . x | . .', 'x . x . | . .']) assert.deepEqual(cellLoop(t).from, acidLoop(t).from);
+});
+
+test('setCellLoop writes the marks as acid does, and keeps the row\'s own spacing and form', () => {
+  assert.equal(setCellLoop('x . x . x .', 2, 4), setAcidLoop('x . x . x .', 2, 4));
+  assert.equal(setCellLoop('x . x . x .', 2, 4), 'x . | x . | x .');
+  assert.equal(setCellLoop('x . x . x .', 2, 6), 'x . | x . x . |');
+  assert.equal(setCellLoop('x . | x . | x .', 0, 6), 'x . x . x .', 'the whole row is no loop');
+  assert.equal(setCellLoop('x . | x . | x .', 0, 2), '| x . | x . x .');
+  assert.equal(setCellLoop('x.x.x.', 2, 4), 'x.|x.|x.');
+  assert.equal(setCellLoop('x.|x.|x.', 1, 3), 'x|.x|.x.');
+  assert.equal(setCellLoop('x  .  x', 1, 2), 'x  | .  | x', 'the columns stay');
+});
+
+test('a kit with marks loops them: steps stay 1/(row cells) of a cycle, the loop repeating from cycle 0', () => {
+  const { sig } = evalLine('kit({ boom: "x . | x . | . .", rim: "x . x ." })');
+  // The first row's marks, steps 2 to 4, are every row's: a row of 6 plays its two steps over and over
+  // (0, 2 and 4 are the loop's x), a row of 4 the same two over its own 4 steps.
+  assert.deepEqual(hits(sig, 0), [[0, 36], [0, 48], [rr(2 / 6), 36], [0.5, 48], [rr(4 / 6), 36]]);
+});
+
+test('a loop that does not divide the row drifts across the bar, as acid does', () => {
+  const { sig } = evalLine('kit({ boom: "x . . | x . . | . . ." })');
+  assert.deepEqual(hits(sig, 0).map(([t]) => t), [0, 3 / 9, 6 / 9].map(rr));
+  assert.deepEqual(hits(sig, 5).map(([t]) => t), [0, 3 / 9, 6 / 9].map(rr), 'a loop of 3 goes into 9 whole: the same every cycle');
+  const { sig: odd } = evalLine('kit({ boom: "x . | x . . | . ." })');
+  const starts = (c) => odd.stepsForCycle(c).map((s) => rr(s.start * 7));
+  assert.deepEqual(starts(0), [0, 3, 6]);
+  assert.deepEqual(starts(1), [2, 5], 'the next cycle picks the loop up where the count left it');
+  assert.deepEqual(starts(2), [1, 4]);
+});
+
+test('with no marks the kit is as it was', () => {
+  const { sig } = evalLine('kit({ boom: "x . . x", rim: ". x" })');
+  assert.deepEqual(hits(sig, 3), [[0, 36], [0.5, 48], [0.75, 36]]);
+});
+
+test('every edit that rewrites a row keeps its marks', () => {
+  const row = 'x . | x . x . | x . x .';
+  const marks = (t) => [cellLoop(t).from, cellLoop(t).to, cellLoop(t).n];
+  assert.deepEqual(marks(toggleCell(row, 3)), [2, 6, 10]);
+  assert.equal(toggleCell(row, 3), 'x . | x x x . | x . x .');
+  assert.deepEqual(marks(densityRow(row, 0.3)), [2, 6, 10]);
+  assert.deepEqual(marks(densityRow(row, 1.7)), [2, 6, 10]);
+  assert.deepEqual(marks(mutateRow(row, 1).text), [2, 6, 10]);
+  assert.deepEqual(marks(randomRow(row)), [2, 6, 10]);
+  assert.deepEqual(marks(coarserRow(row)), [1, 3, 5]);
+  assert.deepEqual(marks(finerRow(row)), [4, 12, 20]);
+  const compact = 'x.|x.x.|x.x.';
+  assert.deepEqual(marks(randomRow(compact)), [2, 6, 10]);
+  assert.deepEqual(marks(toggleCell(compact, 1)), [2, 6, 10]);
+  const code = 'kit({ rim: "x . | x . | x .", boom: 8 })';
+  const e = kitRowEdit(code, code.indexOf('{'), 'rim', 'pitch', 3);
+  assert.equal(code.slice(0, e.from) + e.text + code.slice(e.to), 'kit({ rim: ["x . | x . | x .", { pitch: 3 }], boom: 8 })');
+  const rows = matrixRows('{ rim: ["x . | x . | x .", { pitch: 3 }] }', 0);
+  assert.equal(rows[0].text, 'x . | x . | x .');
+});

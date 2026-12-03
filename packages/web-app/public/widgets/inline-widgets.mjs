@@ -35,6 +35,7 @@
 import * as M from './widget-math.mjs';
 import { editOutsideHistory } from './history-rebase.mjs';
 import { openTypeField } from './type-field.mjs';
+import { createScalePicker, scaleOfText, modeOfLabel, toggledDegrees, SCALE_ROOTS, SCALE_PATTERNED } from './scale-picker.mjs';
 
 const INLINE_KINDS = new Set(['slider', 'knob', 'toggle', 'button', 'meter']);
 const HARDWARE = new Set(['slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'matrix', 'sliders', 'switcher']); // what a MIDI controller moves
@@ -163,7 +164,8 @@ function loadCss() {
  * `trackOfAt(index)` is the label of the track whose block holds that document index, or null:
  * what a control bound to a controller is lit in (see bindingColors). `evaluate()` runs the
  * buffer again, keeping its play state: what a click on a switcher()'s pattern does once the call
- * says it.
+ * says it. `songScale()` is the song's key as setscale() set it, or null: the scale seq() picks
+ * from when its call names none.
  */
 export function createInlineWidgets({
   cm,
@@ -181,6 +183,7 @@ export function createInlineWidgets({
   say = null,
   onPadsKeys = null,
   evaluate = null,
+  songScale = () => null,
   openDevice = null,
   typedValue = null,
   doc = typeof document !== 'undefined' ? document : null,
@@ -208,6 +211,10 @@ export function createInlineWidgets({
   // The seed and knobs each acid() line was thrown by, by the line's text: a fold is built again
   // whenever the buffer is evaluated, and its knobs have to keep moving the line they made.
   const acidSeeds = new Map(); // text -> { seed, knobs }
+  // The pulses each seq() row's euclid wrote it with, and how far its loop has been turned since
+  // anything else wrote it, by the row's text, for the same reason.
+  const seqEuclids = new Map(); // text -> pulses
+  const seqTurns = new Map(); // text -> steps turned, 0 to the loop's length less one
   // The kit() sounds held through a throw, by name: a fold is built again on every evaluation.
   const kitHeld = new Set();
 
@@ -860,11 +867,7 @@ export function createInlineWidgets({
     const text = calls.formatNumber(v, decimals);
     if (Number(text) === s.value && at0(w)) return;
     w.value = Number(text);
-    // One operation, so a euclid row this knob turns is written in the same undo step (see euclidTick).
-    cm.operation(() => {
-      writeArgs(w, [[0, text]]);
-      if (euclidReaders(w)) for (const f of folds) euclidTick(f);
-    });
+    writeArgs(w, [[0, text]]);
     push(w, w.value);
     w.dirty = true;
   }
@@ -925,6 +928,143 @@ export function createInlineWidgets({
         release(w);
       },
       flip() {},
+    };
+  }
+
+  // The loop ruler of a row of steps that loops (acid(), seq()), as the piano roll's loop bar: the
+  // loop drawn as one bar, dragged by its body to move it and by either end to stretch it; a drag
+  // off it draws a new one. Only the hand's sideways place counts once it has started, so it can
+  // wander off the row. `read()` is the row's text and `write(next)` writes it; the caller makes
+  // the ruler's cells (`els`, one a step), and `show(text)` puts the bar over the loop the text
+  // says, giving that back.
+  function loopRuler(ruler, read, write, loopOf = calls.acidLoop, setLoop = calls.setAcidLoop) {
+    const bar = el('span', 'iw-acid-loopbar');
+    ruler.append(bar);
+    const EDGE_PX = 6;
+    const lr = { bar, els: [], at: null };
+    // The loop's bar, from its first step's left edge to its last step's right; none when the
+    // whole row loops. Placed again every frame it is drawn, since it is measured from the steps
+    // and they have no place until the widget is on the page.
+    lr.place = () => {
+      bar.hidden = !lr.at;
+      if (!lr.at) return;
+      const first = lr.els[lr.at.from];
+      const last = lr.els[lr.at.to - 1];
+      const left = `${first.offsetLeft}px`;
+      const width = `${last.offsetLeft + last.offsetWidth - first.offsetLeft}px`;
+      if (bar.style.left !== left) bar.style.left = left;
+      if (bar.style.width !== width) bar.style.width = width;
+    };
+    lr.show = (text) => {
+      const loop = loopOf(text);
+      lr.at = (loop.from === 0 && loop.to === lr.els.length) || !lr.els.length ? null : loop;
+      lr.place();
+      return loop;
+    };
+    // The step under x: past either end, the end step; in a beat gap, the nearer side.
+    const stepAt = (x) => {
+      let best = 0;
+      let bestD = Infinity;
+      lr.els.forEach((c, i) => {
+        const r = c.getBoundingClientRect();
+        const d = x < r.left ? r.left - x : x > r.right ? x - r.right : 0;
+        if (d < bestD) { bestD = d; best = i; }
+      });
+      return best;
+    };
+    // What a press at x takes hold of: an end of the loop, its body, or nothing (a new loop).
+    const holdAt = (x) => {
+      const loop = loopOf(read());
+      const n = lr.els.length;
+      if (!n || (loop.from === 0 && loop.to === n)) return 'new';
+      const left = lr.els[loop.from].getBoundingClientRect().left;
+      const right = lr.els[loop.to - 1].getBoundingClientRect().right;
+      if (Math.abs(x - left) <= EDGE_PX) return 'from';
+      if (Math.abs(x - right) <= EDGE_PX) return 'to';
+      return x > left && x < right ? 'move' : 'new';
+    };
+    let grip = null;
+    const loopTo = (e) => {
+      if (!grip) return;
+      const n = lr.els.length;
+      const i = stepAt(e.clientX);
+      let from;
+      let to;
+      if (grip.kind === 'new') [from, to] = [Math.min(grip.anchor, i), Math.max(grip.anchor, i) + 1];
+      else if (grip.kind === 'from') [from, to] = [Math.min(i, grip.to - 1), grip.to];
+      else if (grip.kind === 'to') [from, to] = [grip.from, Math.max(i + 1, grip.from + 1)];
+      else {
+        const len = grip.to - grip.from;
+        from = Math.max(0, Math.min(n - len, grip.from + i - grip.at));
+        to = from + len;
+      }
+      write(setLoop(read(), from, to));
+    };
+    onDrag(ruler, {
+      down: (e) => {
+        if (!lr.els.length) return false;
+        const loop = loopOf(read());
+        const kind = holdAt(e.clientX);
+        grip = { kind, anchor: stepAt(e.clientX), at: stepAt(e.clientX), from: loop.from, to: loop.to };
+        ruler.classList.add('dragging');
+        if (kind === 'new') loopTo(e);
+        return true;
+      },
+      move: loopTo,
+      up: () => {
+        grip = null;
+        ruler.classList.remove('dragging');
+      },
+    });
+    // The pointer says what a press would take hold of.
+    ruler.addEventListener('pointermove', (e) => {
+      if (grip) return;
+      const kind = holdAt(e.clientX);
+      ruler.style.cursor = kind === 'move' ? 'grab' : kind === 'new' ? 'crosshair' : 'ew-resize';
+    });
+    return lr;
+  }
+
+  // A slider in the head of acid() or seq(): the value where the hand is across the box, from a
+  // press anywhere in it and on through a drag. `spec` is `{ key, min, max, step }`, read at each
+  // press; `hold()` is what a press keeps for its drag, and `set(v, held, raw)` what a value does
+  // (`raw` the value where the hand is, before it is rounded to a step). The
+  // drag is measured against the box as it was pressed: the box can change size under the hand
+  // (more steps, a wider widget). `show(v)` draws a value.
+  function headSlider(head, spec, { hold, set }) {
+    const box = el('span', 'pr-box-slider iw-acid-box');
+    const fill = el('span', 'pr-box-fill');
+    const val = el('span', 'pr-box-val');
+    box.append(fill, val);
+    head.append(box);
+    let held = null;
+    const setAt = (e) => {
+      const r = held.rect;
+      const t = Math.min(1, Math.max(0, (e.clientX - r.left) / Math.max(1, r.width)));
+      const v = spec.min + t * (spec.max - spec.min);
+      set(spec.step ? Math.round(v) : v, held.data, v);
+    };
+    onDrag(box, {
+      down: (e) => {
+        held = { rect: box.getBoundingClientRect(), data: hold() };
+        box.classList.add('dragging');
+        setAt(e);
+        return true;
+      },
+      move: (e) => { if (held) setAt(e); },
+      up: () => {
+        held = null;
+        box.classList.remove('dragging');
+      },
+    });
+    return {
+      box,
+      show(v, width = String(spec.max).length) {
+        const span = spec.max - spec.min;
+        fill.style.width = `${span > 0 ? ((v - spec.min) / span) * 100 : 0}%`;
+        // Fixed width, so the box holds still while it is dragged.
+        val.textContent = `${spec.key} ${spec.step ? String(v).padStart(width, ' ') : v.toFixed(2)}`;
+      },
     };
   }
 
@@ -1235,16 +1375,12 @@ export function createInlineWidgets({
       let cells = [];
       let paint = null;
       const row = () => rowOfCall(w, calls.restRow);
-      // A euclid row (`{ pulses }`): a hit the hand adds is its own mark, kept when the knobs
-      // write the row again (see euclidTick).
-      const euclid = () => rowOptionOf(w, calls.PULSES_OPTION) !== null;
       const setCell = (i, on) => {
         const r = row();
         const parsed = calls.parseCells(r.text);
         if (!parsed[i] || parsed[i].on === on) return;
-        const next = calls.toggleCell(r.text, i, euclid() ? calls.EUCLID_ADDED : null);
+        const next = calls.toggleCell(r.text, i);
         r.write(next);
-        euclidNote(w, next);
         push(w, next);
         w.dirty = true;
       };
@@ -1253,7 +1389,6 @@ export function createInlineWidgets({
         const r = row();
         const next = calls.randomRow(r.text);
         r.write(next);
-        euclidNote(w, next);
         push(w, next);
         w.dirty = true;
       };
@@ -1263,32 +1398,36 @@ export function createInlineWidgets({
         const next = change(r.text);
         if (next === r.text) return;
         asOneStep(() => r.write(next));
-        euclidNote(w, next);
         push(w, next);
         w.dirty = true;
       };
       w.coarser = () => resolve(calls.coarserRow);
       w.finer = () => resolve(calls.finerRow);
       w.canCoarsen = () => calls.parseCells(row().text).length > 1;
+      // The density slider on the editor menu: the row thinned or filled from how it stood when the
+      // slider was first moved (see densityRow), written as the hand moves it.
+      w.densityStart = () => {
+        const from = row().text;
+        cm.changeGeneration(true);
+        return {
+          set(amount) {
+            const r = row();
+            const next = calls.densityRow(from, amount);
+            if (next === r.text) return;
+            r.write(next);
+            push(w, next);
+            w.dirty = true;
+          },
+          done() { cm.changeGeneration(true); },
+        };
+      };
       // One pass of `mutate` (see mutateTick): written outside the undo history, heard as a click is.
-      // In a euclid row the hits it adds are the euclid's own, which the next turn of a knob writes over.
       w.mutate = (p) => {
         const r = row();
-        const { text: next, edits } = calls.mutateRow(r.text, p, Math.random, euclid() ? calls.EUCLID_HIT : null);
+        const { text: next, edits } = calls.mutateRow(r.text, p);
         if (!edits.length || !writeQuietly(rowEdits(w, r, next, edits), r.abs < 0 ? w : null)) return;
-        euclidNote(w, next);
         push(w, next);
         w.dirty = true;
-      };
-      // The knobs moved (see euclidTick): the row written again by its euclid, the hand's own hits kept.
-      w.regenerate = (pulses, rotate, quiet) => {
-        const r = row();
-        const { text: next, edits } = calls.euclidRow(r.text, pulses, rotate);
-        if (!edits.length) return r.text;
-        if (quiet ? !writeQuietly(rowEdits(w, r, next, edits), r.abs < 0 ? w : null) : !r.write(next)) return r.text;
-        push(w, next);
-        w.dirty = true;
-        return next;
       };
       // A pad on a controller: a click on its cell (see hardware below).
       w.hw = {
@@ -1577,6 +1716,41 @@ export function createInlineWidgets({
       w.coarser = () => resolve(calls.coarserRow);
       w.finer = () => resolve(calls.finerRow);
       w.canCoarsen = () => rowsNow().some((r) => calls.parseCells(r.text).length > 1);
+      // The density slider on the editor menu, for every row or for the one at `index`: each row
+      // thinned or filled from how it stood when the slider was first moved (see densityRow), in
+      // one edit and one value to the host, as randomize.
+      w.densityStart = (index = null) => {
+        const all = rowsNow();
+        const picked = index == null ? all : all.slice(index, index + 1);
+        const from = Object.fromEntries(picked.map((r) => [r.key, r.text]));
+        cm.changeGeneration(true);
+        return {
+          set(amount) {
+            const value = {};
+            cm.operation(() => {
+              for (const row of [...rowsNow()].reverse()) { // back to front, so the earlier spans stay put
+                if (!(row.key in from)) continue;
+                const next = calls.densityRow(from[row.key], amount);
+                if (next === row.text) continue;
+                value[row.key] = next;
+                replaceIdx(row.abs + row.from, row.abs + row.to, row.form === 'text' ? next : quoteRow(next));
+              }
+            });
+            if (!Object.keys(value).length) return;
+            push(w, value);
+            w.dirty = true;
+          },
+          done() { cm.changeGeneration(true); },
+        };
+      };
+      // The row drawn at an element of the grid, by its place, or null.
+      w.rowAt = (target) => {
+        const line = target?.closest?.('.iw-mrow');
+        if (!line || !grid.contains(line)) return null;
+        const i = [...grid.querySelectorAll('.iw-mrow')].indexOf(line);
+        const r = rowsNow()[i];
+        return r ? { index: i, key: r.key } : null;
+      };
       // One pass of `mutate` over every row, in one edit and one value to the host, as randomize.
       w.mutate = (p) => {
         const value = {};
@@ -1790,12 +1964,68 @@ export function createInlineWidgets({
       });
       // The rows' names, as the matrix draws them, made the sounds' own: the type alone, a click
       // that plays it and a shift-click that holds it. Done again whenever the matrix redraws them.
+      // One loop ruler above the rows, over every row: the first row's marks say the loop, and a
+      // drag writes them into every row at the same steps (see pattern-core's setCellLoop).
+      const rulerLine = el('span', 'iw-mrow iw-kit-rulerline');
+      const rulerLabel = el('span', 'iw-mlabel');
+      rulerLabel.textContent = 'loop';
+      const ruler = el('span', 'iw-acid-ruler iw-kit-ruler');
+      rulerLine.append(rulerLabel, ruler);
+      root.insertBefore(rulerLine, root.querySelector('.iw-matrix'));
+      const writeLoop = (next) => {
+        const loop = calls.cellLoop(next);
+        const value = {};
+        asOneStep(() => cm.operation(() => {
+          for (const row of [...rowsNow()].reverse()) { // back to front, so the earlier spans stay put
+            const text = loop.marked ? calls.setCellLoop(row.text, loop.from, loop.to) : calls.setCellLoop(row.text, 0, 0);
+            if (text === row.text) continue;
+            value[row.key] = text;
+            replaceIdx(row.abs + row.from, row.abs + row.to, row.form === 'text' ? text : quoteRow(text));
+          }
+        }));
+        if (!Object.keys(value).length) return;
+        push(w, value);
+        w.dirty = true;
+      };
+      rulerLine.addEventListener('pointerdown', () => { lastPress = null; });
+      const lr = loopRuler(ruler, () => rowsNow()[0]?.text ?? '', writeLoop, calls.cellLoop, calls.setCellLoop);
+      ruler.prepend(lr.bar);
+      const tick = w.tick;
+      w.tick = (pos, running) => {
+        lr.place();
+        tick(pos, running);
+      };
       const render = w.render;
       w.render = () => {
         adoptKit(w);
         render();
-        const names = rowsNow().map((r) => r.key);
-        root.querySelectorAll('.iw-mlabel').forEach((label, i) => {
+        const rows = rowsNow();
+        const names = rows.map((r) => r.key);
+        // The ruler's steps are the first row's; its label as wide as the names'.
+        const first = calls.parseCells(rows[0]?.text ?? '');
+        rulerLine.hidden = !rows.length;
+        const nameEl = root.querySelector('.iw-matrix .iw-mlabel');
+        if (nameEl) rulerLabel.style.width = nameEl.style.width;
+        if (first.length !== lr.els.length) {
+          ruler.replaceChildren(lr.bar);
+          lr.els = first.map((_, i) => {
+            const c = el('span', 'iw-cell');
+            if (M.beatStart(i, first.length)) c.classList.add('beat');
+            ruler.append(c);
+            return c;
+          });
+        }
+        const loop = lr.show(rows[0]?.text ?? '');
+        lr.els.forEach((c, i) => { c.title = `step ${i + 1}${loop.marked && i >= loop.from && i < loop.to ? ': loops' : ''}`; });
+        // Steps outside the loop are drawn faint, every row by its own count of steps.
+        root.querySelectorAll('.iw-matrix .iw-mrow').forEach((line, ri) => {
+          const n = calls.parseCells(rows[ri]?.text ?? '').length;
+          const from = Math.min(loop.from, n);
+          const to = Math.min(loop.to, n);
+          const looped = loop.marked && to > from && !(from === 0 && to === n);
+          line.querySelectorAll('.iw-cell').forEach((c, ci) => c.classList.toggle('out', looped && (ci < from || ci >= to)));
+        });
+        root.querySelectorAll('.iw-matrix .iw-mlabel').forEach((label, i) => {
           const name = names[i];
           if (name == null) return;
           label.classList.toggle('held', kitHeld.has(name));
@@ -1864,7 +2094,6 @@ export function createInlineWidgets({
         grid.append(line);
       }
       root.append(head, grid);
-      let rulerEls = [];
       let noteEls = [];
       let accentEls = [];
       let gateEls = [];
@@ -1908,88 +2137,7 @@ export function createInlineWidgets({
         const n = calls.parseAcidRow(text).length || calls.ACID_DEFAULT_STEPS;
         write(keepLoop(text, calls.throwAcidRow(n, knobs, seed)), { seed, knobs });
       };
-      // The ruler, as the piano roll's loop bar: the loop drawn as one bar, dragged by its body to
-      // move it and by either end to stretch it; a drag off it draws a new one. Only the hand's
-      // sideways place counts once it has started, so it can wander off the row.
-      const loopBar = el('span', 'iw-acid-loopbar');
-      ruler.append(loopBar);
-      const EDGE_PX = 6;
-      // The loop's bar, from its first step's left edge to its last step's right; none when the
-      // whole line loops. Placed again every frame it is drawn, since it is measured from the steps
-      // and they have no place until the widget is on the page.
-      let loopAt = null;
-      const placeBar = () => {
-        loopBar.hidden = !loopAt;
-        if (!loopAt) return;
-        const first = rulerEls[loopAt.from];
-        const last = rulerEls[loopAt.to - 1];
-        const left = `${first.offsetLeft}px`;
-        const width = `${last.offsetLeft + last.offsetWidth - first.offsetLeft}px`;
-        if (loopBar.style.left !== left) loopBar.style.left = left;
-        if (loopBar.style.width !== width) loopBar.style.width = width;
-      };
-      // The step under x: past either end, the end step; in a beat gap, the nearer side.
-      const stepAt = (x) => {
-        let best = 0;
-        let bestD = Infinity;
-        rulerEls.forEach((c, i) => {
-          const r = c.getBoundingClientRect();
-          const d = x < r.left ? r.left - x : x > r.right ? x - r.right : 0;
-          if (d < bestD) { bestD = d; best = i; }
-        });
-        return best;
-      };
-      // What a press at x takes hold of: an end of the loop, its body, or nothing (a new loop).
-      const holdAt = (x) => {
-        const loop = calls.acidLoop(state().text);
-        const n = rulerEls.length;
-        if (!n || (loop.from === 0 && loop.to === n)) return 'new';
-        const left = rulerEls[loop.from].getBoundingClientRect().left;
-        const right = rulerEls[loop.to - 1].getBoundingClientRect().right;
-        if (Math.abs(x - left) <= EDGE_PX) return 'from';
-        if (Math.abs(x - right) <= EDGE_PX) return 'to';
-        return x > left && x < right ? 'move' : 'new';
-      };
-      let grip = null;
-      const loopTo = (e) => {
-        if (!grip) return;
-        const n = rulerEls.length;
-        const i = stepAt(e.clientX);
-        const text = state().text;
-        let from;
-        let to;
-        if (grip.kind === 'new') [from, to] = [Math.min(grip.anchor, i), Math.max(grip.anchor, i) + 1];
-        else if (grip.kind === 'from') [from, to] = [Math.min(i, grip.to - 1), grip.to];
-        else if (grip.kind === 'to') [from, to] = [grip.from, Math.max(i + 1, grip.from + 1)];
-        else {
-          const len = grip.to - grip.from;
-          from = Math.max(0, Math.min(n - len, grip.from + i - grip.at));
-          to = from + len;
-        }
-        write(calls.setAcidLoop(text, from, to));
-      };
-      onDrag(ruler, {
-        down: (e) => {
-          if (!rulerEls.length) return false;
-          const loop = calls.acidLoop(state().text);
-          const kind = holdAt(e.clientX);
-          grip = { kind, anchor: stepAt(e.clientX), at: stepAt(e.clientX), from: loop.from, to: loop.to };
-          ruler.classList.add('dragging');
-          if (kind === 'new') loopTo(e);
-          return true;
-        },
-        move: loopTo,
-        up: () => {
-          grip = null;
-          ruler.classList.remove('dragging');
-        },
-      });
-      // The pointer says what a press would take hold of.
-      ruler.addEventListener('pointermove', (e) => {
-        if (grip) return;
-        const kind = holdAt(e.clientX);
-        ruler.style.cursor = kind === 'move' ? 'grab' : kind === 'new' ? 'crosshair' : 'ew-resize';
-      });
+      const lr = loopRuler(ruler, () => state().text, write);
       w.randomize = () => rethrow(calls.newAcidSeed(), thrownBy(state().text).knobs);
       onDrag(roll, { down: () => { w.randomize(); return false; } });
       w.mutate = async (p) => {
@@ -2001,43 +2149,11 @@ export function createInlineWidgets({
         push(w, next);
         w.dirty = true;
       };
-      // The sliders: the value where the hand is across the box, from a press anywhere in it and on
-      // through a drag. `set(v, seed)` is what a value does; the seed is the line's, held for the drag.
-      const slider = (spec, set) => {
-        const box = el('span', 'pr-box-slider iw-acid-box');
-        const fill = el('span', 'pr-box-fill');
-        const val = el('span', 'pr-box-val');
-        box.append(fill, val);
-        head.append(box);
-        // The drag is measured against the box as it was pressed, and the line as it was: the box
-        // can change size under the hand (more steps, a wider widget), and a value dragged past
-        // and back gives back what was there.
-        let held = null;
-        const setAt = (e) => {
-          const r = held.rect;
-          const t = Math.min(1, Math.max(0, (e.clientX - r.left) / Math.max(1, r.width)));
-          const v = spec.min + t * (spec.max - spec.min);
-          set(spec.step ? Math.round(v) : v, held.seed, held.text);
-        };
-        onDrag(box, {
-          down: (e) => {
-            const text = state().text;
-            held = { rect: box.getBoundingClientRect(), text, seed: thrownBy(text).seed ?? calls.newAcidSeed() };
-            box.classList.add('dragging');
-            setAt(e);
-            return true;
-          },
-          move: (e) => { if (held) setAt(e); },
-          up: () => {
-            held = null;
-            box.classList.remove('dragging');
-          },
-        });
-        return { k: spec, fill, val };
-      };
-      // The knobs: moving one throws the line again from its seed, so the line follows it.
-      const knobEls = calls.ACID_KNOBS.map((k) => slider(k, (v, seed) => {
-        rethrow(seed, { ...thrownBy(state().text).knobs, [k.key]: calls.acidKnob(k.key, v) });
+      // The knobs: moving one throws the line again from its seed - the line's, held for the drag -
+      // so the line follows it.
+      const knobEls = calls.ACID_KNOBS.map((k) => headSlider(head, k, {
+        hold: () => ({ seed: thrownBy(state().text).seed ?? calls.newAcidSeed() }),
+        set: (v, held) => rethrow(held.seed, { ...thrownBy(state().text).knobs, [k.key]: calls.acidKnob(k.key, v) }),
       }));
       const change = (i, what) => {
         const s = state();
@@ -2124,7 +2240,7 @@ export function createInlineWidgets({
         sizeTo(boxOf(w));
         if (steps.length !== noteEls.length) {
           for (const r of [notes, accents, gates, octaves]) r.textContent = '';
-          ruler.replaceChildren(loopBar);
+          ruler.replaceChildren(lr.bar);
           const cell = (parent, i) => {
             const c = el('span', 'iw-cell');
             c.dataset.c = String(i);
@@ -2132,7 +2248,7 @@ export function createInlineWidgets({
             parent.append(c);
             return c;
           };
-          rulerEls = steps.map((_, i) => cell(ruler, i));
+          lr.els = steps.map((_, i) => cell(ruler, i));
           noteEls = steps.map((_, i) => {
             const c = cell(notes, i);
             c.append(el('span', 'iw-acid-fill'));
@@ -2144,17 +2260,8 @@ export function createInlineWidgets({
         }
         const by = thrownBy(s.text);
         tellKnobs(by);
-        const shown = (k, v) => {
-          const { fill, val } = knobEls[calls.ACID_KNOBS.indexOf(k)];
-          fill.style.width = `${((v - k.min) / (k.max - k.min)) * 100}%`;
-          // Fixed width, so the box holds still while it is dragged.
-          val.textContent = `${k.key} ${k.step ? String(v).padStart(String(k.max).length, ' ') : v.toFixed(2)}`;
-        };
-        for (const k of calls.ACID_KNOBS) shown(k, by.knobs[k.key] ?? k.default);
-        const loop = calls.acidLoop(s.text);
-        const whole = loop.from === 0 && loop.to === steps.length;
-        loopAt = whole || !rulerEls.length ? null : loop;
-        placeBar();
+        calls.ACID_KNOBS.forEach((k, i) => knobEls[i].show(by.knobs[k.key] ?? k.default));
+        const loop = lr.show(s.text);
         steps.forEach((st, i) => {
           const on = st.kind === 'on';
           const tied = on && i > 0 && steps[i - 1].kind === 'on' && steps[i - 1].long && steps[i - 1].value === st.value && steps[i - 1].octave === st.octave;
@@ -2163,7 +2270,7 @@ export function createInlineWidgets({
           noteEls[i].classList.toggle('on', on);
           noteEls[i].classList.toggle('tie', tied);
           const inLoop = i >= loop.from && i < loop.to;
-          rulerEls[i].title = `step ${i + 1}${inLoop ? ': loops' : ''}`;
+          lr.els[i].title = `step ${i + 1}${inLoop ? ': loops' : ''}`;
           for (const c of [noteEls[i], accentEls[i], gateEls[i], octaveEls[i]]) c.classList.toggle('out', !inLoop);
           noteEls[i].title = `step ${i + 1}: ${on ? st.value : 'off'}`;
           for (const c of [accentEls[i], gateEls[i], octaveEls[i]]) c.classList.toggle('idle', !on);
@@ -2179,11 +2286,423 @@ export function createInlineWidgets({
       };
       w.tick = (pos, running) => {
         adoptRow(w);
-        placeBar();
+        lr.place();
         const spans = running ? litWithin(w) : [];
         if (!spans.length) return lightCells(w, noteEls, []);
         const s = state();
         lightCells(w, noteEls, M.litCells(spans, s.abs, calls.parseAcidRow(s.text)));
+      };
+      w.lit = '';
+      return root;
+    },
+
+    // A seq() row (see pattern-core's seq.mjs): the loop ruler, a bar per step for its height, and a
+    // row each for its length and for whether it is struck again on every step of it - under a head
+    // of the tap button and the euclid's pulses and turn. The euclid's values are the widget's own,
+    // not the code's: turning one writes the rhythm of the loop.
+    seq(w) {
+      const root = el('span', 'iw-acid iw-seq');
+      const head = el('span', 'iw-acid-head');
+      const grid = el('span', 'iw-acid-grid');
+      const ruler = el('span', 'iw-acid-row iw-acid-ruler');
+      const notes = el('span', 'iw-acid-notes');
+      const lengths = el('span', 'iw-acid-row iw-seq-lengths');
+      const repeats = el('span', 'iw-acid-row');
+      const tap = el('button', 'small iw-acid-roll iw-seq-tap');
+      tap.type = 'button';
+      tap.textContent = 'tap';
+      tap.title = 'a hit where it lands, as long as it is held';
+      head.append(tap);
+      // Under it, the scale it picks its notes from, how many octaves of it the heights reach over,
+      // and whether it plays one note at a time; under those, the scale's degrees.
+      const keyHead = el('span', 'iw-acid-head iw-seq-key');
+      const mono = el('button', 'small iw-acid-roll iw-seq-mono');
+      mono.type = 'button';
+      mono.textContent = 'mono';
+      mono.title = 'one note at a time: each cuts off the last';
+      for (const [rowEl, name] of [[ruler, 'loop'], [notes, 'step'], [lengths, 'length'], [repeats, 'repeat']]) {
+        const line = el('span', 'iw-acid-line');
+        const label = el('span', 'iw-acid-label');
+        label.textContent = name;
+        line.append(label, rowEl);
+        grid.append(line);
+      }
+      root.append(head, keyHead, grid);
+      let noteEls = [];
+      let lengthEls = [];
+      let repeatEls = [];
+      // The heights of steps turned off, by step: a step turned on again gets its height back.
+      const kept = {};
+      const state = () => {
+        const at = locate(w);
+        const a = at?.pos[0];
+        const src = calls.rowSource(a?.text);
+        if (src.form === 'text') {
+          const lead = a.text.length - a.text.trimStart().length;
+          return { text: src.text, abs: at.base + a.from + lead + src.from, write: (next) => writeLiteral(w, next) };
+        }
+        const n = src.form === 'count' ? src.count : calls.SEQ_DEFAULT_STEPS;
+        return { text: calls.seqRestRow(n), abs: -1, write: (next) => holdingFold(w, () => writeArgs(w, [[0, quoteRow(next)]])) };
+      };
+      const stepsOf = (text) => calls.parseSeqRow(text);
+      const write = (next) => {
+        const s = state();
+        w.dirty = true;
+        if (next === s.text) return;
+        s.write(next);
+        push(w, next);
+      };
+      // A step turned off keeps its height here.
+      const keep = (text, i) => {
+        const st = stepsOf(text)[i];
+        if (st?.kind === 'on') kept[i] = st.value;
+      };
+      const change = (i, what) => {
+        const s = state();
+        const st = stepsOf(s.text)[i];
+        if (!st) return;
+        if (what === '.') keep(s.text, i);
+        write(calls.setSeqStep(s.text, i, what));
+      };
+      const lr = loopRuler(ruler, () => state().text, write);
+      // Pulses: the loop's rhythm written as the euclid of that many hits over its steps, in place of
+      // what was there. Rotate: what the loop holds now - whatever wrote it - turned along it,
+      // wrapping, by as many steps as the hand moves from where it pressed; it shows how far the
+      // loop has been turned since anything else wrote it. Both reach over the loop's own count, and
+      // a drag writes from the row as it was pressed, so a value dragged past and back gives back
+      // what was there.
+      const pulsesSpec = { key: 'pulses', min: 0, max: 16, step: 1 };
+      const rotateSpec = { key: 'rotate', min: 0, max: 15, step: 1 };
+      const pulsesOf = (text) => seqEuclids.get(text) ?? calls.seqLoopHits(text);
+      const turnOf = (text) => seqTurns.get(text) ?? 0;
+      const pulsesEl = headSlider(head, pulsesSpec, {
+        hold: () => ({ text: state().text, kept: { ...kept } }),
+        set: (v, held) => {
+          const out = calls.euclidSeqRow(held.text, v, 0, held.kept);
+          Object.assign(kept, out.kept);
+          seqEuclids.set(out.text, v);
+          write(out.text);
+        },
+      });
+      const rotateEl = headSlider(head, rotateSpec, {
+        hold: () => {
+          const text = state().text;
+          return { text, turn: turnOf(text), from: null };
+        },
+        set: (_v, held, raw) => {
+          held.from ??= raw; // where the press landed: the turn is the hand's travel from there
+          const k = Math.round(raw - held.from);
+          const { from, to } = calls.acidLoop(held.text);
+          const span = to - from || 1;
+          const next = calls.rotateSeqLoop(held.text, k);
+          seqTurns.set(next, (((held.turn + k) % span) + span) % span);
+          if (seqEuclids.has(held.text)) seqEuclids.set(next, seqEuclids.get(held.text));
+          write(next);
+        },
+      });
+      // The scale: a `.scale("...")` straight after the call, read back from the code and written
+      // there by the picker (see widgets/scale-picker.mjs) - added when there is none, taken out by
+      // "song", which leaves the song's key in force. Degrees left out are written as the notes left
+      // in, from the root up (see notes.mjs's scaleNotesText). A scale the code writes some other way
+      // is shown and not rewritten. These and the options below change what an evaluation reads,
+      // so each write is evaluated.
+      const SONG = 'song';
+      // The call's text reaches on past its close here, so the `.scale(...)` after it is in it (a call
+      // folded whole is read only as far as its close, see locate).
+      const scaleCall = () => {
+        const at = locate(w);
+        if (!at || at.parsed.close < 0) return null;
+        const from = cm.posFromIndex(at.base);
+        const last = Math.min(cm.lineCount() - 1, cm.posFromIndex(at.base + at.parsed.close).line + 20);
+        const text = cm.getRange(from, { line: last, ch: (cm.getLine(last) ?? '').length });
+        const call = { ...at, text };
+        return { at: call, trailing: calls.trailingScale(text, at.parsed.close) };
+      };
+      const codeScale = () => {
+        const c = scaleCall();
+        if (!c?.trailing) return { kind: 'none' };
+        const arg = c.trailing.arg?.text ?? '';
+        const lit = M.stringContent(arg);
+        const text = lit && lit.from === 1 && lit.to === arg.length - 1 ? arg.slice(lit.from, lit.to) : null;
+        if (text == null || SCALE_PATTERNED.test(text)) return { kind: 'driven', text: arg };
+        return scaleOfText(text, calls);
+      };
+      // The scale the row plays in: the call's, else the song's, else C minor (see signal.mjs's
+      // acidSongScale), as `{ list, label, degrees }` - its root in the register it plays in.
+      const inForce = (scale = codeScale()) => {
+        const label = scale.kind === 'mode' || scale.kind === 'text' ? scale.text : songScale?.() ?? 'c minor';
+        try {
+          const placed = calls.scaleParts(label).octave == null ? calls.scaleAtOctave(label, calls.SEQ_ROOT_OCTAVE) : label;
+          const { rootMidi, period, intervals } = calls.parseScaleName(placed);
+          return { list: [rootMidi, period, ...intervals], label, degrees: null };
+        } catch {
+          return null;
+        }
+      };
+      const writeCode = (edit, at) => {
+        if (!edit) return;
+        cm.operation(() => replaceIdx(at.base + edit.from, at.base + edit.to, edit.text));
+        w.dirty = true;
+        evaluate?.();
+      };
+      const writeScale = (text) => {
+        const c = scaleCall();
+        if (c) writeCode(calls.trailingScaleEdit(c.at.text, c.at.parsed.close, text), c.at);
+      };
+      const picker = createScalePicker({
+        doc,
+        notes: calls,
+        none: SONG,
+        onMode: (value, scale) => {
+          if (value === SONG) writeScale(null);
+          else writeScale(`${SCALE_ROOTS[Number(picker.rootSel.value)]}${scale.kind === 'mode' && scale.octave != null ? scale.octave : ''} ${value}`);
+        },
+        // A root picked: the same mode on it, a chord or notes moved with it, or - with no scale of
+        // the call's own - the song's mode on it.
+        onRoot: (pc, scale) => {
+          if (scale.kind === 'mode') writeScale(`${SCALE_ROOTS[pc]}${scale.octave ?? ''} ${scale.mode}`);
+          else if (scale.kind === 'text') writeScale(calls.transposePitchSet(scale.text, pc, calls.SEQ_ROOT_OCTAVE) ?? `${SCALE_ROOTS[pc]} ${modeOfLabel(scale.text, calls)}`);
+          else writeScale(`${SCALE_ROOTS[pc]} ${modeOfLabel(songScale?.() ?? 'c minor', calls)}`);
+        },
+      });
+      // A degree's cell, taken on the press as every control in the code is (see onDrag): the
+      // editor keeps a click inside a fold for itself.
+      const toggleDegree = (i) => {
+        const now = inForce(codeScale());
+        const on = toggledDegrees(now, i);
+        if (on) writeScale(calls.scaleNotesText(now.label, on, calls.SEQ_ROOT_OCTAVE));
+      };
+      onDrag(picker.row, {
+        down: (e) => {
+          const b = e.target?.closest?.('.scale-degree');
+          const i = b ? [...picker.row.children].indexOf(b) : -1;
+          if (i < 0 || b.disabled) return false;
+          toggleDegree(i);
+          return false;
+        },
+      });
+      // How many octaves of the scale the heights reach over: `{ octaves }`, left out at 2.
+      const optionsAt = () => {
+        const at = locate(w);
+        return at && at.parsed.close >= 0 ? at : null;
+      };
+      const octavesOf = () => {
+        const at = optionsAt();
+        const v = at?.opts ? calls.optionNumber(at.opts.text, 'octaves') : null;
+        return Number.isFinite(v) ? Math.min(calls.SEQ_OCTAVES.max, Math.max(calls.SEQ_OCTAVES.min, Math.round(v))) : calls.SEQ_OCTAVES.default;
+      };
+      const monoOf = () => {
+        const at = optionsAt();
+        return !!at?.opts && /(?:^|[{,\s])mono\s*:\s*true\b/.test(calls.optionsMask(at.opts.text));
+      };
+      const writeOpt = (key, value) => {
+        const at = optionsAt();
+        if (at) writeCode(calls.optionWrite('seq', at.parsed, key, value), at);
+      };
+      const octavesSpec = { key: 'octaves', min: calls.SEQ_OCTAVES.min, max: calls.SEQ_OCTAVES.max, step: 1 };
+      keyHead.append(picker.pick);
+      const octavesEl = headSlider(keyHead, octavesSpec, {
+        hold: () => ({}),
+        set: (v) => {
+          if (v === octavesOf()) return;
+          writeOpt('octaves', v === calls.SEQ_OCTAVES.default ? null : v);
+        },
+      });
+      keyHead.append(mono);
+      root.insertBefore(picker.row, grid);
+      picker.row.classList.add('iw-seq-degrees');
+      onDrag(mono, { down: () => { writeOpt('mono', monoOf() ? null : true); return false; } });
+      // The tap button, while the deck plays: a press writes a hit on the step it lands on, and the
+      // let-go makes it as long as it was held (see seq.mjs's seqTapPress). Its take is kept here,
+      // so a press after a still pass of the loop starts a new one.
+      let take = null;
+      onDrag(tap, {
+        down: () => {
+          if (!isPlaying() || keyOf(w) == null) return false;
+          const s = state();
+          const out = calls.seqTapPress(s.text, cyclePos(), take);
+          take = out.take;
+          for (const [i, h] of Object.entries(take.heights)) kept[i] ??= h;
+          tap.classList.add('held');
+          write(out.text);
+          return true;
+        },
+        up: () => {
+          tap.classList.remove('held');
+          if (!take?.held) return;
+          const out = calls.seqTapRelease(state().text, cyclePos(), take);
+          take = out.take;
+          write(out.text);
+        },
+      });
+      // A step's bar: dragged, its height is where the hand is; clicked, the step is turned off, or
+      // on at the height it had (else its neighbor's, see seqHeightFor).
+      let drag = null;
+      const valueAt = (e) => Math.min(1, Math.max(0, 1 - (e.clientY - drag.rect.top) / Math.max(1, drag.rect.height)));
+      const toggle = (i) => {
+        const steps = stepsOf(state().text);
+        if (steps[i]?.kind === 'on') change(i, '.');
+        else change(i, { value: calls.seqHeightFor(steps, i, kept), length: 1, repeat: false });
+      };
+      onDrag(notes, {
+        down: (e) => {
+          const i = cellIndex(e.target, notes);
+          if (!stepsOf(state().text)[i]) return false;
+          drag = { i, y: e.clientY, rect: noteEls[i].getBoundingClientRect(), moved: false };
+          return true;
+        },
+        move: (e) => {
+          if (!drag) return;
+          if (!drag.moved && Math.abs(e.clientY - drag.y) < 3) return;
+          drag.moved = true;
+          change(drag.i, { value: valueAt(e) });
+        },
+        up: () => {
+          if (drag && !drag.moved) toggle(drag.i);
+          drag = null;
+        },
+      });
+      // The length row: each hit's length in steps, written in its cell. Dragged up or down it grows or
+      // shrinks a step every LENGTH_PX, as a knob turns; double-clicked it is typed.
+      const LENGTH_PX = 8;
+      let stretch = null;
+      onDrag(lengths, {
+        down: (e) => {
+          const i = cellIndex(e.target, lengths);
+          const st = stepsOf(state().text)[i];
+          if (st?.kind !== 'on') return false;
+          stretch = { i, y: e.clientY, length: st.length };
+          lengths.classList.add('dragging');
+          return true;
+        },
+        move: (e) => {
+          if (!stretch) return;
+          const n = stepsOf(state().text).length;
+          const length = Math.max(1, Math.min(n, stretch.length + Math.round((stretch.y - e.clientY) / LENGTH_PX)));
+          const st = stepsOf(state().text)[stretch.i];
+          if (st?.kind === 'on' && st.length !== length) change(stretch.i, { length });
+        },
+        up: () => {
+          stretch = null;
+          lengths.classList.remove('dragging');
+        },
+      });
+      lengths.addEventListener('dblclick', (e) => {
+        const i = cellIndex(e.target, lengths);
+        const st = stepsOf(state().text)[i];
+        if (learning || st?.kind !== 'on') return;
+        const n = stepsOf(state().text).length;
+        openTypeField(lengthEls[i], {
+          text: String(st.length),
+          doc,
+          win,
+          parse: (typed) => {
+            const r = typedValue ? typedValue(typed, { min: 1, max: n, step: 1 }) : { value: Number(typed) };
+            const v = Math.round(Number(r?.value));
+            return Number.isFinite(v) ? Math.max(1, Math.min(n, v)) : null;
+          },
+          commit: (v) => {
+            if (w.gone) return;
+            change(i, { length: v });
+          },
+          onClose: (away) => { if (!away) cm.focus?.(); },
+        });
+      });
+      // The repeat row: a click switches a hit longer than a step between held and struck again; a
+      // drag across paints the first cell's new state.
+      let paint = null;
+      onDrag(repeats, {
+        down: (e) => {
+          const i = cellIndex(e.target, repeats);
+          const st = stepsOf(state().text)[i];
+          if (st?.kind !== 'on' || st.length < 2) return false;
+          paint = !st.repeat;
+          change(i, { repeat: paint });
+          return true;
+        },
+        move: (e) => {
+          if (paint === null) return;
+          const i = cellIndex(doc.elementFromPoint?.(e.clientX, e.clientY), repeats);
+          const st = stepsOf(state().text)[i];
+          if (st?.kind === 'on' && st.length > 1 && st.repeat !== paint) change(i, { repeat: paint });
+        },
+        up: () => { paint = null; },
+      });
+      // The density slider on the editor menu: the row thinned or filled from how it stood when the
+      // slider was first moved (see seqDensityRow), written as the hand moves it.
+      w.densityStart = () => {
+        const from = state().text;
+        cm.changeGeneration(true);
+        return {
+          set(amount) {
+            write(calls.seqDensityRow(from, amount));
+          },
+          done() { cm.changeGeneration(true); },
+        };
+      };
+      const sizeTo = (b) => root.style.setProperty('--iw-bar-w', `${b.width}px`);
+      addGrip(w, root, { box: true, current: () => boxOf(w), preview: sizeTo });
+      w.render = () => {
+        const s = state();
+        const steps = stepsOf(s.text);
+        sizeTo(boxOf(w));
+        if (steps.length !== noteEls.length) {
+          for (const r of [notes, lengths, repeats]) r.textContent = '';
+          ruler.replaceChildren(lr.bar);
+          const cell = (parent, i) => {
+            const c = el('span', 'iw-cell');
+            c.dataset.c = String(i);
+            if (M.beatStart(i, steps.length)) c.classList.add('beat');
+            parent.append(c);
+            return c;
+          };
+          lr.els = steps.map((_, i) => cell(ruler, i));
+          noteEls = steps.map((_, i) => {
+            const c = cell(notes, i);
+            c.append(el('span', 'iw-acid-fill'));
+            return c;
+          });
+          lengthEls = steps.map((_, i) => cell(lengths, i));
+          repeatEls = steps.map((_, i) => cell(repeats, i));
+        }
+        const scale = codeScale();
+        picker.paint({ scale, inForce: inForce(scale), degreesDriven: scale.kind === 'driven' });
+        octavesEl.show(octavesOf(), 1);
+        mono.classList.toggle('on', monoOf());
+        const loop = lr.show(s.text);
+        // The euclid reaches over the loop's steps; its values are written as wide as the row's
+        // count, so the head holds still whatever the loop.
+        const span = loop.to - loop.from;
+        pulsesSpec.max = span;
+        rotateSpec.max = Math.max(0, span - 1);
+        const width = String(steps.length).length;
+        pulsesEl.show(Math.min(span, pulsesOf(s.text)), width);
+        rotateEl.show(Math.min(rotateSpec.max, turnOf(s.text)), width);
+        steps.forEach((st, i) => {
+          const on = st.kind === 'on';
+          const inLoop = i >= loop.from && i < loop.to;
+          // 0 plays, so it keeps a sliver of bar: an empty step is one that is off.
+          noteEls[i].firstChild.style.height = !on ? '0' : st.value === 0 ? '2px' : `${st.value * 100}%`;
+          noteEls[i].classList.toggle('on', on);
+          lr.els[i].title = `step ${i + 1}${inLoop ? ': loops' : ''}`;
+          for (const c of [noteEls[i], lengthEls[i], repeatEls[i]]) c.classList.toggle('out', !inLoop);
+          noteEls[i].title = `step ${i + 1}: ${on ? st.value : 'off'}`;
+          const len = on ? String(st.length) : '';
+          if (lengthEls[i].textContent !== len) lengthEls[i].textContent = len;
+          lengthEls[i].classList.toggle('idle', !on);
+          lengthEls[i].title = `step ${i + 1}: ${on ? `${st.length} step${st.length === 1 ? '' : 's'}` : 'off'}`;
+          repeatEls[i].classList.toggle('idle', !on || st.length < 2);
+          repeatEls[i].classList.toggle('on', on && st.repeat);
+          repeatEls[i].title = `step ${i + 1}: ${on && st.length > 1 ? (st.repeat ? 'struck on every step' : 'held') : 'one step'}`;
+        });
+      };
+      w.tick = (pos, running) => {
+        lr.place();
+        tap.classList.toggle('idle', !running);
+        const spans = running ? litWithin(w) : [];
+        if (!spans.length) return lightCells(w, noteEls, []);
+        const s = state();
+        lightCells(w, noteEls, M.litCells(spans, s.abs, stepsOf(s.text)));
       };
       w.lit = '';
       return root;
@@ -3154,7 +3673,6 @@ export function createInlineWidgets({
       // A fold's cells light as they sound once the call is playing - evaluated, and its deck running.
       f.tick?.(pos, running && keyOf(f) != null);
       mutateTick(f, running);
-      euclidTick(f, running);
     }
     if (switchers.length) dimControls();
     if (!running) {
@@ -3190,77 +3708,6 @@ export function createInlineWidgets({
     Promise.resolve(optionAt(f, calls.MUTATE_OPTION, pass))
       .then((p) => { if (p > 0 && !f.gone) return f.mutate(Math.min(1, p), pass); })
       .catch(() => {});
-  }
-
-  // ---------------------------------------------------------------------------- euclid rows
-
-  // A steps() whose call says `{ pulses, rotate }` is written by its euclid (pattern-core's
-  // euclidRow): when either value changes - a knob turned, a number typed, a midicc() or a pattern
-  // moving - the row is written again, the hits the hand added kept and the ones it took out given
-  // back. What each row text was last written or seen under is kept with the call's key (`seen`,
-  // text -> "pulses|rotate"), so a text the knobs did not make - typed, clicked, loaded, undone to -
-  // is the row as it stands and is not written over until a value moves. Knobs and typed numbers are
-  // read from the code at once; a value only the host can read is asked for at most every
-  // EUCLID_POLL_MS, at the moment the scheduler is about to read, and written outside the undo history.
-  const EUCLID_POLL_MS = 100;
-
-  // Whether some evaluated euclid row reads the knob or slider `w` (as `pulsesFrom` or `rotateFrom`).
-  function euclidReaders(w) {
-    return keys.some((k) => k.kind === 'steps' && (k.entry?.opts?.pulsesFrom === w.at || k.entry?.opts?.rotateFrom === w.at));
-  }
-
-  // The memory of a row's euclid, kept with its evaluated key: `{ seen, last }`.
-  function euclidMemo(f) {
-    const k = keyEntryOf(f);
-    if (!k) return null;
-    k.euclid ??= { seen: new Map(), last: null };
-    return k.euclid;
-  }
-
-  const euclidParams = (p, r) => `${Math.round(p)}|${Math.round(r)}`;
-
-  // A row text the hand (or mutation) wrote: made under the values the euclid last had.
-  function euclidNote(f, text) {
-    const m = keyEntryOf(f)?.euclid;
-    if (m?.last) m.seen.set(text, m.last);
-  }
-
-  function euclidTick(f, running = isPlaying()) {
-    if (f.kind !== 'steps' || !f.regenerate || f.gone) return;
-    const opts = keyEntryOf(f)?.entry?.opts;
-    if (!opts || !(calls.PULSES_OPTION in opts)) return;
-    const p = rowOptionOf(f, calls.PULSES_OPTION);
-    if (p === null) return;
-    const r = rowOptionOf(f, calls.ROTATE_OPTION) ?? 0;
-    if (p !== ON_HOST && r !== ON_HOST) {
-      euclidApply(f, p, r, false);
-      return;
-    }
-    const now = Date.now();
-    if (f.euclidAsking || now - (f.euclidAsked ?? 0) < EUCLID_POLL_MS) return;
-    f.euclidAsking = true;
-    f.euclidAsked = now;
-    const at = running && cycleAtMs ? cycleAtMs(now + calls.MUTATE_LEAD_SEC * 1000) : cyclePos();
-    Promise.all([optionAt(f, calls.PULSES_OPTION, at), r === ON_HOST ? optionAt(f, calls.ROTATE_OPTION, at) : r])
-      .then(([pv, rv]) => { if (Number.isFinite(pv) && !f.gone) euclidApply(f, pv, Number.isFinite(rv) ? rv : 0, true); })
-      .catch(() => {})
-      .finally(() => { f.euclidAsking = false; });
-  }
-
-  function euclidApply(f, p, r, quiet) {
-    const memo = euclidMemo(f);
-    if (!memo) return;
-    const params = euclidParams(p, r);
-    const text = rowOfCall(f, calls.restRow).text;
-    const was = memo.seen.get(text);
-    memo.last = params;
-    if (was === undefined) {
-      memo.seen.set(text, params); // the row as it stands: not the euclid's to write until a value moves
-      return;
-    }
-    if (was === params) return;
-    const next = f.regenerate(p, r, quiet);
-    memo.seen.set(next, params);
   }
 
   // A shiftreg() written as a count (or nothing) and just evaluated: the row its evaluation threw,
@@ -4124,12 +4571,6 @@ export function createInlineWidgets({
     const nextBacks = [];
     const nextSwitchers = [];
     const keep = new Set();
-    // A euclid row's memory (see euclidTick) goes on with the call: the new key where the old one was.
-    const memos = new Map();
-    for (const k of keys) {
-      const at = k.euclid && k.mark.find();
-      if (at) memos.set(`${k.kind}@${cm.indexFromPos(at)}`, k.euclid);
-    }
     for (const k of keys) k.mark.clear();
     keys = [];
     for (const { call, mark } of snap.marks) {
@@ -4140,8 +4581,7 @@ export function createInlineWidgets({
         continue;
       }
       if (FOLDED.has(entry.kind)) {
-        const euclid = memos.get(`${entry.kind}@${cm.indexFromPos(pos)}`);
-        keys.push({ kind: entry.kind, at: entry.at, entry, mark, ...(euclid ? { euclid } : {}) });
+        keys.push({ kind: entry.kind, at: entry.at, entry, mark });
         continue;
       }
       if (entry.kind === 'switcher') {

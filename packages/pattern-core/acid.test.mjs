@@ -167,15 +167,25 @@ test('the knobs', () => {
   assert.equal(acidKnob('notes', 'x'), 3);
 });
 
-test('loop marks: the steps between two | play, spread over the cycle', () => {
+test('loop marks: the steps between two | play, at the step length of the whole row', () => {
   assert.deepEqual(acidLoop('0 0.2 | 0 0.4 . 0.2 | 0.3'), { from: 2, to: 6 });
   assert.deepEqual(acidLoop('0 0.2 0.3'), { from: 0, to: 3 });
   assert.deepEqual(acidLoop('0 | 0.2 0.3'), { from: 1, to: 3 });
   assert.equal(parseAcidRow('0 0.2 | 0 0.4 . 0.2 | 0.3').length, 7);
   assert.equal(setAcidLoop('0 0.2 0 0.4 . 0.2 0.3', 2, 6), '0 0.2 | 0 0.4 . 0.2 | 0.3');
   assert.equal(setAcidLoop('0 0.2 | 0 0.4 . 0.2 | 0.3', 0, 7), '0 0.2 0 0.4 . 0.2 0.3');
-  const st = acid('0 0.2 | 0.4 . 0.5~ 0.7 | 0.9').stepsForCycle(0);
-  assert.deepEqual(st.map((s) => [s.acidHeight, s.start, s.end, s.slide ?? 0]), [[0.4, 0, 0.25, 0], [0.5, 0.5, 0.75, 0], [0.7, 0.75, 1, 1]]);
+  // Eight steps, so each is an eighth; the four between the marks play twice a cycle.
+  const st = acid('0 0.2 | 0.4 . 0.5~ 0.7 | 0.9 0.1').stepsForCycle(0);
+  assert.deepEqual(st.map((s) => [s.acidHeight, s.start, s.end, s.slide ?? 0]), [
+    [0.4, 0, 0.125, 0], [0.5, 0.25, 0.375, 0], [0.7, 0.375, 0.5, 1],
+    [0.4, 0.5, 0.625, 0], [0.5, 0.75, 0.875, 0], [0.7, 0.875, 1, 1],
+  ]);
+  // A loop that doesn't go into the row evenly comes round inside the cycle and drifts across it.
+  const r = (x) => Math.round(x * 1000) / 1000;
+  const drift = acid('0 0.2 | 0.4 . 0.5 | 0.7 0.9 0.1');
+  assert.equal(drift.sameEveryCycle, false);
+  assert.deepEqual(drift.stepsForCycle(0).map((s) => [s.acidHeight, r(s.start)]), [[0.4, 0], [0.5, 0.25], [0.4, 0.375], [0.5, 0.625], [0.4, 0.75]]);
+  assert.deepEqual(drift.stepsForCycle(1).map((s) => [s.acidHeight, r(s.start)]), [[0.5, 0], [0.4, 0.125], [0.5, 0.375], [0.4, 0.5], [0.5, 0.75], [0.4, 0.875]]);
 });
 
 test('acid(): the notes are degrees of the song scale, root in octave 1, two octaves up', () => {

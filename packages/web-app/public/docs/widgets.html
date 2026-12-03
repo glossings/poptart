@@ -200,7 +200,6 @@ pad: note("&lt;c3 eb3 g3 bb2&gt;").synth("Wavetable")
         <table>
           <tr><th>Call</th><th></th></tr>
           <tr><td><code>steps("x . x .")</code></td><td>a row of cells, one per step: <code>.</code> is a rest, <code>x</code> plays 1, a number or a word plays as itself</td></tr>
-          <tr><td><code>steps(16, { pulses: knob(5, 0, 16, 1) })</code></td><td>a row its knobs write as a euclid, to click on top of (see <a href="#euclid">below</a>)</td></tr>
           <tr><td><code>sliders("0.2 0.8", min, max)</code></td><td>a bar per step, each its own value</td></tr>
           <tr><td><code>matrix({ bd: "x...", sd: "..x." })</code></td><td>a grid with a row per name; a cell plays its row's name</td></tr>
           <tr><td><code>shiftreg("x . x x . . x .")</code></td><td>a row of cells read as a shift register: a value from 0 to 1 on every step (see <a href="#mutate">below</a>)</td></tr>
@@ -247,30 +246,6 @@ hats: s("hh*8").vel(sliders("1 0.4 0.7 0.4 1 0.4 0.7 0.4")).postgain(0.3)</code>
         <pre data-run><code>bass: n(steps("0 . 3 . 5 . 7 3")).scale("C minor").sub(7).synth("Wavetable")
   .fx("Filter").param("Cutoff", sliders("0.2 0.5 0.8 0.4"))
   .postgain(0.4)</code></pre>
-
-        <h2 id="euclid">Euclid rows</h2>
-        <p>
-          <code>{ pulses }</code> on <code>steps()</code> writes its cells as a euclidean rhythm: that many
-          hits spread as evenly as they go over the row's cells, the same layout <code>.euclid()</code>
-          plays. <code>{ rotate }</code> turns them that many steps later. Put a <code>knob()</code> on
-          either and turn it to watch the row fill; the new cells are written into the call, and the row
-          plays what is written.
-        </p>
-        <p>
-          Click on top of it. A hit you add is written <code>X</code> and stays wherever the knobs go; a
-          hit you take out of the euclid stays out until the next turn of a knob writes it back. Only
-          <code>x</code> and rests are the euclid's to write: a number or a word in a cell stays as
-          written too. <code>{ mutate }</code> switches cells as on any row, and a turn of a knob writes
-          the euclid's cells again.
-        </p>
-        <table>
-          <tr><th>option</th><th></th></tr>
-          <tr><td><code>pulses</code></td><td>how many hits; negative leaves that many out instead</td></tr>
-          <tr><td><code>rotate</code></td><td>how many steps later they land, 0 when left out</td></tr>
-        </table>
-        <pre data-run><code>setbpm(124)
-kick: steps("x . . x . . x . x . . x . . x .", { pulses: knob(5, 0, 16, 1), rotate: knob(0, 0, 15, 1) }).s("bd").postgain(0.4)
-hats: s("hh*16").postgain(0.2)</code></pre>
 
         <h2 id="mutate">Rows that change</h2>
         <p>
@@ -366,6 +341,56 @@ acid: acid("0 0.5! . 0.29~ 0.71 0' 0.14 0.29").scale("A minor").add(12).synth("W
           long gate; <code>.</code> rests, and two <code>|</code> mark the loop.
           <code>mutate</code> throws steps again every cycle, from the values the line already has.
         </p>
+        <h2 id="seq">Step sequencer</h2>
+        <p>
+          <code>seq()</code> is a row of 16 steps, and <code>seq(8)</code> one of that many; the count
+          stays what it was made with. A step is off, or a hit with a height and a length in steps. The
+          heights are notes as <code>acid()</code>'s are: degrees of the song's scale from the root in
+          octave 1 to two octaves above it. A hit never moves the steps after it: a long one rings over
+          them, whatever they hold. Two <code>|</code> mark the loop, as in <code>acid()</code>: only its
+          steps play, each still a step of the whole row.
+        </p>
+        <table>
+          <tr><th>step</th><th></th></tr>
+          <tr><td><code>.</code></td><td>off</td></tr>
+          <tr><td><code>0.4</code></td><td>a hit one step long</td></tr>
+          <tr><td><code>0.4:3</code></td><td>one note held over three steps</td></tr>
+          <tr><td><code>0.4*3</code></td><td>the note struck again on each of three steps</td></tr>
+        </table>
+        <pre data-run><code>setbpm(120)
+setscale("D minor")
+kick: s("bd*4").postgain(0.45)
+seq: seq("0 . 0.5:2 . | 0.29*2 . 0.71 . | 0.14 . . 0.43:3 . . . .").synth("Analog")</code></pre>
+        <p>
+          Drag a bar to set its height, and click it to turn the step off or on. The
+          <strong>length</strong> row writes each hit's length in steps: drag the number up or down, or
+          double-click it to type one. The <strong>repeat</strong> row switches a long hit between held
+          and struck again. The <strong>loop</strong> ruler is <code>acid()</code>'s.
+          <strong>pulses</strong> writes the loop's rhythm as a euclid, the layout <code>.euclid()</code>
+          plays, in place of what was there; a hit it keeps stays as it is. <strong>rotate</strong>
+          turns whatever the loop holds - a euclid, a take, hits written by hand - along it by as many
+          steps as you drag, wrapping round, every hit as it is; it shows how far the loop has turned
+          since anything else wrote it.
+        </p>
+        <p>
+          Hold <strong>tap</strong> while it plays: each press writes a hit on the step it lands on,
+          as long as it was held, and only ever in the loop. The first press after the button has been
+          still for a whole pass of the loop clears the loop's hits, so each take replaces the last.
+          A step takes back the height it had before; a new one takes the height of the hit before it.
+        </p>
+        <p>
+          <code>.scale()</code> is its note bank: a scale name, a chord name or the notes written out.
+          The picker under the head writes it after the call: a root and a mode, or <strong>song</strong>
+          to take it out and play in the song's key. A cell for each degree of the scale takes that
+          note out, and what is left is written as notes from the root up
+          (<code>.scale("a1 c2 e2")</code>); a root picked moves them, or a chord, with it.
+          <strong>octaves</strong> is how far the heights reach, root to top, written
+          <code>{ octaves: 3 }</code> (two when left out). <strong>mono</strong> writes
+          <code>{ mono: true }</code>: each hit cuts off the one still ringing, where by itself a long
+          hit rings on under the hits after it.
+        </p>
+        <pre data-run><code>setbpm(120)
+seq: seq("0 0.25 0.5 0.75 1 0.75 0.5 0.25").scale("c eb g bb").synth("Analog")</code></pre>
         <h2 id="switcher">Switching patterns</h2>
         <p>
           <code>switcher()</code> holds several patterns, and plays one of them: the one its

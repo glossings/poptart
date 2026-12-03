@@ -1,6 +1,9 @@
 // Small, self-contained note-name / scale tables - no tonal.js dependency (see
 // ARCHITECTURE.md: minimizing what this package pulls in was an explicit goal).
 
+// A chord name or a list of notes read as a scale (see parseScaleName).
+import { pitchSetScale, readsAsMidiNotes } from './harmony.mjs';
+
 const NOTE_LETTER_SEMITONES = { c: 0, d: 2, e: 4, f: 5, g: 7, a: 9, b: 11 };
 
 // MIDI convention used throughout this package: c3 = 60. This is the naming most plugin key
@@ -9,6 +12,9 @@ const NOTE_LETTER_SEMITONES = { c: 0, d: 2, e: 4, f: 5, g: 7, a: 9, b: 11 };
 // copied from them sound an octave or two off.
 // Bare MIDI numbers are unaffected either way, and most of a pattern's pitch data is numbers.
 const NOTE_NAME_RE = /^([a-gA-G])([#sSbf]*)(-?\d+)?$/;
+
+// A pitch class's name, for a chord's or a list's root (see scaleParts).
+const PITCH_NAMES = ['c', 'c#', 'd', 'eb', 'e', 'f', 'f#', 'g', 'ab', 'a', 'bb', 'b'];
 
 /** "c4" / "f#3" / "Bb5" -> MIDI number, or null if `name` isn't a note name. c3 = MIDI 60. */
 export function noteToMidi(name) {
@@ -355,6 +361,41 @@ function resolveMode(words, scaleName) {
  * grid, which is when 12-tone-only views (key signatures, pitch classes) have to approximate.
  */
 export function parseScaleName(scaleName) {
+  const set = pitchSetOf(scaleName);
+  if (set) return set;
+  return parseNamedScale(scaleName);
+}
+
+// The chords and lists of notes read so far, by their text: they read the same every time, and
+// the scale names they stand in for are read once per note.
+const pitchSets = new Map();
+
+/**
+ * A chord name ("Cm9") or a list of notes ("c eb g bb", "60 63 67") read as a scale, the way the
+ * scheduler's scale control reads them: `{ rootMidi, intervals, period, tuned }`, rooted on the
+ * lowest note (harmony.mjs's pitchSetScale), the root of a chord in octave 3. Null for a text that
+ * is a scale name, or neither. Whole numbers that read as MIDI notes are notes before they are a
+ * tuning's ratios (see readsAsMidiNotes); anything else is a scale name first.
+ */
+export function pitchSetOf(scaleName) {
+  const text = String(scaleName ?? '').trim();
+  if (pitchSets.has(text)) return pitchSets.get(text);
+  let named = false;
+  if (!readsAsMidiNotes(text)) {
+    try {
+      parseNamedScale(text);
+      named = true;
+    } catch {
+      // not a scale name: a chord or notes, or nothing
+    }
+  }
+  const found = named ? null : pitchSetScale(text);
+  const out = found ? Object.freeze({ ...found, tuned: found.intervals.some((iv) => !Number.isInteger(iv)) || !Number.isInteger(found.rootMidi) }) : null;
+  if (out || named) pitchSets.set(text, out);
+  return out;
+}
+
+function parseNamedScale(scaleName) {
   const parts = String(scaleName).trim().replace(/:/g, ' ').split(/\s+/).filter(Boolean);
   const hasRoot = parts.length >= 2 && NOTE_NAME_RE.test(parts[0]);
   const rootPart = hasRoot ? parts[0] : 'c';
@@ -393,6 +434,15 @@ export const DEFAULT_SCALE_OCTAVE = 3;
  * caller rebuild the same scale somewhere else on the keyboard - see scaleAtOctave / Sig#sc.
  */
 export function scaleParts(scaleName) {
+  // A chord or a list of notes: its lowest note, and an octave only when the text says one - a
+  // note with its octave, or MIDI numbers.
+  const set = pitchSetOf(scaleName);
+  if (set) {
+    const text = String(scaleName).trim();
+    const said = readsAsMidiNotes(text) || /\d/.test(text.split(/\s+/).length > 1 ? text : '');
+    const pc = ((Math.round(set.rootMidi) % 12) + 12) % 12;
+    return { root: PITCH_NAMES[pc], octave: said ? Math.floor(Math.round(set.rootMidi) / 12) - 2 : null, mode: text };
+  }
   const parts = String(scaleName).trim().replace(/:/g, ' ').split(/\s+/).filter(Boolean);
   const hasRoot = parts.length >= 2 && NOTE_NAME_RE.test(parts[0]);
   const rootPart = hasRoot ? parts[0] : 'c';
@@ -407,6 +457,12 @@ export function scaleParts(scaleName) {
 
 /** The same scale with its root moved to `octave`: scaleAtOctave("F minor", 3) -> "f3 minor". */
 export function scaleAtOctave(scaleName, octave) {
+  // A chord or a list of notes moves by whole octaves, written as the MIDI notes it then is.
+  const set = pitchSetOf(scaleName);
+  if (set) {
+    const shift = 12 * (Math.round(Number(octave)) - (Math.floor(Math.round(set.rootMidi) / 12) - 2));
+    return set.intervals.map((iv) => set.rootMidi + shift + iv).join(' ');
+  }
   const { root, mode } = scaleParts(scaleName);
   return `${root}${Math.round(Number(octave))} ${mode}`;
 }
@@ -510,4 +566,44 @@ export function midiToDegree(midi, scaleName) {
     if (dist < bestDist - 1e-9) { best = d; bestDist = dist; } // strict: a tie keeps the lower degree
   }
   return best;
+}
+
+// A MIDI note as a note name with its octave (c3 = 60), flats for the black keys but F#.
+const midiName = (midi) => {
+  const m = Math.round(midi);
+  return `${PITCH_NAMES[((m % 12) + 12) % 12]}${Math.floor(m / 12) - 2}`;
+};
+
+// `scaleName` with its root in `octave` when it names none of its own; as written otherwise.
+const placedAt = (scaleName, octave) => (octave == null || scaleParts(scaleName).octave != null ? String(scaleName).trim() : scaleAtOctave(scaleName, octave));
+
+/**
+ * Some degrees of a scale written out as notes, a list `.scale()` reads (see pitchSetOf): each
+ * degree's note with its octave, from the root up, so the root stays the lowest. A scale that names
+ * no octave is placed with its root in `octave` (none: octave 3, as a scale name is read).
+ * `scaleNotesText("A minor", [0, 2, 4], 1)` -> "a1 c2 e2".
+ */
+export function scaleNotesText(scaleName, degrees, octave = null) {
+  const placed = placedAt(scaleName, octave);
+  const size = parseScaleName(placed).intervals.length;
+  const picked = [...new Set(degrees.map((d) => Math.round(d)).filter((d) => d >= 0 && d < size))].sort((a, b) => a - b);
+  return picked.map((d) => midiName(degreeToMidi(d, placed))).join(' ');
+}
+
+/**
+ * A chord name or a list of notes with its root moved to pitch class `pc` (0 is C), the rest moved
+ * with it: a chord keeps its name ("Cm9" -> "Dm9"), notes are written out with their octaves, the
+ * root in the octave it was in - placed in `octave` first when the text names none. Null for a
+ * text that is neither (a scale name's root is its first word, see scaleParts).
+ */
+export function transposePitchSet(text, pc, octave = null) {
+  const set = pitchSetOf(text);
+  if (!set) return null;
+  const t = String(text).trim();
+  const chord = /^([a-gA-G])([#b]*)(.*)$/.exec(t);
+  if (chord && !/\s/.test(t)) return `${PITCH_NAMES[((Math.round(pc) % 12) + 12) % 12].replace(/^./, (c) => c.toUpperCase())}${chord[3]}`;
+  const placed = pitchSetOf(placedAt(t, octave)) ?? set;
+  const root = Math.round(placed.rootMidi);
+  const to = root - (((root % 12) + 12) % 12) + (((Math.round(pc) % 12) + 12) % 12);
+  return placed.intervals.map((iv) => midiName(to + iv)).join(' ');
 }

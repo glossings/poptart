@@ -11,9 +11,9 @@
 //                slots with the edit in slot N only, so only bar N of the M-bar phrase changes.
 //
 // Nothing here touches the page. client.js hands the cycles hook the scanners pattern-core already
-// has (maskCode, callArgs, optionsIndex, INPUT_WIDGETS from widget-calls.mjs; isPatternPosition from
-// locations.mjs), so what counts as a call, an argument or a pattern position is decided by the same
-// code the evaluation's transpile uses.
+// has (maskCode, callArgs, optionsIndex, INPUT_WIDGETS, isSeqWidgetCall from widget-calls.mjs;
+// isPatternPosition from locations.mjs), so what counts as a call, an argument or a pattern position
+// is decided by the same code the evaluation's transpile uses.
 
 // ---------------------------------------------------------------------------------------------
 // The row
@@ -305,29 +305,6 @@ function enclosingCall(masked, pos) {
   return null;
 }
 
-// The steps() whose options hold `call` and say `pulses` or `rotate` - a euclid row, whose knobs
-// write its cells (see inline-widgets.mjs) - as `{ call, parsed }`, or null.
-function euclidRowAround(src, masked, call, deps) {
-  for (let pos = call.nameStart, outer; (outer = enclosingCall(masked, pos)); pos = outer.nameStart) {
-    if (outer.name !== 'steps' || outer.method) continue;
-    const parsed = deps.callArgs(src, outer.open, masked);
-    const o = parsed ? deps.optionsIndex('steps', parsed.args) : -1;
-    if (o < 0) return null;
-    const opts = parsed.args[o];
-    if (!(opts.from <= call.nameStart && call.nameStart < opts.to)) return null;
-    // Its own keys only: blank everything nested deeper than the object itself.
-    let depth = 0;
-    let own = '';
-    for (const ch of masked.slice(opts.from, opts.to)) {
-      if (ch === '}' || ch === ']' || ch === ')') depth--;
-      own += depth > 1 ? ' ' : ch;
-      if (ch === '{' || ch === '[' || ch === '(') depth++;
-    }
-    return /(?:^|[{,\s])(?:pulses|rotate)\s*:/.test(own) ? { call: outer, parsed } : null;
-  }
-  return null;
-}
-
 // Whether [start, end) is exactly one argument of a bare cat() whose arguments are M per variation.
 function isCatSlot(doc, masked, start, end, m, deps) {
   const call = enclosingCall(masked, start);
@@ -385,16 +362,14 @@ export function cyclesRewrite(doc, change, { n, m, deps, gesture = false }) {
   const newLit = after.slice(lit.start, lit.end + delta);
 
   // Inside an input widget's call: the whole call alternates, as cat() of M copies of it.
-  for (let pos = lit.start, inner; (inner = enclosingCall(masked, pos)); pos = inner.nameStart) {
-    if (!deps.inputWidgets.includes(inner.name) || inner.method) continue;
-    let call = inner;
-    let parsed = deps.callArgs(src, call.open, masked);
+  for (let pos = lit.start, call; (call = enclosingCall(masked, pos)); pos = call.nameStart) {
+    if (!deps.inputWidgets.includes(call.name) || call.method) continue;
+    const parsed = deps.callArgs(src, call.open, masked);
     if (!parsed) return null;
+    // seq(a, b) with patterns is the join, not the step sequencer (see widget-calls' isSeqWidgetCall).
+    if (call.name === 'seq' && deps.isSeqWidgetCall && !deps.isSeqWidgetCall(parsed.args)) continue;
     const idx = parsed.args.findIndex((a) => a.from <= lit.start && lit.end <= a.to);
     if (idx >= 0 && idx === deps.optionsIndex(call.name, parsed.args)) return null; // its size, its MIDI: not a value
-    // A knob in a euclid row's options writes the row's cells: the row, knobs and all, alternates.
-    const row = euclidRowAround(src, masked, call, deps);
-    if (row) ({ call, parsed } = row);
     const start = call.nameStart;
     const end = parsed.close + 1;
     if (isCatSlot(src, masked, start, end, m, deps)) return null;

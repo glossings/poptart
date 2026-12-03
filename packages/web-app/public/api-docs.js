@@ -226,8 +226,8 @@ const API_DOCS = {
   },
   seq: {
     kind: 'builder',
-    sig: 'seq(...patterns)',
-    desc: 'Splits each cycle evenly between the patterns, one after another.',
+    sig: 'seq(...patterns) · seq(row, { octaves, mono, width, height }?)',
+    desc: 'Splits each cycle evenly between the patterns, one after another. Given a row of steps, a count or nothing, it is a step sequencer drawn in the code: notes in the song scale, each held or struck again over its length.',
     eg: 'seq(s("bd*4"), s("hh*8"))',
   },
   // ----------------------------------------------------------------- randomness / tempo
@@ -649,7 +649,7 @@ const API_DOCS = {
   },
   steps: {
     kind: 'builder',
-    sig: 'steps(cells, { width, height, mutate, pulses, rotate }?)',
+    sig: 'steps(cells, { width, height, mutate }?)',
     desc: 'A row of step cells played as a pattern: x is a hit, . a rest.',
     eg: 's("bd").struct(steps("x . . x . . x ."))',
   },
@@ -829,8 +829,6 @@ const OPTION_DOCS = {
   },
   steps: {
     mutate: CELL_MUTATE,
-    pulses: 'Writes the cells as a euclid of this many hits; a knob or pattern rewrites them as it moves.',
-    rotate: 'Turns the euclid\'s hits this many steps later; 0 when left out.',
     ...CELL_SIZE,
     ...MIDI_OF.cells,
   },
@@ -848,6 +846,11 @@ const OPTION_DOCS = {
   shiftreg: { mutate: CELL_MUTATE, ...CELL_SIZE },
   acid: {
     mutate: 'The chance each step is thrown again every cycle, 0 to 1.',
+    width: 'One step\'s width, in pixels.',
+  },
+  seq: {
+    octaves: 'How many octaves of the scale the heights reach over, 1 to 4; 2 when left out.',
+    mono: 'true plays one note at a time: each hit cuts off the one still ringing.',
     width: 'One step\'s width, in pixels.',
   },
   sliders: {

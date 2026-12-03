@@ -19,11 +19,13 @@ export { HARDWARE_KINDS, HARDWARE_OPTIONS, BINDING_KEYS, HARDWARE_RELEASE_MS, GR
 // kit()'s sounds and grooves, thrown by the editor with the same code (see kit.mjs).
 export { KIT_SOUNDS, KIT_STEPS, KIT_FIELDS, kitNoteOf, KIT_TYPES, parseKitSound, throwKitSounds, throwKitGroove, kitRowsText, newKitSeed, kitPartOf, kitSound } from './kit.mjs';
 export { ACID_KNOBS, ACID_DEFAULT_STEPS, acidLoop, setAcidLoop, acidKnob, throwAcidRow, newAcidSeed, parseAcidRow, acidNotes, mutateAcidRow, setAcidStep, acidToken, acidPoolFor } from './acid.mjs';
-// The euclid layout steps({ pulses, rotate }) writes its cells with, the same one .euclid() plays.
-import { euclidHits } from './mini.mjs';
+// seq()'s row, its euclid, its density and its tap button, which the editor runs with the same code.
+// Its scale picker reads and writes scales with notes.mjs's own reading of them.
+export { parseScaleName, scaleParts, scaleAtOctave, modeNames, noteToMidi, pitchSetOf, scaleNotesText, transposePitchSet } from './notes.mjs';
+export { SEQ_DEFAULT_STEPS, SEQ_OCTAVES, SEQ_ROOT_OCTAVE, seqMonoNotes, parseSeqRow, seqToken, seqRestRow, seqNotes, setSeqStep, seqHeightFor, euclidSeqRow, rotateSeqLoop, seqLoopHits, seqDensityRow, seqStepAt, seqTapPress, seqTapRelease } from './seq.mjs';
 import { KIT_SOUNDS } from './kit.mjs';
 
-export const INPUT_WIDGETS = Object.freeze(['slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'sliders', 'matrix', 'kit', 'shiftreg', 'acid', 'switcher']);
+export const INPUT_WIDGETS = Object.freeze(['slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'sliders', 'matrix', 'kit', 'shiftreg', 'acid', 'seq', 'switcher']);
 
 /** Calls that draw what a pattern is doing - its sound, or its events and values. */
 export const DISPLAY_WIDGETS = Object.freeze(['scope', 'spectrum', 'waveform', 'imager', 'meter', 'punchcard', 'plot', 'chroma']);
@@ -38,7 +40,7 @@ export const RAW_TEXT_WIDGETS = Object.freeze(['steps', 'sliders', 'matrix', 'ki
  * The input widgets the editor draws IN PLACE of their call: the text folds away under the control
  * (it stays in the buffer, and is still what is evaluated), and right-clicking the control opens it.
  */
-export const FOLDED_WIDGETS = Object.freeze(['steps', 'sliders', 'matrix', 'kit', 'shiftreg', 'acid']);
+export const FOLDED_WIDGETS = Object.freeze(['steps', 'sliders', 'matrix', 'kit', 'shiftreg', 'acid', 'seq']);
 
 /**
  * Every input widget's size, in CSS pixels: what it is drawn at unless its call says `{ size }`,
@@ -62,6 +64,7 @@ export const INPUT_SIZES = Object.freeze({
   kit: Object.freeze({ size: 16, min: 8, max: 48 }),
   shiftreg: Object.freeze({ size: 16, min: 8, max: 48 }),
   acid: Object.freeze({ size: 64, min: 24, max: 240 }),
+  seq: Object.freeze({ size: 64, min: 24, max: 240 }),
 });
 
 /**
@@ -101,6 +104,7 @@ export const WIDGET_BOXES = Object.freeze({
   shiftreg: Object.freeze({ width: INPUT_SIZES.shiftreg, height: INPUT_SIZES.shiftreg, lone: 'both' }),
   // A bar's width and height, as sliders()'s.
   acid: Object.freeze({ width: side(16, 6, 48), height: INPUT_SIZES.acid, lone: 'height' }),
+  seq: Object.freeze({ width: side(16, 6, 48), height: INPUT_SIZES.seq, lone: 'height' }),
   sliders: Object.freeze({ width: side(16, 6, 48), height: INPUT_SIZES.sliders, lone: 'height' }),
   meter: Object.freeze({ width: side(48, 6, 480), height: side(12, 6, 240), lone: null }),
   scope: Object.freeze({ width: DISPLAY_WIDTH, height: displayHeight('scope'), lone: 'height' }),
@@ -239,6 +243,8 @@ export function findWidgetCalls(code, masking = null) {
     const open = at + m[0].length - 1;
     let k = open + 1;
     while (k < src.length && /\s/.test(src[k])) k++;
+    // seq(a, b) with patterns is the join (signal.mjs's seq); only the step sequencer is a control.
+    if (name === 'seq' && !isSeqWidgetCall(callArgs(src, open, masked)?.args ?? null)) continue;
     const lit = litAt.get(k);
     const call = { kind: name, name, at, open, method, input, lit: lit ? lit.contentStart : -1 };
     // A matrix's rows are each their own literal, inside the object: where each one's text starts,
@@ -251,6 +257,21 @@ export function findWidgetCalls(code, masking = null) {
     out.push(call);
   }
   return out;
+}
+
+/**
+ * Whether a seq() call - its arguments as callArgs gives them - is the step sequencer: nothing, a
+ * count, or one string of steps, with an options object after it or not. Anything else is the join
+ * of patterns that splits each cycle between them, as it always was. A call not yet closed (null)
+ * is read as the sequencer while it is being typed.
+ */
+export function isSeqWidgetCall(args) {
+  if (!args) return true;
+  const pos = args.length && args[args.length - 1].text[0] === '{' ? args.slice(0, -1) : args;
+  if (pos.length > 1) return false;
+  if (!pos.length) return true;
+  const t = pos[0].text.trim();
+  return /^\d+$/.test(t) || !!wholeLiteral(t);
 }
 
 /**
@@ -323,18 +344,85 @@ function pushArg(src, args, from, to) {
  * cell is `{ token, from, to, on }` with offsets into the text; `.`, `~`, `-` and `_` are rests.
  */
 export function parseCells(text) {
+  return scanRow(text).cells;
+}
+
+// A row's cells and its loop marks (`|`, as acid()'s and seq()'s rows have them): a mark is no cell,
+// and sits before the cell `step`. Spaced rows keep a mark as a word of its own; a one-character-a-step
+// row has it as a character.
+function scanRow(text) {
   const src = String(text ?? '');
   const cells = [];
+  const marks = [];
+  const add = (token, from) => {
+    if (token === '|') marks.push({ from, to: from + 1, step: cells.length });
+    else cells.push(cellOf(token, from));
+  };
   if (/\s/.test(src.trim())) {
     const re = /\S+/g;
     let m;
-    while ((m = re.exec(src))) cells.push(cellOf(m[0], m.index));
+    while ((m = re.exec(src))) add(m[0], m.index);
   } else {
     const lead = src.length - src.trimStart().length;
     const body = src.trim();
-    for (let i = 0; i < body.length; i++) cells.push(cellOf(body[i], lead + i));
+    for (let i = 0; i < body.length; i++) add(body[i], lead + i);
   }
-  return cells;
+  return { cells, marks };
+}
+
+/**
+ * The steps a row of cells loops, `{ from, to, n, marked }` (to exclusive): between its two `|`
+ * marks, or the whole row when it has fewer than two (a lone mark loops from it to the end), as
+ * acid.mjs's acidLoop reads them. `marked` is whether the row has any mark.
+ */
+export function cellLoop(text) {
+  const { cells, marks } = scanRow(text);
+  const n = cells.length;
+  const from = Math.min(marks[0]?.step ?? 0, n);
+  const to = marks.length >= 2 ? Math.max(from, Math.min(marks[1].step, n)) : n;
+  return to > from ? { from, to, n, marked: marks.length > 0 } : { from: 0, to: n, n, marked: marks.length > 0 };
+}
+
+/**
+ * The row with its loop marks around steps `from` to `to` (exclusive), put in the way the row is
+ * written - a word of their own in a spaced row, a character in a one-character-a-step row - and
+ * the rest of it as it was. No marks when that is all of the row.
+ */
+export function setCellLoop(text, from, to) {
+  const src = String(text ?? '');
+  const { marks } = scanRow(src);
+  const compact = !/\s/.test(src.trim());
+  let clean = src;
+  for (const m of [...marks].reverse()) {
+    if (compact) {
+      clean = clean.slice(0, m.from) + clean.slice(m.to);
+      continue;
+    }
+    const after = clean.slice(m.to).search(/\S/);
+    if (after >= 0) clean = clean.slice(0, m.from) + clean.slice(m.to + after);
+    else {
+      const before = clean.slice(0, m.from).length - clean.slice(0, m.from).trimEnd().length;
+      clean = clean.slice(0, m.from - before) + clean.slice(m.to);
+    }
+  }
+  const { cells } = scanRow(clean);
+  const n = cells.length;
+  const a = Math.max(0, Math.min(n, Math.round(from)));
+  const b = Math.max(a, Math.min(n, Math.round(to)));
+  if (!n || (a === 0 && b === n) || a === b) return clean;
+  const mark = compact ? '|' : '| ';
+  const closed = b < n ? clean.slice(0, cells[b].from) + mark + clean.slice(cells[b].from)
+    : clean.slice(0, cells[n - 1].to) + (compact ? '|' : ' |') + clean.slice(cells[n - 1].to);
+  return closed.slice(0, cells[a].from) + mark + closed.slice(cells[a].from);
+}
+
+// `next` (a rewrite of the row `was`) with the loop marks `was` had, around the same steps (`map`
+// moves them when the rewrite changed the count of steps).
+function keepLoop(was, next, map = (from, to) => [from, to]) {
+  const loop = cellLoop(was);
+  if (!loop.marked) return next;
+  const [from, to] = map(loop.from, loop.to);
+  return setCellLoop(next, from, to);
 }
 
 const REST_TOKENS = new Set(['.', '~', '-', '_']);
@@ -347,10 +435,9 @@ function cellOf(token, from) {
  * The row text with cell `index` switched on or off, written so nothing else in the row moves:
  * a one-character row stays one character per step, and a token row keeps its spacing - an
  * off cell becomes `.` padded to the width the hit had, a cell switched on takes the nearest
- * hit's token to its left (else "x") when it fits the width the rest had - or `hit`, when given:
- * a euclid row's hand-added hit (see EUCLID_ADDED).
+ * hit's token to its left (else "x") when it fits the width the rest had.
  */
-export function toggleCell(text, index, hit = null) {
+export function toggleCell(text, index) {
   const src = String(text ?? '');
   const cells = parseCells(src);
   const cell = cells[index];
@@ -358,7 +445,6 @@ export function toggleCell(text, index, hit = null) {
   const compact = !/\s/.test(src.trim());
   let token;
   if (cell.on) token = '.';
-  else if (hit) token = hit;
   else {
     const left = cells.slice(0, index).reverse().find((c) => c.on) ?? cells.find((c) => c.on);
     token = left ? left.token : 'x';
@@ -410,17 +496,62 @@ export function randomRow(text, random = Math.random) {
   const row = cells.map((_, i) => (on.has(i) ? pool[pick(pool.length)] : '.'));
   const lead = src.length - src.trimStart().length;
   const trail = src.length - src.trimEnd().length;
-  return src.slice(0, lead) + row.join(compact ? '' : ' ') + src.slice(src.length - trail);
+  return keepLoop(src, src.slice(0, lead) + row.join(compact ? '' : ' ') + src.slice(src.length - trail));
 }
 
 // A row's cells written back the way the row was - one character a step, or spaced - with any
 // space around it kept, so the grid redraws in place.
-function writeRow(src, tokens) {
+function writeRow(src, tokens, map) {
   const compact = !/\s/.test(src.trim());
   const lead = src.length - src.trimStart().length;
   const trail = src.length - src.trimEnd().length;
   const body = compact ? tokens.map((t) => (t.length > 1 ? 'x' : t)).join('') : tokens.join(' ');
-  return src.slice(0, lead) + body + src.slice(src.length - trail);
+  return keepLoop(src, src.slice(0, lead) + body + src.slice(src.length - trail), map);
+}
+
+/** How far a density drag reaches: 0 every hit gone, 1 the row as written, 2 every cell a hit. */
+export const DENSITY_MAX = 2;
+
+// How strongly a cell sits on the beat: 0 on the downbeat, 1 on the half, 2 on the quarters, and
+// so on down to the odd sixteenths - the fewest halvings of the cycle that land on it.
+function beatDepth(i, n) {
+  for (let k = 0; k <= 12; k++) if (((i * 2 ** k) % n) === 0) return k;
+  return 13;
+}
+
+/**
+ * The row at another density, from the row as it stood when the drag began: `amount` 1 is that
+ * row, below it hits go - the weakest first (the odd sixteenths, then the eighths' offbeats, the
+ * downbeat last) until none are left at 0 - and above it the rests fill, the strongest first,
+ * until every cell plays at DENSITY_MAX. The order is the row's own and fixed (ties broken by a
+ * hash of the row), so dragging back puts back the very hits that went. Written as toggleCell
+ * writes a cell, so the row keeps its spacing and a hit takes the token beside it.
+ */
+export function densityRow(text, amount) {
+  const src = String(text ?? '');
+  const cells = parseCells(src);
+  const n = cells.length;
+  const a = Math.min(DENSITY_MAX, Math.max(0, Number(amount)));
+  if (!n || !Number.isFinite(a) || a === 1) return src;
+  let h = 2166136261;
+  for (const ch of src) h = Math.imul(h ^ ch.charCodeAt(0), 16777619);
+  const tie = (i) => {
+    let x = Math.imul((h ^ (i + 1)) >>> 0, 2654435761) >>> 0;
+    x ^= x >>> 15;
+    return x / 4294967296;
+  };
+  const rank = (i) => beatDepth(i, n) + tie(i);
+  let picks;
+  if (a < 1) {
+    const hits = cells.map((c, i) => (c.on ? i : -1)).filter((i) => i >= 0).sort((x, y) => rank(y) - rank(x));
+    picks = hits.slice(0, Math.round(hits.length * (1 - a)));
+  } else {
+    const rests = cells.map((c, i) => (c.on ? -1 : i)).filter((i) => i >= 0).sort((x, y) => rank(x) - rank(y));
+    picks = rests.slice(0, Math.round(rests.length * (a - 1)));
+  }
+  let out = src;
+  for (const i of picks) out = toggleCell(out, i);
+  return out;
 }
 
 /**
@@ -437,7 +568,7 @@ export function coarserRow(text) {
     const hit = [cells[i], cells[i + 1]].find((c) => c?.on);
     tokens.push(hit ? hit.token : '.');
   }
-  return writeRow(src, tokens);
+  return writeRow(src, tokens, (from, to) => [Math.floor(from / 2), Math.ceil(to / 2)]);
 }
 
 /** The row at twice its resolution: each cell itself followed by a rest. Undone by coarserRow. */
@@ -445,7 +576,7 @@ export function finerRow(text) {
   const src = String(text ?? '');
   const cells = parseCells(src);
   if (!cells.length) return src;
-  return writeRow(src, cells.flatMap((c) => [c.on ? c.token : '.', '.']));
+  return writeRow(src, cells.flatMap((c) => [c.on ? c.token : '.', '.']), (from, to) => [from * 2, to * 2]);
 }
 
 /**
@@ -465,44 +596,6 @@ export function randomValues(text, min = 0, max = 1, decimals = 2, random = Math
   const lead = src.length - src.trimStart().length;
   const trail = src.length - src.trimEnd().length;
   return src.slice(0, lead) + row.join(' ') + src.slice(src.length - trail);
-}
-
-// ---------------------------------------------------------------------------- euclid rows
-
-/** steps()'s options that write its cells as a euclid: `{ pulses: 5, rotate: 2 }`. */
-export const PULSES_OPTION = 'pulses';
-export const ROTATE_OPTION = 'rotate';
-
-/** A hit of a euclid row the hand added: kept when the euclid writes the row again. */
-export const EUCLID_ADDED = 'X';
-/** A hit of a euclid row the euclid wrote: the next turn of a knob writes it again, or not. */
-export const EUCLID_HIT = 'x';
-
-/**
- * A steps() row written again as the euclid of `pulses` hits over its cells, turned `rotate`
- * steps later (mini's euclidHits, the layout .euclid() plays). Only the euclid's own cells - `x`
- * and the rests - are its to write: every other cell is the hand's and stays as it is - an added
- * hit (EUCLID_ADDED), a number, a word. So hits the hand took out of the euclid come back, and
- * hits it added stay. Written so the columns stay as toggleCell keeps them. `{ text, edits }` as
- * mutateRow gives them. A row whose pulses are not a number is as it was.
- */
-export function euclidRow(text, pulses, rotate = 0) {
-  const src = String(text ?? '');
-  const cells = parseCells(src);
-  const p = Number(pulses);
-  if (!cells.length || !Number.isFinite(p)) return { text: src, edits: [] };
-  const r = Number(rotate);
-  const hits = euclidHits(p, cells.length, Number.isFinite(r) ? r : 0);
-  const compact = !/\s/.test(src.trim());
-  const edits = [];
-  cells.forEach((cell, i) => {
-    if (cell.on && cell.token !== EUCLID_HIT) return; // the hand's
-    let token = hits[i] ? EUCLID_HIT : '.';
-    if (token === cell.token || (!cell.on && !hits[i])) return;
-    if (!compact && token.length < cell.to - cell.from) token = token.padEnd(cell.to - cell.from, ' ');
-    edits.push({ from: cell.from, to: cell.to, text: token });
-  });
-  return { text: applyEdits(src, edits), edits };
 }
 
 // ---------------------------------------------------------------------------- mutation
@@ -543,10 +636,9 @@ function applyEdits(src, edits) {
  * nearest hit's token to its left in the row as it was (x when it had none); one switched off
  * becomes `.`, written so the columns stay as toggleCell keeps them. `{ text, edits }`: the new
  * row, and the edits over the old one that make it (`{ from, to, text }`, one per switched cell,
- * in order). `random` is the generator - one draw per cell, in order - for tests. `hit`, when
- * given, is the token every cell switched on takes (a euclid row's generated `x`).
+ * in order). `random` is the generator - one draw per cell, in order - for tests.
  */
-export function mutateRow(text, p, random = Math.random, hit = null) {
+export function mutateRow(text, p, random = Math.random) {
   const src = String(text ?? '');
   const cells = parseCells(src);
   const prob = probability(p);
@@ -556,7 +648,6 @@ export function mutateRow(text, p, random = Math.random, hit = null) {
     if (!(random() < prob)) return;
     let token;
     if (cell.on) token = '.';
-    else if (hit) token = hit;
     else {
       const left = cells.slice(0, i).reverse().find((c) => c.on) ?? cells.find((c) => c.on);
       token = left ? left.token : 'x';
@@ -851,6 +942,9 @@ export function optionNumber(text, key) {
   return Number.isFinite(v) ? v : null;
 }
 
+// An option's value as optionEdit and optionDrop find it written: a number, or true or false.
+const OPTION_VALUE = '[-+]?(?:\\d+\\.?\\d*|\\.\\d+)|true\\b|false\\b';
+
 /**
  * The one edit that sets option `key` to `value` in a call - `{ from, to, text }` over the same
  * code `parsed` (callArgs's answer) was measured on. Everything else in the call stays as written:
@@ -863,7 +957,7 @@ export function optionEdit(kind, parsed, key, value) {
   if (o >= 0) {
     const arg = parsed.args[o];
     const masked = optionsMask(arg.text);
-    const m = new RegExp(`((?:^|[{,\\s])${key}\\s*:\\s*)([-+]?(?:\\d+\\.?\\d*|\\.\\d+))`).exec(masked);
+    const m = new RegExp(`((?:^|[{,\\s])${key}\\s*:\\s*)(${OPTION_VALUE})`).exec(masked);
     if (m) {
       const from = arg.from + m.index + m[1].length;
       return { from, to: from + m[2].length, text };
@@ -895,7 +989,7 @@ export function optionDrop(kind, parsed, key) {
   if (o < 0) return null;
   const arg = parsed.args[o];
   const masked = optionsMask(arg.text);
-  const m = new RegExp(`(^|[{,\\s])(${key}\\s*:\\s*[-+]?(?:\\d+\\.?\\d*|\\.\\d+))`).exec(masked);
+  const m = new RegExp(`(^|[{,\\s])(${key}\\s*:\\s*(?:${OPTION_VALUE}))`).exec(masked);
   if (!m) return null;
   let from = m.index + m[1].length;
   let to = from + m[2].length;
@@ -941,14 +1035,55 @@ export function mutateEdit(kind, parsed, p) {
     if (pos[1]) return { from: pos[1].from, to: pos[1].to, text };
     return pos[0] ? { from: pos[0].to, to: pos[0].to, text: `, ${text}` } : null;
   }
-  if (p != null) return optionEdit(kind, parsed, MUTATE_OPTION, p);
+  return optionWrite(kind, parsed, MUTATE_OPTION, p);
+}
+
+/**
+ * The one edit that sets option `key` to `value` (a number, true or false), or takes it out for
+ * null - `{ from, to, text }` like optionEdit's, or null when there is nothing to do. An options
+ * object left empty goes with it, and the comma before it.
+ */
+export function optionWrite(kind, parsed, key, value) {
+  if (value != null) return optionEdit(kind, parsed, key, value);
   const o = optionsIndex(kind, parsed.args);
   if (o < 0) return null;
   const opts = parsed.args[o];
-  const only = new RegExp(`^\\{\\s*${MUTATE_OPTION}\\s*:\\s*[-+]?(?:\\d+\\.?\\d*|\\.\\d+)\\s*,?\\s*\\}$`).test(maskCode(opts.text).masked);
-  if (!only) return optionDrop(kind, parsed, MUTATE_OPTION);
+  const only = new RegExp(`^\\{\\s*${key}\\s*:\\s*(?:${OPTION_VALUE})\\s*,?\\s*\\}$`).test(maskCode(opts.text).masked);
+  if (!only) return optionDrop(kind, parsed, key);
   const prev = parsed.args[o - 1];
   return { from: prev ? prev.to : opts.from, to: opts.to, text: '' };
+}
+
+/**
+ * The `.scale(...)` written straight after a call that closes at `close` in `code` (spaces and
+ * line breaks between them allowed): `{ from, to, arg }` - the span of `.scale(...)` itself, and
+ * its argument (callArgs's, null when it has none) - or null when the next thing is not one.
+ */
+export function trailingScale(code, close) {
+  const src = String(code);
+  const masked = maskCode(src).masked;
+  const m = /^\s*\.\s*scale\s*\(/.exec(masked.slice(close + 1));
+  if (!m) return null;
+  const open = close + m[0].length;
+  const parsed = callArgs(src, open, masked);
+  if (!parsed) return null;
+  let from = close + 1;
+  while (/\s/.test(src[from])) from++;
+  return { from, to: parsed.close + 1, arg: parsed.args[0] ?? null };
+}
+
+/**
+ * The one edit that makes the call closing at `close` be followed by `.scale("text")`: its argument
+ * rewritten when one is there, one written straight after the call when not - or, for null, the
+ * `.scale(...)` taken out. `{ from, to, text }`, or null when there is nothing to do.
+ */
+export function trailingScaleEdit(code, close, text) {
+  const at = trailingScale(code, close);
+  if (text == null) return at ? { from: close + 1, to: at.to, text: '' } : null;
+  const lit = JSON.stringify(String(text));
+  if (!at) return { from: close + 1, to: close + 1, text: `.scale(${lit})` };
+  if (at.arg) return { from: at.arg.from, to: at.arg.to, text: lit };
+  return { from: at.to - 1, to: at.to - 1, text: lit };
 }
 
 // ---------------------------------------------------------------------------- switcher()
@@ -1417,7 +1552,7 @@ function optionEntry(kind, parsed, key) {
 
 // The edit that sets option `key` to the code `text` whatever it is written as now, or (text null)
 // takes it out with the comma that went with it. Null when there is nothing to do.
-function optionWrite(kind, parsed, key, text) {
+function kitOptionWrite(kind, parsed, key, text) {
   const e = optionEntry(kind, parsed, key);
   if (text == null) {
     if (!e) return null;
@@ -1492,7 +1627,7 @@ export function kitSoundsEdit(code, open, kit) {
   // written. One at a time, measured again after each.
   for (const key of KIT_SOUND_OPTIONS) {
     const v = kit?.options?.[key];
-    apply(optionWrite('kit', parsed, key, v == null ? null : kitValueText(v)));
+    apply(kitOptionWrite('kit', parsed, key, v == null ? null : kitValueText(v)));
     parsed = callArgs(src, open);
   }
   // An options object left empty by that goes with them.

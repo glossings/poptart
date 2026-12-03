@@ -221,6 +221,8 @@ function inlineWidgetsFor(editor) {
       // A pads() widget took the typing keyboard, or gave it back: one thing plays from the keys.
       // A click on a switcher()'s pattern has written it into the call: heard at once.
       evaluate: () => evalEditor(editor),
+      // The song's key, as setscale() last set it for this deck: what seq() plays in by itself.
+      songScale: () => deckKeys[deck].scale,
       onPadsKeys: (on) => {
         if (on && prKbOn) prSetKeyboard(false);
         if (!on) padsKeysRelease();
@@ -987,6 +989,54 @@ function copyLines(cm, dir) {
 // every gutter it will ever draw, at construction; the carets themselves are in foldGroups.
 const GROUP_GUTTER = 'poptart-group-fold';
 
+// Cmd-Right and Cmd-Left on a line a folded control sits in: to the line's real end and start.
+// CodeMirror finds them by what is drawn level with the caret, and beside a control taller than a
+// line - a kit(), a matrix() - that is partway along, short of the code after the fold. Lines with
+// no fold keep the usual behavior, which follows a soft-wrapped line's rows. Every editor's, since
+// every editor can fold.
+{
+  // A control drawn over a span of text: a fold. One drawn at a point (a knob() is a bookmark)
+  // covers no text and joins no lines.
+  const isFold = (m) => m.replacedWith && m.type !== 'bookmark';
+  const foldedLine = (ed, line) => ed.findMarks({ line, ch: 0 }, { line, ch: ed.getLine(line).length })
+    .some(isFold);
+  const visualLines = (ed, line) => {
+    // The lines a fold joins into the one the caret is on, first to last.
+    let first = line;
+    let last = line;
+    for (const m of ed.getAllMarks()) {
+      if (!isFold(m)) continue;
+      const f = m.find();
+      if (!f?.from || f.from.line > last || f.to.line < first) continue;
+      first = Math.min(first, f.from.line);
+      last = Math.max(last, f.to.line);
+    }
+    return { first, last };
+  };
+  const folded = (ed, line) => {
+    const { first, last } = visualLines(ed, line);
+    for (let l = first; l <= last; l++) if (foldedLine(ed, l)) return { first, last };
+    return null;
+  };
+  const right = CodeMirror.commands.goLineRight;
+  const left = CodeMirror.commands.goLineLeft;
+  const toEdge = (ed, end) => ed.extendSelectionsBy((range) => {
+    const f = folded(ed, range.head.line);
+    if (f) return end ? CodeMirror.Pos(f.last, ed.getLine(f.last).length) : CodeMirror.Pos(f.first, 0);
+    // A caret on a line with no fold, among several: where the usual command takes it.
+    const top = ed.cursorCoords(range.head, 'div').top + 5;
+    return ed.coordsChar({ left: end ? ed.display.lineDiv.offsetWidth + 100 : 0, top }, 'div');
+  }, { origin: '+move', bias: end ? -1 : 1 });
+  CodeMirror.commands.goLineRight = (ed) => {
+    if (!ed.listSelections().some((r) => folded(ed, r.head.line))) return right(ed);
+    return toEdge(ed, true);
+  };
+  CodeMirror.commands.goLineLeft = (ed) => {
+    if (!ed.listSelections().some((r) => folded(ed, r.head.line))) return left(ed);
+    return toEdge(ed, false);
+  };
+}
+
 const cm = CodeMirror.fromTextArea(document.getElementById('editor'), {
   mode: 'poptart',
   theme: 'poptart',
@@ -1060,6 +1110,31 @@ function onEveryDeck(hook) {
   hook(cm);
   if (deckBCM) hook(deckBCM);
 }
+
+// The scrolling width of a line a control is folded into. CodeMirror sizes its horizontal scroll by
+// the line with the most characters and counts a folded control as none, so a line holding a wide
+// one (a kit(), a matrix()) can reach past the end of the scroll: its end out of reach, and a swipe
+// to it pulled back. After every redraw the end of each such line is measured where it is drawn,
+// and the scroll made at least that wide.
+onEveryDeck((ed) => {
+  ed.on('update', () => {
+    const sizer = ed.display.sizer;
+    let widest = 0;
+    const seen = new Set();
+    for (const m of ed.getAllMarks()) {
+      if (!m.replacedWith || m.type === 'bookmark') continue;
+      const f = m.find();
+      if (!f?.to || seen.has(f.to.line)) continue;
+      seen.add(f.to.line);
+      // The line the fold ends on is where the code after it is drawn: its end is the line's end.
+      const end = ed.cursorCoords({ line: f.to.line, ch: ed.getLine(f.to.line).length }, 'local');
+      widest = Math.max(widest, end.left);
+    }
+    if (!widest) return;
+    const want = Math.ceil(widest + ed.display.barWidth + 24);
+    if ((parseFloat(sizer.style.minWidth) || 0) < want) sizer.style.minWidth = `${want}px`;
+  });
+});
 
 // Which livecode deck an editor is, and the other way round. Anything that is not deck B's pane -
 // the main buffer, and before DJ mode has ever opened that is all there is - is deck A.
@@ -2103,7 +2178,7 @@ onEveryDeck((ed) => ed.on('changes', (_, changes) => {
   if (changes.some((c) => c.origin === 'undo' || c.origin === 'redo')) refoldAll(ed);
   // A steps(), sliders(), matrix() or shiftreg() pasted or dropped in is drawn at once, as it was where it was
   // copied from, rather than sitting as text until the next evaluation.
-  else if (changes.some((c) => (c.origin === 'paste' || c.origin === 'drop') && /\b(?:steps|sliders|matrix|shiftreg|acid)\s*\(/.test(c.text.join('\n')))) refoldAll(ed);
+  else if (changes.some((c) => (c.origin === 'paste' || c.origin === 'drop') && /\b(?:steps|sliders|matrix|shiftreg|acid|seq)\s*\(/.test(c.text.join('\n')))) refoldAll(ed);
   // A gesture that writes an option into a folded control - mutate from the menu, a size from a
   // drag - lands inside the fold; the fold then has to shrink to the cells so the option shows as
   // code, and grow back over the call when the option is taken out.
@@ -8171,18 +8246,20 @@ function removeDeviceParam(trackLabel, slot, spec) {
   evalEditor(ed);
 }
 
-// The roots the window's scale picker offers, one for each of the twelve notes.
-const DEVICE_SCALE_ROOTS = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'];
 // The mode picker's choice that takes the Scale off the code: the track's key (or the song's).
 const DEVICE_SCALE_TRACK = 'track';
 // A Degrees call the window can rewrite: one plain list of whole numbers, or one number.
 const DEVICE_DEGREES_PLAIN = /^(?:(["'`])\s*-?\d+(?:\s+-?\d+)*\s*\1|-?\d+)$/;
-// Mini notation's own syntax: a Scale written with any of it is a pattern, not a name to pick over.
-const DEVICE_SCALE_PATTERNED = /[<>[\]{}*!@?~,|]/;
+
+// The scale picker (widgets/scale-picker.mjs), shared with seq()'s head.
+let scalePickerMod = null;
+import('/widgets/scale-picker.mjs')
+  .then((m) => { scalePickerMod = m; })
+  .catch((e) => logLine(`scale pickers failed to load: ${e.message}`, true));
 
 /**
  * The control of a device tuned to a scale (a takes 'scale' control: the Resonator's Scale), drawn
- * as a picker and a row of its degrees.
+ * as a picker and a row of its degrees (see widgets/scale-picker.mjs).
  *
  * The picker is a root and a mode, and writes `.param("Scale", "F minor")` for the slot ("track"
  * takes it out, leaving the track's key, or the song's). A Scale the code sets some other way - a
@@ -8197,44 +8274,17 @@ const DEVICE_SCALE_PATTERNED = /[<>[\]{}*!@?~,|]/;
 function deviceScaleWidget(trackLabel, slot, widget, cell) {
   cell.classList.add('device-widget-scale');
   const degreesSpec = { id: 'degrees', name: 'Degrees' };
-  const make = (tag, cls, text) => {
-    const el = document.createElement(tag);
-    if (cls) el.className = cls;
-    if (text != null) el.textContent = text;
-    return el;
-  };
-  const modes = (notesMod?.modeNames?.() ?? []).map((m) => m.name);
-  const modeKey = (name) => String(name).toLowerCase().replace(/[\s\-_:'"`]/g, '');
-  const pcOf = (root) => {
-    const midi = notesMod?.noteToMidi?.(`${root}3`);
-    return midi == null ? null : ((midi % 12) + 12) % 12;
-  };
-
-  const pick = make('div', 'device-scale-pick');
-  const rootSel = make('select', 'small device-scale-root');
-  DEVICE_SCALE_ROOTS.forEach((r, i) => rootSel.appendChild(Object.assign(make('option', null, r), { value: String(i) })));
-  const modeSel = make('select', 'small device-scale-mode');
-  pick.append(rootSel, modeSel);
-  // The name of the scale in force, under the picker - except where the figure that took the
-  // control over already prints it on its heading.
-  const readout = make('div', 'device-widget-value', widget.text ?? '');
-  const degreesName = make('div', 'device-widget-name', degreesSpec.name);
-  const row = make('div', 'device-degrees');
-  cell.append(pick, ...(widget.onFigure ? [] : [readout]), degreesName, row);
+  const sp = scalePickerMod;
+  if (!sp) return cell;
 
   // What the code says now: the Scale as written (a plain string, its root and mode where it is
   // one the picker has), and the Degrees as written.
   const codeScale = () => {
     const call = codeParamCall(trackLabel, slot, widget);
-    if (!call) return { kind: 'track' };
+    if (!call) return { kind: 'none' };
     const lit = /^(["'`])((?:\\.|(?!\1)[^\\])*)\1$/.exec(call.text);
-    if (!lit || DEVICE_SCALE_PATTERNED.test(lit[2])) return { kind: 'driven', text: call.text };
-    const text = lit[2].trim();
-    const parts = notesMod?.scaleParts?.(text);
-    const mode = parts ? modes.find((m) => modeKey(m) === modeKey(parts.mode)) : null;
-    const pc = parts ? pcOf(parts.root) : null;
-    if (mode && pc != null && /\S\s+\S/.test(text)) return { kind: 'mode', text, pc, mode, octave: parts.octave };
-    return { kind: 'text', text };
+    if (!lit || sp.SCALE_PATTERNED.test(lit[2])) return { kind: 'driven', text: call.text };
+    return sp.scaleOfText(lit[2], notesMod);
   };
   const codeDegrees = () => {
     const call = codeParamCall(trackLabel, slot, degreesSpec);
@@ -8243,85 +8293,39 @@ function deviceScaleWidget(trackLabel, slot, widget, cell) {
   };
 
   let shown = null; // the last answer from the host, { list, label, degrees }
-  const fillModes = (scale) => {
-    modeSel.innerHTML = '';
-    modeSel.appendChild(Object.assign(make('option', null, DEVICE_SCALE_TRACK), { value: DEVICE_SCALE_TRACK }));
-    // A Scale the picker has no name for is listed as written, so the menu says what is in force.
-    if (scale.kind === 'text' || scale.kind === 'driven') {
-      modeSel.appendChild(Object.assign(make('option', null, scale.text), { value: '', disabled: true }));
-    }
-    for (const m of modes) modeSel.appendChild(Object.assign(make('option', null, m), { value: m }));
-    modeSel.value = scale.kind === 'mode' ? scale.mode : scale.kind === 'track' ? DEVICE_SCALE_TRACK : '';
-    if (scale.kind === 'text' || scale.kind === 'driven') modeSel.selectedIndex = 1;
-  };
-  const paintPicker = () => {
-    const scale = codeScale();
-    fillModes(scale);
-    const driven = scale.kind === 'driven';
-    rootSel.disabled = modeSel.disabled = driven;
-    cell.classList.toggle('driven', driven);
-    // The root of the scale in force where the code names none of its own.
-    const inForce = shown?.list ? ((Math.round(shown.list[0]) % 12) + 12) % 12 : 0;
-    rootSel.value = String(scale.kind === 'mode' ? scale.pc : inForce);
-  };
-
-  // The mode of the scale in force, by name, for a root picked with no mode of the code's own.
-  const modeInForce = () => {
-    const parts = shown?.label ? notesMod?.scaleParts?.(shown.label) : null;
-    return (parts && modes.find((m) => modeKey(m) === modeKey(parts.mode))) ?? 'major';
-  };
   const writeScale = (root, mode, octave = null) => {
-    writeDeviceControl(trackLabel, slot, widget, JSON.stringify(`${DEVICE_SCALE_ROOTS[root]}${octave ?? ''} ${mode}`));
+    writeDeviceControl(trackLabel, slot, widget, JSON.stringify(`${sp.SCALE_ROOTS[root]}${octave ?? ''} ${mode}`));
   };
-  modeSel.onchange = () => {
-    const scale = codeScale();
-    if (scale.kind === 'driven') return;
-    if (modeSel.value === DEVICE_SCALE_TRACK) removeDeviceParam(trackLabel, slot, widget);
-    else if (modeSel.value) writeScale(Number(rootSel.value), modeSel.value, scale.kind === 'mode' ? scale.octave : null);
-  };
-  rootSel.onchange = () => {
-    const scale = codeScale();
-    if (scale.kind === 'driven') return;
-    writeScale(Number(rootSel.value), scale.kind === 'mode' ? scale.mode : modeInForce(), scale.kind === 'mode' ? scale.octave : null);
-  };
-
-  const paintDegrees = () => {
-    const size = shown?.list ? shown.list.length - 2 : 0;
-    const code = codeDegrees();
-    const driven = code.kind === 'driven';
-    row.classList.toggle('driven', driven);
-    if (row.childElementCount !== size) {
-      row.replaceChildren(...Array.from({ length: size }, (_, i) => {
-        // Numbered while there is room for the numbers; a scale of more steps than that (31edo)
-        // keeps its cells and says each one's number on hover.
-        const b = make('button', 'small device-degree', size <= 16 ? String(i) : '');
-        b.title = String(i);
-        b.tabIndex = -1;
-        b.onclick = () => toggleDegree(i);
-        return b;
-      }));
-    }
-    const on = shown?.degrees ? new Set(shown.degrees) : null;
-    [...row.children].forEach((b, i) => {
-      b.classList.toggle('on', !on || on.has(i));
-      b.disabled = driven;
-    });
-    degreesName.title = driven ? `Driven by ${code.text}.` : '';
-  };
-  const toggleDegree = (i) => {
-    if (!shown?.list || codeDegrees().kind === 'driven') return;
-    const size = shown.list.length - 2;
-    const on = new Set(shown.degrees ?? Array.from({ length: size }, (_, k) => k));
-    if (on.has(i)) on.delete(i);
-    else on.add(i);
-    if (!on.size) return; // none at all would be no bands: the last one stays
-    if (on.size === size) { removeDeviceParam(trackLabel, slot, degreesSpec); return; }
-    writeDeviceControl(trackLabel, slot, degreesSpec, JSON.stringify([...on].sort((a, b) => a - b).join(' ')));
-  };
+  const picker = sp.createScalePicker({
+    notes: notesMod,
+    none: DEVICE_SCALE_TRACK,
+    onMode: (value, scale) => {
+      if (value === DEVICE_SCALE_TRACK) removeDeviceParam(trackLabel, slot, widget);
+      else writeScale(Number(picker.rootSel.value), value, scale.kind === 'mode' ? scale.octave : null);
+    },
+    // A root picked with no mode of the code's own takes the mode of the scale in force.
+    onRoot: (root, scale) => writeScale(root, scale.kind === 'mode' ? scale.mode : sp.modeOfLabel(shown?.label, notesMod), scale.kind === 'mode' ? scale.octave : null),
+    onDegree: (i) => {
+      if (codeDegrees().kind === 'driven') return;
+      const on = sp.toggledDegrees(shown, i);
+      if (on === undefined) return;
+      if (on === null) removeDeviceParam(trackLabel, slot, degreesSpec);
+      else writeDeviceControl(trackLabel, slot, degreesSpec, JSON.stringify(on.join(' ')));
+    },
+  });
+  // The name of the scale in force, under the picker - except where the figure that took the
+  // control over already prints it on its heading.
+  const make = (cls, text) => Object.assign(document.createElement('div'), { className: cls, textContent: text });
+  const readout = make('device-widget-value', widget.text ?? '');
+  const degreesName = make('device-widget-name', degreesSpec.name);
+  cell.append(picker.pick, ...(widget.onFigure ? [] : [readout]), degreesName, picker.row);
 
   const paint = () => {
-    paintPicker();
-    paintDegrees();
+    const scale = codeScale();
+    const degrees = codeDegrees();
+    cell.classList.toggle('driven', scale.kind === 'driven');
+    picker.paint({ scale, inForce: shown, degreesDriven: degrees.kind === 'driven' });
+    degreesName.title = degrees.kind === 'driven' ? `Driven by ${degrees.text}.` : '';
     if (!shown?.label) return;
     readout.textContent = shown.label;
     // The same name on the heading of the figure that took the control over, which is drawn
@@ -19191,6 +19195,31 @@ function openCtxMenu(el, clientX, clientY, { head = '', items = [], after = null
         continue;
       }
       if (!Array.isArray(entry)) {
+        if (entry.slider) {
+          // A value dragged in place: `start()` begins what it moves, once, on the first move, and
+          // what it returns takes every value (`set`) and each let-go (`done`). The menu stays up.
+          const row = document.createElement('label');
+          row.className = 'ctx-slider';
+          const name = document.createElement('span');
+          name.textContent = entry.slider;
+          const input = document.createElement('input');
+          input.type = 'range';
+          input.min = String(entry.min ?? 0);
+          input.max = String(entry.max ?? 1);
+          input.step = String(entry.step ?? 0.01);
+          input.value = String(entry.value ?? 0);
+          if (entry.title) row.title = entry.title;
+          let session = null;
+          input.addEventListener('input', () => {
+            session ??= entry.start();
+            session?.set(Number(input.value));
+          });
+          input.addEventListener('change', () => session?.done());
+          row.addEventListener('mouseenter', () => onHoverOut?.());
+          row.append(name, input);
+          container.appendChild(row);
+          continue;
+        }
         if (entry.sub) {
           // A category row: hovering unfolds its menu beside the entry (leaving folds it back);
           // the nested menu lives INSIDE the root element, so dismissal and Escape see one tree.
@@ -21270,9 +21299,10 @@ function ingestGrid(region, grid) {
 function foldedRanges(ed) {
   const out = [];
   for (const mk of ed.getAllMarks()) {
-    if (!mk.replacedWith) continue;
+    // A control drawn at a point (a knob() is a bookmark) covers no text: nothing is folded there.
+    if (!mk.replacedWith || mk.type === 'bookmark') continue;
     const f = mk.find();
-    if (f) out.push([ed.indexFromPos(f.from), ed.indexFromPos(f.to)]);
+    if (f?.from) out.push([ed.indexFromPos(f.from), ed.indexFromPos(f.to)]);
   }
   return out;
 }
@@ -34758,7 +34788,7 @@ function cyclesSettings() {
   return {
     n: cycles.n,
     m: cycles.m,
-    deps: { maskCode: c.maskCode, callArgs: c.callArgs, optionsIndex: c.optionsIndex, inputWidgets: c.INPUT_WIDGETS, isPatternPosition: locationsMod.isPatternPosition },
+    deps: { maskCode: c.maskCode, callArgs: c.callArgs, optionsIndex: c.optionsIndex, inputWidgets: c.INPUT_WIDGETS, isSeqWidgetCall: c.isSeqWidgetCall, isPatternPosition: locationsMod.isPatternPosition },
   };
 }
 
@@ -43202,6 +43232,9 @@ async function padsToRoll(ed, take) {
   logLine(`to piano roll: ${n} hit${n === 1 ? '' : 's'} into a new roll "${rollId}" on "${trackId}" (${res.mode} rows)`, 'ok');
 }
 
+/** How far the editor menu's density slider reaches: 2 is every cell a hit (see widget-calls' densityRow). */
+const DENSITY_MAX = 2;
+
 // The literal becomes the control's call, and the buffer is evaluated so the control is drawn.
 function replaceLiteral(ed, lit, text) {
   ed.replaceRange(text, ed.posFromIndex(lit.from), ed.posFromIndex(lit.to));
@@ -43218,7 +43251,7 @@ function openEditorMenu(ed, e) {
   // over it again - the one way into the call behind a control that clicks play.
   const widgetHit = selected ? null : widgetFoldAt(ed, e);
   if (widgetHit) {
-    const shown = widgetHit.kind === 'sliders' ? 'bars' : widgetHit.kind === 'acid' ? 'steps' : 'cells';
+    const shown = widgetHit.kind === 'sliders' ? 'bars' : widgetHit.kind === 'acid' || widgetHit.kind === 'seq' ? 'steps' : 'cells';
     const these = `these ${shown}`;
     const as = shown;
     items.unshift(widgetHit.folded
@@ -43231,10 +43264,27 @@ function openEditorMenu(ed, e) {
         steps: 'as many hits as now, somewhere else',
         sliders: 'every bar at a new height',
         matrix: "each row's hits somewhere else",
+        kit: "each row's hits somewhere else",
         shiftreg: 'as many hits as now, somewhere else',
         acid: 'a new line',
       }[widgetHit.kind];
       items.unshift(['randomize', () => { fold.randomize(); ed.focus(); }, what]);
+    }
+    // Density: drag to thin the hits out, the weakest first, or past the middle to fill the rests -
+    // for the whole control, and for the row under the pointer on a grid of rows.
+    if (fold?.densityStart) {
+      const row = fold.rowAt?.(e?.target) ?? null;
+      const slider = (label, index, title) => ({
+        slider: label, min: 0, max: DENSITY_MAX, step: 0.01, value: 1, title,
+        start: () => fold.densityStart(index),
+      });
+      const at = items.findIndex((it) => Array.isArray(it) && it[0] === 'randomize');
+      const density = [slider('density', null, 'fewer hits to the left, the weakest first; more to the right')];
+      if (row && widgetHit.kind !== 'steps') {
+        const name = widgetHit.kind === 'kit' ? (inlineWidgetsMod?.calls?.parseKitSound?.(row.key)?.type ?? row.key) : row.key;
+        density.push(slider(`density: ${name}`, row.index, 'this row alone'));
+      }
+      items.splice(at + 1, 0, ...density);
     }
     // Cells only - a row of bars has no hits to gather - and coarser only where there is a pair.
     if (fold?.finer) {
@@ -43244,7 +43294,7 @@ function openEditorMenu(ed, e) {
     }
     // How much the row changes each pass, written into the call without opening it onto its text.
     // Left off the menu when the call drives it with a signal or a pattern.
-    const written = fold?.mutateWritten?.();
+    const written = fold?.mutate ? fold.mutateWritten?.() : null;
     if (written && !written.driven) {
       const now = written.value;
       const amounts = [0.01, 0.05, 0.1, 0.25, 0.5, 1].map((p) => [

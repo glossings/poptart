@@ -373,11 +373,90 @@ body.iw-learn .iw-fold.iw-learning .iw-bars {
   font-size: 10px;
 }
 
+/* seq(): drawn as acid() is, with a row for each hit's length, written as a number in its cell, and
+   one for whether it is struck again. */
+.iw-seq-lengths .iw-cell {
+  height: 12px;
+  font-family: var(--mono);
+  font-size: 9px;
+  line-height: 10px;
+  text-align: center;
+  color: var(--text);
+  cursor: ns-resize;
+  overflow: hidden;
+}
+/* The second line of the head: the scale picker's root and mode, the octaves slider and mono; the
+   scale's degrees under it, sharing the widget's width so a scale of more steps moves nothing. */
+.CodeMirror-widget .iw-seq .scale-pick {
+  display: flex;
+  gap: 4px;
+  flex: 2 1 0;
+  min-width: 0;
+}
+.CodeMirror-widget .iw-seq select {
+  padding: 1px 30px 1px 6px;
+  background-position: right 10px center;
+  font-size: 11px;
+  line-height: 14px;
+  border-radius: 4px;
+}
+.CodeMirror-widget .iw-seq .scale-root {
+  flex: none;
+  width: 64px;
+}
+.CodeMirror-widget .iw-seq .scale-mode {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.iw-seq-degrees {
+  display: flex;
+  gap: 2px;
+  min-width: 100%;
+}
+.CodeMirror-widget .iw-seq-degrees .scale-degree {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 0;
+  font-size: 9px;
+  line-height: 12px;
+  font-family: var(--mono);
+  color: var(--text-dim);
+  overflow: hidden;
+}
+.CodeMirror-widget .iw-seq-degrees .scale-degree.on,
+.CodeMirror-widget .iw-seq-mono.on {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+/* The tap button, held down: filled with the accent, as a lit step is. Stopped, it waits. */
+.CodeMirror-widget .iw-seq-tap.held {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg);
+}
+.CodeMirror-widget .iw-seq-tap.idle {
+  opacity: 0.5;
+}
+
 /* kit(): [new] and the sliders over its rows; a row's name plays its sound, a held one in the accent. */
 .iw-kit {
   display: inline-flex;
   flex-direction: column;
   gap: 3px;
+}
+/* The loop ruler over the rows: acid's, a track of faint steps with the loop as a bar. */
+/* Its own line above the rows, the ruler itself only as wide as its steps. */
+.iw-mrow.iw-kit-rulerline {
+  display: flex;
+  margin-bottom: 2px;
+}
+.iw-kit-ruler {
+  display: inline-flex;
+  gap: 2px;
+}
+.iw-kit .iw-mrow .iw-cell.out {
+  opacity: 0.3;
 }
 .iw-mlabel.iw-kit-chip {
   cursor: pointer;
