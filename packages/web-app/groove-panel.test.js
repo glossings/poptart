@@ -42,7 +42,7 @@ function grabConst(name) {
   return SRC.slice(at, end);
 }
 
-const LIFTED = `${grab('parseSwingCall')}\n\n${grab('serializeSwingCall')}\n\n${grab('splitFirstArg')}\n\n${grabConst('grooveDepthText')}`;
+const LIFTED = `${grab('grooveReadNumber')}\n\n${grab('parseSwingCall')}\n\n${grab('serializeSwingCall')}\n\n${grab('splitFirstArg')}\n\n${grabConst('grooveDepthText')}`;
 
 // The lifted readers over a fake module surface. Only the two predicates are reached: a name has
 // letters in it and a table does not (see groove.mjs), which is the whole discriminator.
@@ -421,4 +421,129 @@ test('a pixel of drag is worth the same up as down, and the right way round in e
   // Down is LATE on the time lane and QUIETER on the accent lane (see drawGroove's offOf).
   assert.ok(h.ops.grooveValuePerPx('time', m) > 0, 'dragging down on the time lane plays later');
   assert.ok(h.ops.grooveValuePerPx('vel', m) < 0, 'dragging down on the accent lane plays quieter');
+});
+
+// --- the session line: setgroove(...) --------------------------------------------------------------
+//
+// Double-clicking a setgroove() line opens the panel on the document's feel, and the panel writes
+// back into that line. The amount form - setgroove(0.3), the plain swing - has to stay a number
+// while only its depth moves, and turn into the drawn table once the lanes are changed.
+
+function sessionHarness(buffer) {
+  const grooveMod = require('../pattern-core/src/groove.mjs');
+  const doc = { text: buffer };
+  const grooveCM = {
+    getValue: () => doc.text,
+    posFromIndex: (i) => i,
+    replaceRange: (text, from, to) => { doc.text = doc.text.slice(0, from) + text + doc.text.slice(to); },
+  };
+  const ctx = {
+    grooveMod,
+    grooveCM,
+    grooveScheduleEval: () => {},
+    grooveTableText: (st) => grooveMod.serializeGroove({ steps: st.time.length, time: st.time, vel: st.vel }),
+  };
+  const names = ['grooveReadNumber', 'splitFirstArg', 'matchParen', 'findNamedCallAt', 'findSetgrooveCallAt', 'parseSetgrooveCall', 'serializeSetgrooveCall', 'bufferSetgroove', 'writeSetgroove'];
+  const body = `${names.map(grab).join('\n\n')}\n${grabConst('grooveDepthText')}\nreturn { ${names.join(', ')} };`;
+  const keys = Object.keys(ctx);
+  // eslint-disable-next-line no-new-func
+  return { doc, grooveMod, ...new Function(...keys, body)(...keys.map((k) => ctx[k])) };
+}
+
+test('setgroove(amount) reads as the amount form, a name or table as what it always was', () => {
+  const { parseSetgrooveCall } = sessionHarness('');
+  assert.deepEqual(
+    (({ form, depth, depthText }) => ({ form, depth, depthText }))(parseSetgrooveCall('0.3')),
+    { form: 'amount', depth: 0.3, depthText: '0.3' },
+  );
+  assert.equal(parseSetgrooveCall('1/3').depth.toFixed(6), (1 / 3).toFixed(6));
+  assert.equal(parseSetgrooveCall('knob(0.3)').form, 'amount', 'a knob is an amount');
+  assert.equal(parseSetgrooveCall('"<0 0.3>"').form, 'amount', 'and so is a pattern of numbers');
+  assert.deepEqual(
+    (({ form, name, depth }) => ({ form, name, depth }))(parseSetgrooveCall('"clave16", 0.5')),
+    { form: 'named', name: 'clave16', depth: 0.5 },
+  );
+  assert.equal(parseSetgrooveCall('"<clave16 ~>"').name, 'clave16', 'a pattern of names opens its first');
+  assert.equal(parseSetgrooveCall('"0 0.25 0 0.25"').form, 'table');
+});
+
+test('the session line is found and rewritten in the amount form too', () => {
+  const h = sessionHarness('setgroove(0.3)\nhats: s("hh*16")\n');
+  assert.deepEqual(h.bufferSetgroove(), { shape: null, depthText: '0.3', from: 0, to: 15 });
+  h.writeSetgroove('clave16', '0.5');
+  assert.equal(h.doc.text, 'setgroove("clave16", 0.5)\nhats: s("hh*16")\n', 'the session button replaces it like any other');
+  assert.deepEqual(h.bufferSetgroove(), { shape: 'clave16', depthText: '0.5', from: 0, to: 26 });
+  h.writeSetgroove(null);
+  assert.equal(h.doc.text, 'hats: s("hh*16")\n', 'and takes it off');
+  const named = sessionHarness('setgroove("clave16")\n');
+  assert.deepEqual(named.bufferSetgroove(), { shape: 'clave16', depthText: null, from: 0, to: 21 });
+});
+
+test('a depth change keeps setgroove(amount) a number; a lane edit makes it the table', () => {
+  const { serializeSetgrooveCall, grooveMod } = sessionHarness('');
+  const plain = grooveMod.plainSwingTable();
+  const st = { time: [...plain.time], vel: null, depth: 0.3, depthText: '0.3', session: { form: 'amount', table: grooveMod.serializeGroove(plain) }, grooveId: null };
+  assert.equal(serializeSetgrooveCall(st), 'setgroove(0.3)', 'untouched');
+  st.depthText = 'knob(0.3)';
+  assert.equal(serializeSetgrooveCall(st), 'setgroove(knob(0.3))', 'a knob it was written as survives a write that is not of the depth');
+  st.depth = 0.42;
+  st.depthText = null;
+  assert.equal(serializeSetgrooveCall(st), 'setgroove(0.42)', 'the slider: still a number');
+  st.time[3] = 0.5;
+  const drawn = '0 1 0 0.5 0 1 0 1 0 1 0 1 0 1 0 1';
+  assert.equal(serializeSetgrooveCall(st), `setgroove("${drawn}", 0.42)`, 'a shape edit: the drawn table');
+  st.depth = 1;
+  assert.equal(serializeSetgrooveCall(st), `setgroove("${drawn}")`, 'at depth 1 the depth says nothing');
+});
+
+test('the amount form opens on the very swing it plays', async () => {
+  const { setGlobalGroove, s, timeShift } = await import('../pattern-core/src/signal.mjs');
+  const { plainSwingTable, serializeGroove } = require('../pattern-core/src/groove.mjs');
+  const shifts = (sig) => sig.stepsForCycle(0).map((step) => Number(timeShift(step, sig.noteChannels, step.start, 1, step.start, sig.groove).toFixed(12)));
+  // What the panel writes once the lanes move is the table it opened on, at the same depth - which
+  // must still be setgroove(0.3).
+  const text = serializeGroove(plainSwingTable());
+  try {
+    setGlobalGroove(0.3);
+    const asAmount = shifts(s('hh*16'));
+    setGlobalGroove(text, 0.3);
+    assert.deepEqual(shifts(s('hh*16')), asAmount);
+  } finally {
+    setGlobalGroove(null);
+  }
+});
+
+test('a double-click anywhere on a setgroove() call opens the panel; elsewhere it still selects', () => {
+  const { findSetgrooveCallAt } = sessionHarness('');
+  const code = 'setgroove(0.3)\nhats: s("hh*8").gain(0.3)\n';
+  for (const idx of [0, 4, 10, 12, 14]) assert.ok(findSetgrooveCallAt(code, idx), `offset ${idx} is on the call`);
+  for (const idx of [16, 30, 38]) assert.equal(findSetgrooveCallAt(code, idx), null, `offset ${idx} is not`);
+  assert.equal(findSetgrooveCallAt('x.setgroove(1)', 3), null, 'a method of the same name is not it');
+  // ...and the double-click is wired to it, ahead of the .swing() handle, on both decks' handlers.
+  const open = grab('openWidgetAt');
+  assert.match(open, /const setgrooveCall = grooveMod && findSetgrooveCallAt\(code, idx\);/);
+  assert.match(open, /if \(openGrooveForSetgroove\(setgrooveCall, code, ed\)\) return true;/);
+  assert.ok(open.indexOf('findSetgrooveCallAt') < open.indexOf('findSwingCallAt'));
+  assert.match(grab('isWidgetHandleAt'), /findSetgrooveCallAt\(code, idx\)/);
+  assert.match(grab('openGrooveForSetgroove'), /openGrooveEditor\(\{ \.\.\.call, options: \{ \.\.\.grooveSplit\(table\), depth, depthText: read\.depthText, session \} \}, ed\)/);
+});
+
+test('renaming a groove carries the setgroove() line that names it, inside a pattern of names too', () => {
+  const grooveMod = require('../pattern-core/src/groove.mjs');
+  const names = ['grooveReadNumber', 'splitFirstArg', 'matchParen', 'idWordRe', 'idStringRange', 'idOccurrenceEdits', 'parseSetgrooveCall', 'setgrooveRefCalls'];
+  // eslint-disable-next-line no-new-func
+  const lib = new Function('grooveMod', 'codeOnly', `${names.map(grab).join('\n\n')}\nreturn { ${names.join(', ')} };`)(grooveMod, () => () => true);
+  // What the registry's rename does with otherRenameEdits: every edit applied, last first.
+  const rename = (code, from, to) => lib.setgrooveRefCalls(code, from)
+    .flatMap((call) => lib.idOccurrenceEdits(call, from, to))
+    .sort((a, b) => b[0] - a[0])
+    .reduce((text, [a, b, t]) => text.slice(0, a) + t + text.slice(b), code);
+  assert.equal(rename('setgroove("feel", 0.5)\nhats: s("hh*8")\n', 'feel', 'lazy'), 'setgroove("lazy", 0.5)\nhats: s("hh*8")\n');
+  assert.equal(rename('setgroove("<feel ~ feel2 feel>")\n', 'feel', 'lazy'), 'setgroove("<lazy ~ feel2 lazy>")\n', 'every occurrence, and only the whole name');
+  assert.equal(rename('setgroove(0.3)\nsetgroove("0 1 0 1")\n', 'feel', 'lazy'), 'setgroove(0.3)\nsetgroove("0 1 0 1")\n', 'an amount or a table names nothing');
+  assert.equal(lib.setgrooveRefCalls('setgroove("<feel other>")', 'feel').length, 1, 'and is counted as a reference');
+  // ...and the groove registry is what hands these to its rename.
+  const reg = SRC.slice(SRC.indexOf('const grooveDefs = makeDefRegistry({'), SRC.indexOf('// Every registry, for the passes'));
+  assert.match(reg, /otherRenameEdits: \(code, from, to\) => setgrooveRefCalls\(code, from\)\.flatMap\(\(call\) => idOccurrenceEdits\(call, from, to\)\)/);
+  assert.match(reg, /otherRefs: \(code, id\) => setgrooveRefCalls\(code, id\)\.length/);
 });

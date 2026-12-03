@@ -183,6 +183,20 @@ export const GROOVE_PRESETS = {
 
 export const GROOVE_NAMES = Object.freeze(Object.keys(GROOVE_PRESETS));
 
+// The grid a plain swing swings - `.swing(amount)` with no grid of its own, and `setgroove(amount)` -
+// 16 (sixteenth notes), the swing a drum machine's swing control applies.
+export const DEFAULT_SWING_GRID = 16;
+
+/**
+ * The plain swing at `grid` written out as the table it is: the offbeats a whole slot late, the
+ * onbeats untouched. At depth `amount` it moves exactly what `.swing(amount, grid)` moves (see
+ * timeShift), which is what lets `setgroove(0.3)` be a session groove like any other.
+ */
+export function plainSwingTable(grid = DEFAULT_SWING_GRID) {
+  const n = Math.max(1, Math.round(Number(grid) || DEFAULT_SWING_GRID));
+  return freezeGroove({ steps: n, time: Array.from({ length: n }, (_, k) => (k % 2 ? 1 : 0)), vel: null });
+}
+
 // ---------------------------------------------------------------------------------------------
 // The session groove. A feel is nearly always the WHOLE track's feel rather than one part's, so it
 // can be a property of the document the way the key is (see notes.mjs's global scale):
@@ -198,6 +212,10 @@ let session = null;
  * by the caller (see signal.mjs's setGlobalGroove), which is also where a patterned one comes from -
  * this file holds the state and knows nothing about signals.
  *
+ * `depthSig`, where there is one, is a depth that moves - `setgroove(knob(0.3))` - and is read at
+ * each onset by whoever plays the groove; `depth` is then what it said when it was set, which is what
+ * the host reports to the editor.
+ *
  * `text` is the shape as it was written - a name, a pattern of names, or a table. A patterned
  * reference carries a signal, which no reader outside the pattern can make sense of, so the text is
  * what the host reports to the editor and what the editor writes back into the setgroove() line.
@@ -211,6 +229,7 @@ export function setSessionGroove(entry) {
   session = Object.freeze({
     ref: entry.ref,
     depth: Number.isFinite(depth) ? depth : 1,
+    depthSig: entry.depthSig ?? null,
     text: entry.text ?? (entry.ref.name || (entry.ref.time ? serializeGroove(entry.ref) : null)),
   });
   return session;

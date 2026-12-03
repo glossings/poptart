@@ -39,24 +39,24 @@ function warningsFrom(fn) {
 // ---------------------------------------------------------------------------------------------
 
 test('swing delays the offbeats of its grid and leaves the onbeats alone', () => {
-  const hats = s('hh*8').swing(1 / 3);
-  // Eight eighths, alternating: slots 0, 2, 4, 6 are onbeats and stay put.
-  assert.deepEqual(shifts(hats), [0, 1 / 24, 0, 1 / 24, 0, 1 / 24, 0, 1 / 24].map((x) => Number(x.toFixed(10))));
+  const hats = s('hh*16').swing(1 / 3);
+  // Sixteen sixteenths, alternating: the even slots are onbeats and stay put.
+  assert.deepEqual(shifts(hats), new Array(16).fill(0).map((_, k) => (k % 2 ? 1 / 48 : 0)).map((x) => Number(x.toFixed(10))));
 });
 
 test('the amount is a fraction of one slot, so 1/3 is the triplet feel', () => {
-  // A triplet shuffle puts the offbeat two thirds of the way through the quarter: an eighth is
-  // 1/8 of a cycle, a third of that is 1/24, and 1/8 + 1/24 = 1/6 = two thirds of a quarter.
-  assert.equal(shiftOf(s('hh*8').swing(1 / 3), 1).toFixed(10), (1 / 24).toFixed(10));
-  const step = s('hh*8').swing(1 / 3).stepsForCycle(0)[1];
-  assert.equal((step.start + shiftOf(s('hh*8').swing(1 / 3), 1)).toFixed(10), (1 / 6).toFixed(10));
+  // A triplet shuffle puts the offbeat two thirds of the way through the eighth: a sixteenth is
+  // 1/16 of a cycle, a third of that is 1/48, and 1/16 + 1/48 = 1/12 = two thirds of an eighth.
+  assert.equal(shiftOf(s('hh*16').swing(1 / 3), 1).toFixed(10), (1 / 48).toFixed(10));
+  const step = s('hh*16').swing(1 / 3).stepsForCycle(0)[1];
+  assert.equal((step.start + shiftOf(s('hh*16').swing(1 / 3), 1)).toFixed(10), (1 / 12).toFixed(10));
   // Half a slot is the maximum: the offbeat lands exactly on the downbeat that follows it.
-  assert.equal(shiftOf(s('hh*8').swing(0.5), 1).toFixed(10), (1 / 16).toFixed(10));
+  assert.equal(shiftOf(s('hh*16').swing(0.5), 1).toFixed(10), (1 / 32).toFixed(10));
 });
 
 test('swing does not move the pattern - only the emitted times', () => {
-  const straight = s('hh*8');
-  const swung = s('hh*8').swing(1 / 3);
+  const straight = s('hh*16');
+  const swung = s('hh*16').swing(1 / 3);
   assert.deepEqual(starts(swung), starts(straight), 'the grid is untouched');
   assert.deepEqual(
     swung.stepsForCycle(0).map((x) => x.end),
@@ -65,13 +65,16 @@ test('swing does not move the pattern - only the emitted times', () => {
   );
 });
 
-test('the grid swing swings is swinggrid, 8 slots by default', () => {
+test('the grid swing swings is swinggrid, 16 slots by default', () => {
   // On a 16-slot grid every other SIXTEENTH is late, so all four sixteenths of a quarter differ.
   assert.deepEqual(shifts(s('hh*4').swing(0.25, 16)), [0, 0, 0, 0], 'quarters land on even 16th slots');
   const sixteenths = s('hh*16').swing(0.25, 16);
   assert.deepEqual(shifts(sixteenths).slice(0, 4), [0, 1 / 64, 0, 1 / 64].map((x) => Number(x.toFixed(10))));
   // The second argument is the swinggrid channel, so it can also be set on its own.
   assert.deepEqual(shifts(s('hh*16').swing(0.25).swinggrid(16)), shifts(sixteenths));
+  // ...and sixteen is what it is when nothing names one, as a drum machine's swing has it.
+  assert.deepEqual(shifts(s('hh*16').swing(0.25)), shifts(sixteenths), 'the default grid is sixteenths');
+  assert.deepEqual(shifts(s('hh*8').swing(0.25, 8)).slice(0, 2), [0, Number((0.25 / 8).toFixed(10))], 'eighths are named');
 });
 
 test('a note inside a swung slot rides along with the slot it belongs to', () => {
@@ -82,13 +85,13 @@ test('a note inside a swung slot rides along with the slot it belongs to', () =>
 });
 
 test('a bare .swing() is the triplet shuffle', () => {
-  assert.deepEqual(shifts(s('hh*8').swing()), shifts(s('hh*8').swing(1 / 3)));
+  assert.deepEqual(shifts(s('hh*16').swing()), shifts(s('hh*16').swing(1 / 3)));
 });
 
 test('swing amount can be patterned, and reads per event', () => {
-  const alternating = s('hh*8').swing('<0 0.5>');
-  assert.deepEqual(shifts(alternating, 0), new Array(8).fill(0), 'straight bar');
-  assert.deepEqual(shifts(alternating, 1), [0, 1 / 16, 0, 1 / 16, 0, 1 / 16, 0, 1 / 16].map((x) => Number(x.toFixed(10))));
+  const alternating = s('hh*16').swing('<0 0.5>');
+  assert.deepEqual(shifts(alternating, 0), new Array(16).fill(0), 'straight bar');
+  assert.deepEqual(shifts(alternating, 1), new Array(16).fill(0).map((_, k) => (k % 2 ? 1 / 32 : 0)).map((x) => Number(x.toFixed(10))));
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -103,16 +106,16 @@ test('nudge is a fraction of the event\'s own step width', () => {
 
 test('nudge and swing sum rather than replacing each other', () => {
   // What makes committing a groove to per-event nudges something you can do halfway.
-  const both = s('hh*8').swing(1 / 3).nudge(0.05);
-  const stepWidth = 1 / 8;
+  const both = s('hh*16').swing(1 / 3).nudge(0.05);
+  const stepWidth = 1 / 16;
   assert.equal(shiftOf(both, 0).toFixed(10), (0.05 * stepWidth).toFixed(10), 'onbeat: nudge only');
-  assert.equal(shiftOf(both, 1).toFixed(10), (0.05 * stepWidth + 1 / 24).toFixed(10), 'offbeat: both');
+  assert.equal(shiftOf(both, 1).toFixed(10), (0.05 * stepWidth + 1 / 48).toFixed(10), 'offbeat: both');
 });
 
 test('an out-of-range constant clamps, and says so', () => {
   const said = warningsFrom(() => {
     assert.equal(shiftOf(s('bd').nudge(3), 0), 0.5, 'clamped to half a step');
-    assert.equal(shiftOf(s('hh*8').swing(4), 1).toFixed(10), (0.5 / 8).toFixed(10), 'clamped to half a slot');
+    assert.equal(shiftOf(s('hh*16').swing(4), 1).toFixed(10), (0.5 / 16).toFixed(10), 'clamped to half a slot');
   });
   assert.equal(said.length, 2, 'one line each, and nothing on the console');
   assert.match(said[0], /more than half a step/);
@@ -121,7 +124,7 @@ test('an out-of-range constant clamps, and says so', () => {
 });
 
 test('swing that has nothing to move says so, and names the grid that would', () => {
-  // A pattern written in quarters is untouched by an eighth-note grid. That is correct - it is what
+  // A pattern written in quarters is untouched by a sixteenth-note grid. That is correct - it is what
   // keeps the kick of a stacked kit still - but silently doing nothing is how a control looks broken.
   const said = warningsFrom(() => s('bd hh sd hh').swing(1 / 3));
   assert.equal(said.length, 1);
@@ -129,20 +132,20 @@ test('swing that has nothing to move says so, and names the grid that would', ()
   assert.match(said[0], /\.swing\(1\/3, 4\)/, 'the quarter grid the pattern is actually written on');
   // Nothing to say when swing does move something, when it is deliberately off, or when the grid
   // was named - and a stacked kit is the case that must stay quiet AND stay still.
-  assert.deepEqual(warningsFrom(() => s('hh*8').swing(1 / 3)), []);
+  assert.deepEqual(warningsFrom(() => s('hh*16').swing(1 / 3)), []);
   assert.deepEqual(warningsFrom(() => s('bd hh sd hh').swing(1 / 3, 4)), []);
   assert.deepEqual(warningsFrom(() => s('bd*4').swing(0)), []);
-  assert.deepEqual(warningsFrom(() => s('<bd*4 hh*8>').swing(1 / 3)), [], 'offbeats in the other cycle');
-  const kit = s('hh*8, bd*4').swing(1 / 3);
-  assert.deepEqual(warningsFrom(() => s('hh*8, bd*4').swing(1 / 3)), []);
+  assert.deepEqual(warningsFrom(() => s('<bd*4 hh*16>').swing(1 / 3)), [], 'offbeats in the other cycle');
+  const kit = s('hh*16, bd*4').swing(1 / 3);
+  assert.deepEqual(warningsFrom(() => s('hh*16, bd*4').swing(1 / 3)), []);
   const kicks = kit.stepsForCycle(0).map((step, idx) => [step.value, shiftOf(kit, idx)]).filter(([v]) => v === 'bd');
   assert.equal(kicks.length, 4);
   for (const [, shift] of kicks) assert.equal(shift, 0, 'the kick of a stacked kit never moves');
 });
 
 test('a swept value clamps silently - a sweep reaching its stops is not a mistake', () => {
-  assert.deepEqual(warningsFrom(() => s('hh*8').swing(sine().range(0, 4))), []);
-  assert.deepEqual(warningsFrom(() => s('hh*8').swing(1 / 3)), []);
+  assert.deepEqual(warningsFrom(() => s('hh*16').swing(sine().range(0, 4))), []);
+  assert.deepEqual(warningsFrom(() => s('hh*16').swing(1 / 3)), []);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -171,9 +174,9 @@ test('the notes of one chord can be splayed apart by their own nudges', () => {
 test('as an operand a time control aims at its channel, like every other', () => {
   assert.equal(shiftOf(s('bd').add(nudge(0.25)), 0), 0.25, 'unset nudge is 0, so 0 + 0.25');
   assert.equal(shiftOf(s('bd').nudge(0.1).add(nudge(0.1)), 0).toFixed(10), (0.2).toFixed(10));
-  assert.equal(shiftOf(s('hh*8').add(swing(0.5)), 1).toFixed(10), (1 / 16).toFixed(10));
+  assert.equal(shiftOf(s('hh*16').add(swing(0.5)), 1).toFixed(10), (1 / 32).toFixed(10));
   // swinggrid's resting value is the default grid, so multiplying it doubles the subdivision.
-  assert.equal(shiftOf(s('hh*16').swing(0.5).mul(swinggrid(2)), 1).toFixed(10), (0.5 / 16).toFixed(10));
+  assert.equal(shiftOf(s('hh*32').swing(0.5).mul(swinggrid(2)), 1).toFixed(10), (0.5 / 32).toFixed(10));
 });
 
 test('a time control at the head of a chain triggers, like vel does', () => {
@@ -237,7 +240,7 @@ test('swing warps both edges of the event, not just its onset', () => {
   // bend it sits on, so consecutive events still meet: the onbeat stretches into the late offbeat
   // and the offbeat gives that time back. Shifting whole events instead would have every onbeat
   // ring a third of a slot INTO the offbeat after it.
-  const played = play(s('hh*8').swing(1 / 3));
+  const played = play(s('hh*8').swing(1 / 3, 8));
   assert.equal(played.length, 8);
   for (let k = 0; k < 7; k++) {
     assert.equal(
@@ -254,9 +257,9 @@ test('swing warps both edges of the event, not just its onset', () => {
 test('a swung line on one repeated pitch does not cut itself off', () => {
   // The case that made the two-edge warp necessary: a garage bassline is one note, and the engine
   // has a single voice per pitch - a noteOff landing after the next noteOn silences it partway.
-  const played = play(note('c2*8').swing(1 / 3));
-  assert.equal(played.length, 8);
-  for (let k = 0; k < 7; k++) {
+  const played = play(note('c2*16').swing(1 / 3));
+  assert.equal(played.length, 16);
+  for (let k = 0; k < 15; k++) {
     assert.ok(
       played[k].offSec <= played[k + 1].onSec,
       `note ${k} is released by the time note ${k + 1} sounds (${played[k].offSec} > ${played[k + 1].onSec})`,

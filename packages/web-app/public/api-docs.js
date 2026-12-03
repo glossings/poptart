@@ -263,9 +263,9 @@ const API_DOCS = {
   },
   setgroove: {
     kind: 'builder',
-    sig: 'setgroove(groove, depth?)',
-    desc: 'Sets the swing groove for every track that has none of its own.',
-    eg: 'setgroove("clave16")',
+    sig: 'setgroove(groove or amount, depth?)',
+    desc: 'Swings every track without its own: a groove name, or an amount as .swing(amount).',
+    eg: 'setgroove(0.3)',
   },
   character: {
     kind: 'builder',
@@ -393,14 +393,14 @@ const API_DOCS = {
   swing: {
     kind: 'both',
     sig: 'swing(amount, grid)',
-    desc: 'Delays every second slot of the grid by amount, a fraction of a slot (0.5 at most).',
-    eg: 's("hh*8").swing(1/3)',
+    desc: 'Delays every second sixteenth (or slot of grid) by amount, a fraction of a slot.',
+    eg: 's("hh*16").swing(1/3)',
   },
   swinggrid: {
     kind: 'both',
     sig: 'swinggrid(value)',
-    desc: 'Swing slots per cycle, 8 by default.',
-    eg: '.swing(0.2, 16)',
+    desc: 'Swing slots per cycle, 16 by default.',
+    eg: '.swing(0.2, 8)',
   },
   swingvel: {
     kind: 'both',

@@ -234,11 +234,11 @@ test('.as("splice") reads as .splice(): the chop, played fitted to its event', (
 });
 
 test('.as("note:swing") swings only the events whose token says so', () => {
-  const sig = mini('60 60:0.25 60 60:0.25 60 60:0.25 60 60:0.25').as('note:swing');
+  const sig = mini('[60 60:0.25]*8').as('note:swing');
   const st = stepsAt(sig).sort((a, b) => a.start - b.start);
   const shift = (step) => timeShift(step, sig.noteChannels, step.start, 1, step.start);
-  close(shift(st[0]), 0); // an onbeat of the default 8-grid, and no swing field anyway
-  close(shift(st[1]), 0.25 / 8); // an offbeat, moved by its own amount of one slot
+  close(shift(st[0]), 0); // an onbeat of the default 16-grid, and no swing field anyway
+  close(shift(st[1]), 0.25 / 16); // an offbeat, moved by its own amount of one slot
   assert.ok(sig.noteChannels.swing, 'swing is carried as a note channel too');
 });
 

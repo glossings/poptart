@@ -22,6 +22,9 @@ import {
   GROOVE_NAMES,
 } from './src/groove.mjs';
 import { Scheduler } from './src/scheduler.mjs';
+import * as core from './src/index.mjs';
+
+const { injectLocations, beginWidgets, takeWidgets, setWidgetValue } = core;
 
 // The shift one step asks for, in cycles - the pattern's groove goes along, as every caller of
 // timeShift passes it (the scheduler and the highlighter both).
@@ -248,10 +251,10 @@ test('a name on its own is that groove at full depth', () => {
 });
 
 test('a numeric string is still the patterned amount it always was', () => {
-  const alternating = s('hh*8').swing('<0 0.5>');
+  const alternating = s('hh*16').swing('<0 0.5>');
   assert.equal(alternating.groove, null, 'no groove was read out of an amount');
-  assert.deepEqual(shifts(alternating, 0), new Array(8).fill(0));
-  assert.deepEqual(shifts(alternating, 1), [0, 1 / 16, 0, 1 / 16, 0, 1 / 16, 0, 1 / 16].map((x) => Number(x.toFixed(10))));
+  assert.deepEqual(shifts(alternating, 0), new Array(16).fill(0));
+  assert.deepEqual(shifts(alternating, 1), new Array(16).fill(0).map((_, k) => (k % 2 ? 1 / 32 : 0)).map((x) => Number(x.toFixed(10))));
 });
 
 test('a string of numbers in the grid position is still a patterned subdivision', () => {
@@ -655,9 +658,9 @@ test("a track's own swing replaces the session groove rather than combining with
   withSessionGroove('sgSess', 1, () => {
     assert.deepEqual(shifts(s('hh*8').swing(1, 'sgOwn')), shifts(s('hh*8').swing(1, 'sgOwn')), 'its own groove wins');
     assert.ok(shifts(s('hh*8').swing(1, 'sgOwn')).every((v) => v <= 0), 'the session groove is not added on top of it');
-    assert.deepEqual(shifts(s('hh*8').swing(1 / 3)), shifts(s('hh*8').swing(1 / 3)), 'a plain swing of its own wins too');
+    assert.deepEqual(shifts(s('hh*8').swing(1 / 3, 8)), shifts(s('hh*8').swing(1 / 3, 8)), 'a plain swing of its own wins too');
     assert.deepEqual(
-      shifts(s('hh*8').swing(1 / 3)),
+      shifts(s('hh*8').swing(1 / 3, 8)),
       [0, 1 / 3 / 8, 0, 1 / 3 / 8, 0, 1 / 3 / 8, 0, 1 / 3 / 8].map((v) => Number(v.toFixed(10))),
       'at its own numbers, with no table read into it',
     );
@@ -696,6 +699,54 @@ test('setgroove() reports what it stored, and refuses what it cannot read', () =
   assert.equal(globalGroove(), null, 'clearing it leaves nothing behind');
   assert.throws(() => setGlobalGroove('sgStored', 'loud'), /how much of the groove to apply/);
   assert.equal(globalGroove(), null, 'and a refused call sets nothing');
+});
+
+test('setgroove(amount) is .swing(amount) on every track, down to the times the engine is sent', () => {
+  for (const amount of [0.3, 1 / 3, 0.5, -0.1, 0.7]) {
+    const own = { hh8: play(s('hh*8').swing(amount), { cycles: 2 }), hh16: play(s('hh*16').swing(amount), { cycles: 2 }), keys: play(note('c3 e3 g3 b3*2').swing(amount), { cycles: 2 }) };
+    withSessionGroove(amount, undefined, () => {
+      assert.deepEqual(play(s('hh*8'), { cycles: 2 }), own.hh8, `setgroove(${amount}) on eighths`);
+      assert.deepEqual(play(s('hh*16'), { cycles: 2 }), own.hh16, `...on sixteenths`);
+      assert.deepEqual(play(note('c3 e3 g3 b3*2'), { cycles: 2 }), own.keys, `...on notes`);
+    });
+  }
+  withSessionGroove(0.3, undefined, () => {
+    assert.ok(play(s('hh*16')).some((e, k) => k % 2 && e.onSec > k / 16), 'and it does move the offbeat sixteenths');
+    assert.equal(globalGroove().depth, 0.3, 'reported as its amount');
+    assert.equal(globalGroove().text, 'swing16', '...on the shape it is');
+    assert.deepEqual(shifts(s('hh*8').swing(0)), new Array(8).fill(0), 'and .swing(0) still plays straight under it');
+  });
+});
+
+test('setgroove(amount) takes a pattern of amounts, as a string or a signal', () => {
+  for (const shape of ['<0 0.3>', mini('<0 0.3>', 0)]) {
+    withSessionGroove(shape, undefined, () => {
+      assert.deepEqual(shifts(s('hh*16'), 0), new Array(16).fill(0), 'the first bar straight');
+      assert.deepEqual(shifts(s('hh*16'), 1), shifts(s('hh*16').swing(0.3), 1), 'the second swung');
+    });
+  }
+  withSessionGroove('0 0.25', 1, () => {
+    assert.equal(globalGroove().ref.steps, 2, 'a string that reads as a table is still the table it always was');
+  });
+});
+
+test('setgroove(knob(...)) is heard live, as the knob turns', () => {
+  const code = 'setgroove(knob(0.3))';
+  const at = injectLocations(code, 0);
+  beginWidgets('a');
+  const names = Object.keys(core);
+  // eslint-disable-next-line no-new-func
+  new Function(...names, 'setgroove', `return ${at}`)(...names.map((n) => core[n]), setGlobalGroove);
+  const [input] = takeWidgets().inputs;
+  try {
+    assert.equal(input.kind, 'knob');
+    assert.deepEqual(shifts(s('hh*16')), shifts(s('hh*16').swing(0.3)), 'at the value it was written with');
+    assert.ok(shifts(s('hh*16')).some((v) => v > 0), 'which moves something');
+    assert.ok(setWidgetValue('a', input.at, 0.1));
+    assert.deepEqual(shifts(s('hh*16')), shifts(s('hh*16').swing(0.1)), 'and at the one it was turned to');
+  } finally {
+    setGlobalGroove(null);
+  }
 });
 
 test('a patterned groove still loses to a swing set after it', () => {

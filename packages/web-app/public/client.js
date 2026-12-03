@@ -617,6 +617,11 @@ const grooveDefs = makeDefRegistry({
   isData: (str) => (grooveMod ? grooveMod.looksLikeGrooveData(str) : null),
   library: () => [...Object.keys(grooveMod?.GROOVE_PRESETS ?? {}), ...prPrebakeGrooves.map((g) => g.id)],
   libraryNote: 'preset',
+  // A setgroove("name") line names a groove too - a pattern of names included - so a rename carries
+  // it. Not a use call: setgroove() is not materialized (an empty one clears the feel).
+  otherRefs: (code, id) => setgrooveRefCalls(code, id).length,
+  otherRenameEdits: (code, from, to) => setgrooveRefCalls(code, from).flatMap((call) => idOccurrenceEdits(call, from, to)),
+  otherRefsNoun: 'setgroove line',
   panel: {
     editor: () => grooveCM,
     current: () => grooveState?.grooveId ?? null,
@@ -4449,7 +4454,7 @@ function attachWidgetHandles(editor) {
 // move, and parsing the buffer to discover the pointer is over `const` would be work for nothing.
 // The envelope panel's own words are asked separately, off the set the panel already keeps.
 const CALL_HANDLE_WORDS = new Set(['_arrange', 'auto', 'lfo', 'env', 'grainshape', 'pianoroll', 'preset',
-  'sp', 'slice', 'slices', 'record', 'synth', 'fx', 'color', 'character']);
+  'sp', 'slice', 'slices', 'record', 'synth', 'fx', 'color', 'character', 'setgroove']);
 
 let handleMark = null; // the underline currently drawn, in whichever pane the pointer is over
 let handleMarkKey = null; // the name it was computed for, so a jiggle within it doesn't reparse
@@ -4491,6 +4496,7 @@ function isWidgetHandleAt(editor, code, idx) {
   if (shapeMod && findLfoCallAt(code, idx)?.onName) return true;
   if (envctlMod?.findEnvCallAt(code, idx)?.onName) return true;
   if (characterMod?.findCharacterCallAt(code, idx)?.onName) return true;
+  if (grooveMod && findSetgrooveCallAt(code, idx)) return true;
   if (pianorollMod && findPianorollCallAt(code, idx)?.onName) return true;
   if (findPresetCallAt(code, idx)?.onName) return true;
   if (findSpCallAt(code, idx)?.onName) return true;
@@ -4597,9 +4603,16 @@ function openWidgetAt(code, idx, ed = cm) {
     prCanvas.focus({ preventScroll: true });
     return true;
   }
+  // setgroove(...) - the document's feel, in the same groove panel. The whole call is the handle,
+  // its arguments included: there is nothing else in the line a double-click could mean.
+  const setgrooveCall = grooveMod && findSetgrooveCallAt(code, idx);
+  if (setgrooveCall) {
+    if (grooveState && grooveCM === ed && grooveState.session && setgrooveCall.start === grooveState.callStart) return true;
+    if (openGrooveForSetgroove(setgrooveCall, code, ed)) return true;
+  }
   // .swing(...) - the groove manager. A plain `.swing(1/3)` or `.swing(0.2, 16)` is a swing without
   // a table, so opening it on one would have to invent the drawing; instead the panel opens on the
-  // equivalent table, which is exactly what the alternating shape is (see GROOVE_PRESETS.swing8).
+  // equivalent table, which is exactly what the alternating shape is (see GROOVE_PRESETS.swing16).
   const swingCall = grooveMod && findSwingCallAt(code, idx);
   if (swingCall?.onName) {
     const read = parseSwingCall(code.slice(swingCall.open + 1, swingCall.close));
@@ -10803,9 +10816,10 @@ function saveGrooveAs(id) {
     // The marker spanned the .swing(...) the table was written into; it is now the call that names
     // the definition, and the panel goes on looking THROUGH it (see callSource).
     const range = st.marker.find();
+    if (st.session) st.session = { form: 'named', shape: name };
     grooveSuppressCursor = true;
     try {
-      grooveCM.replaceRange(serializeSwingCall(st), range.from, range.to);
+      grooveCM.replaceRange(st.session ? serializeSetgrooveCall(st) : serializeSwingCall(st), range.from, range.to);
     } finally {
       grooveSuppressCursor = false;
     }
@@ -10828,6 +10842,8 @@ function grooveCarry() {
       // Carried too: browsing the list from the roll's panel must not quietly turn the roll's groove
       // into an edit of some .swing() call that was never there.
       rollSource: grooveState.rollSource ?? false,
+      // ...and a setgroove() line stays one: the call behind the panel is written as what it is.
+      session: grooveState.callSource ? grooveState.session ?? null : null,
     },
   };
 }
@@ -10843,6 +10859,16 @@ function findSwingCallAt(code, idx) {
 }
 
 /**
+ * A depth as written. `.swing(1/3)` is the documented spelling of a triplet shuffle - a third is not
+ * sayable as a decimal, and in a mini string "1/3" is the slow operator - so the division is read
+ * here rather than handed to Number(), which would make it NaN and the panel's depth 1.
+ */
+function grooveReadNumber(text) {
+  const frac = /^(-?[\d.]+)\s*\/\s*([\d.]+)$/.exec(text);
+  return frac ? Number(frac[1]) / Number(frac[2]) : Number(text);
+}
+
+/**
  * What a `.swing(...)` call says, as the panel's own state. The first argument is always the DEPTH
  * and the second is the shape: a subdivision number (which this panel does not edit - it is a plain
  * swing, and the panel offers to make it drawable instead), a groove name, or a table's own text.
@@ -10853,13 +10879,7 @@ function parseSwingCall(inner) {
   const rest = String(restRaw ?? '').trim();
   // Bare .swing() is the triplet shuffle (DEFAULT_SWING), not a swing of zero.
   if (!first && !rest) return { depth: 1 / 3, depthText: '1/3', name: null, data: null, grid: null };
-  // `.swing(1/3)` is the documented spelling of a triplet shuffle - a third is not sayable as a
-  // decimal, and in a mini string "1/3" is the slow operator - so the division is read here rather
-  // than handed to Number(), which would make it NaN and the panel's depth 1.
-  const asNumber = (text) => {
-    const frac = /^(-?[\d.]+)\s*\/\s*([\d.]+)$/.exec(text);
-    return frac ? Number(frac[1]) / Number(frac[2]) : Number(text);
-  };
+  const asNumber = grooveReadNumber;
   const quoted = (str) => /^(["'])((?:\\.|(?!\1).)*)\1$/.exec(str);
   // .swing("name") - one argument, and a name rather than a patterned amount. Depth is then 1.
   const firstQ = quoted(first);
@@ -10897,7 +10917,7 @@ function grooveMakeDrawable(call, read, ed = cm) {
     logLine(`swing: this call's grid is a pattern (${gridText}), which is two grids over one bar - a groove is one table, so there is nothing single to draw. Give it a plain grid to draw it.`, true);
     return false;
   }
-  const grid = gridText ? Math.max(1, Math.round(Number(gridText))) : 8; // 8 by the tradition the word comes from
+  const grid = gridText ? Math.max(1, Math.round(Number(gridText))) : grooveMod.DEFAULT_SWING_GRID; // .swing()'s own default grid
   // The depth is carried over as the TEXT it was written as, not as a float: `.swing(1/3)` is a third
   // and `0.3333` is not, and a rewrite that moved the sound by that much would break the only reason
   // it is allowed to rewrite the call at all.
@@ -10959,7 +10979,7 @@ function writeGrooveCall() {
   }
   const range = grooveState.marker?.find();
   if (!range) return;
-  const text = serializeSwingCall(grooveState);
+  const text = grooveState.session ? serializeSetgrooveCall(grooveState) : serializeSwingCall(grooveState);
   grooveSuppressCursor = true;
   try {
     grooveCM.replaceRange(text, range.from, range.to);
@@ -11013,9 +11033,9 @@ function writeGrooveCallOptions() {
   const code = grooveCM.getValue();
   const from = grooveCM.indexFromPos(range.from);
   // The call may have been edited or deleted under us; only rewrite something that is still a
-  // .swing( - the same guard the lfo panel's option write makes.
-  if (!/^\.\s*swing\s*\(/.test(code.slice(from, from + 24))) return;
-  const text = serializeSwingCall(st);
+  // .swing( (or the setgroove( it was opened from) - the same guard the lfo panel's option write makes.
+  if (!(st.session ? /^setgroove\s*\(/ : /^\.\s*swing\s*\(/).test(code.slice(from, from + 24))) return;
+  const text = st.session ? serializeSetgrooveCall(st) : serializeSwingCall(st);
   grooveSuppressCursor = true;
   try {
     grooveCM.replaceRange(text, range.from, range.to);
@@ -11115,7 +11135,8 @@ function openGrooveEditor(call, ed = grooveState ? grooveCM : cm) {
   if (grooveState?.callSource && grooveState.callSource !== call.callSource) grooveState.callSource.clear();
   // A _groove(...) definition is the table with a name in front of it - drop the name and the rest
   // reads identically, exactly as a roll(...) reads as a pianoroll().
-  const read = call.idLiteral ? null : parseSwingCall(inner);
+  // A setgroove() line arrives already read (see openGrooveForSetgroove) - it is not a .swing().
+  const read = call.idLiteral || call.options?.session ? null : parseSwingCall(inner);
   const table = grooveOpenTable(call, read);
   grooveState = {
     marker: grooveCM.markText(from, to, {}),
@@ -11365,9 +11386,10 @@ function grooveUseInCall(id) {
   const st = grooveState;
   const range = st?.callSource?.find();
   if (!range) return false;
+  if (st.session) st.session = { form: 'named', shape: String(id) };
   grooveSuppressCursor = true;
   try {
-    grooveCM.replaceRange(`.swing(${grooveDepthText(st)}, ${JSON.stringify(String(id))})`, range.from, range.to);
+    grooveCM.replaceRange(st.session ? serializeSetgrooveCall({ ...st, grooveId: String(id) }) : `.swing(${grooveDepthText(st)}, ${JSON.stringify(String(id))})`, range.from, range.to);
   } finally {
     grooveSuppressCursor = false;
   }
@@ -11392,13 +11414,16 @@ function grooveSyncHead() {
   // it was opened through.
   const editable = onRoll || !named || !!grooveState?.callSource?.find();
   grooveDepthWrap.classList.toggle('hidden', !editable);
-  grooveVelWrap.classList.toggle('hidden', !editable);
+  // setgroove() has no accent depth of its own - a session groove's accents play as drawn.
+  grooveVelWrap.classList.toggle('hidden', !editable || !!grooveState?.session);
   // The → is offered only when it would change something: there is a call behind the panel, and it
   // isn't already playing what you are looking at.
   // ...and there is no call behind a roll's groove at all, so nothing to send it to.
-  const plays = named && !onRoll && editable ? parseSwingCall(grooveSourceInner()).name : grooveState?.grooveId;
+  const plays = named && !onRoll && editable
+    ? (grooveState.session ? parseSetgrooveCall(grooveSourceInner()).name : parseSwingCall(grooveSourceInner()).name)
+    : grooveState?.grooveId;
   grooveUseBtn.classList.toggle('hidden', onRoll || plays === grooveState?.grooveId);
-  grooveUseBtn.title = `play "${grooveState?.grooveId}" in the swing() this panel came from`
+  grooveUseBtn.title = `play "${grooveState?.grooveId}" in the ${grooveState?.session ? 'setgroove' : 'swing'}() this panel came from`
     + (plays == null ? '' : ` (it plays "${plays}" now)`);
   grooveHead.syncHead(named ? grooveDefs.refCalls(grooveCM.getValue(), grooveState.grooveId).length : 0);
 }
@@ -11447,7 +11472,7 @@ function grooveSourceInner() {
   if (!range) return '';
   const code = grooveCM.getValue();
   const at = grooveCM.indexFromPos(range.from);
-  const call = findSwingCallAt(code, at + 1);
+  const call = grooveState.session ? findSetgrooveCallAt(code, at + 1) : findSwingCallAt(code, at + 1);
   return call ? code.slice(call.open + 1, call.close) : '';
 }
 
@@ -11856,14 +11881,27 @@ async function grooveExtractFrom(dt) {
  * The `setgroove(...)` call the buffer already carries, or null. The LAST one wins (the host hoists
  * them - see its evaluate route), so that is the one reported and the one this rewrites. Same shape
  * as bufferSetscale, and the same reason: a second call would silently re-feel every other track.
+ * `shape` is the groove it names or draws, and null for the amount form - `setgroove(0.3)`.
  */
 function bufferSetgroove() {
   const code = grooveCM.getValue();
-  const re = /^[^\S\n]*setgroove\s*\(\s*(['"])([^'"]*)\1\s*(?:,\s*([^)]*?)\s*)?\)[^\S\n]*\n?/gm;
+  const re = /^[^\S\n]*setgroove\s*\(/gm;
   let last = null;
   let m;
   while ((m = re.exec(code))) {
-    last = { shape: m[2], depthText: (m[3] ?? '').trim() || null, from: m.index, to: m.index + m[0].length };
+    const open = m.index + m[0].length - 1;
+    const close = matchParen(code, open);
+    if (close < 0) continue;
+    const rest = /^[^\S\n]*;?[^\S\n]*(?:\n|$)/.exec(code.slice(close + 1));
+    if (!rest) continue; // something follows the call on its line - not the bare statement the host hoists
+    const read = parseSetgrooveCall(code.slice(open + 1, close));
+    const amount = read.form === 'amount';
+    last = {
+      shape: amount ? null : read.shape,
+      depthText: amount ? read.depthText : read.depthGiven ? read.depthText : null,
+      from: m.index,
+      to: close + 1 + rest[0].length,
+    };
   }
   return last;
 }
@@ -11905,6 +11943,113 @@ function grooveSyncSessionBtn() {
   grooveSessionBtn.title = on
     ? `every track without a swing of its own plays by ${name} — click to stop`
     : `play every track by ${name}, except the ones that set a swing of their own — writes setgroove()`;
+}
+
+// --- the session groove's line, opened in the panel ---------------------------------------------
+//
+// Double-clicking a `setgroove(...)` line opens this same panel on the document's feel, and edits
+// write back into that line. A named groove opens its definition with the line as where the depth
+// goes, the way a .swing() naming one does; a drawn table and the amount form (`setgroove(0.3)`, the
+// plain swing - see plainSwingTable) are the line's own data, written straight back into it.
+
+/** A `setgroove(...)` call around `idx`, if there is one. Its whole span is the handle: name and arguments. */
+function findSetgrooveCallAt(code, idx) {
+  return findNamedCallAt(code, idx, /(?<![\w$.])setgroove\s*\(/g, 'setgroove');
+}
+
+/**
+ * What a `setgroove(...)` call says. `form` is 'named' (a groove name, or a pattern of them - `name`
+ * is the first one), 'table' (a drawn table's text) or 'amount' (anything else in the first position:
+ * a number, a knob, a pattern of numbers - the plain swing's amount, which is then the depth).
+ */
+function parseSetgrooveCall(inner) {
+  const [firstRaw, restRaw] = splitFirstArg(inner);
+  const first = String(firstRaw ?? '').trim();
+  const rest = String(restRaw ?? '').trim();
+  const q = /^(["'`])((?:\\.|(?!\1).)*)\1$/.exec(first);
+  const str = q ? q[2].trim() : null;
+  const depthGiven = !!rest;
+  const shaped = (form, extra = {}) => ({ form, shape: str, name: null, depth: rest ? grooveReadNumber(rest) : 1, depthText: rest || '1', depthGiven, ...extra });
+  if (str && /[a-z]/i.test(str)) {
+    const name = grooveMod?.grooveNameLike(str) ? str : (str.match(/[a-z][a-z0-9_-]*/i) ?? [null])[0];
+    return shaped('named', { name });
+  }
+  if (str && grooveMod) {
+    try {
+      grooveMod.parseGroove(str);
+      return shaped('table');
+    } catch {
+      // not a table - a pattern of amounts, like "<0 0.3>"
+    }
+  }
+  // Nothing (or null) is no swing at all - opening it starts from straight.
+  const amountText = !first || first === 'null' || first === 'undefined' ? '0' : first;
+  return { form: 'amount', shape: null, name: null, depth: grooveReadNumber(amountText), depthText: amountText, depthGiven: false };
+}
+
+/**
+ * The `setgroove(...)` text for the panel's state. A named groove keeps the shape as the line wrote
+ * it (a pattern of names stays one) and only the depth moves. The amount form stays a number while
+ * the lanes still hold the plain swing it opened on, and becomes the drawn table the moment they don't.
+ */
+function serializeSetgrooveCall(st) {
+  const depth = grooveDepthText(st);
+  const s = st.session ?? {};
+  if (!st.grooveId && s.form === 'amount' && grooveTableText(st) === s.table) return `setgroove(${depth})`;
+  // A depth of 1 says nothing. Past the amount form the depth has to be a number - setgroove()'s
+  // second argument is one - so a knob left over from the amount it was is written as its value.
+  const plain = /^-?[\d.]+(?:\s*\/\s*[\d.]+)?$/.test(depth) ? depth : String(Number((Number.isFinite(st.depth) ? st.depth : 1).toFixed(4)));
+  const tail = plain === '1' ? '' : `, ${plain}`;
+  const shape = st.grooveId ? (s.form === 'named' && s.shape ? s.shape : st.grooveId) : grooveTableText(st);
+  return `setgroove(${JSON.stringify(shape)}${tail})`;
+}
+
+/**
+ * The live `setgroove(...)` calls that name groove `id`, each with the span of its string - the
+ * shape a registry's idCalls gives, so a rename edits them occurrence by occurrence.
+ */
+function setgrooveRefCalls(code, id) {
+  const isCode = codeOnly(code);
+  const word = idWordRe(id, '');
+  const re = /(?<![\w$.])setgroove\s*\(/g;
+  const out = [];
+  let m;
+  while ((m = re.exec(code)) !== null) {
+    if (!isCode(m.index)) continue;
+    const open = m.index + m[0].length - 1;
+    const close = matchParen(code, open);
+    if (close < 0 || parseSetgrooveCall(code.slice(open + 1, close)).form !== 'named') continue;
+    const range = idStringRange({ open, close }, code);
+    if (!range) continue;
+    const str = code.slice(range[0], range[1]);
+    if (word.test(str)) out.push({ start: m.index, open, close, from: range[0], to: range[1], str });
+  }
+  return out;
+}
+
+/** Opens the groove panel on a `setgroove(...)` call in `ed`. False where there is nothing to open. */
+function openGrooveForSetgroove(call, code, ed = cm) {
+  if (!grooveMod) return false;
+  const read = parseSetgrooveCall(code.slice(call.open + 1, call.close));
+  const depth = Number.isFinite(read.depth) ? read.depth : 1;
+  if (read.form === 'named') {
+    if (!read.name) return false;
+    // Marked so the depth slider can write back into this line while the definition is on screen.
+    const callSource = ed.markText(ed.posFromIndex(call.start), ed.posFromIndex(call.close + 1), {});
+    const options = { depth, depthText: read.depthText, session: { form: 'named', shape: read.shape } };
+    if (openGrooveById(read.name, { callSource, options }, ed)) return true;
+    callSource.clear();
+    return false;
+  }
+  let table = null;
+  try {
+    table = read.form === 'table' ? grooveMod.parseGroove(read.shape) : grooveMod.plainSwingTable();
+  } catch {
+    return false;
+  }
+  const session = { form: read.form, table: grooveMod.serializeGroove(table) };
+  openGrooveEditor({ ...call, options: { ...grooveSplit(table), depth, depthText: read.depthText, session } }, ed);
+  return true;
 }
 
 // --- selecting, lifting and copying a run of slots ---------------------------------------------
@@ -12389,7 +12534,7 @@ function syncGrooveFromCode() {
   if (!text.trim()) return; // a collapsed mark mid-write - the writer re-anchors it (writeGrooveDef)
   // Read off the registry rather than spelled out, for the reason syncLfoFromCode gives: a
   // definition is `_groove(`, and a guard that said `groove(` would fail on every one there is.
-  const stillTheCall = new RegExp(`^\\s*(?:${st.idLiteral ? grooveDefs.defCall : '\\.\\s*swing'})\\s*\\(`);
+  const stillTheCall = new RegExp(`^\\s*(?:${st.idLiteral ? grooveDefs.defCall : st.session ? 'setgroove' : '\\.\\s*swing'})\\s*\\(`);
   if (!stillTheCall.test(text)) { closeGroovePanel(); return; }
   const open = text.indexOf('(');
   const close = text.lastIndexOf(')');
@@ -12410,6 +12555,22 @@ function syncGrooveFromCode() {
     const split = grooveSplit(table);
     st.time = split.time;
     st.vel = split.vel;
+  } else if (st.session) {
+    // The session line, read as the line it is. Typed into a name: a different thing to be editing,
+    // and the double-click is how you open whatever it has become.
+    const read = parseSetgrooveCall(body);
+    if (read.form === 'named') { closeGroovePanel(); return; }
+    if (Number.isFinite(read.depth)) { st.depth = read.depth; st.depthText = read.depthText; }
+    let table = null;
+    try {
+      table = read.form === 'table' ? grooveMod.parseGroove(read.shape) : grooveMod.plainSwingTable();
+    } catch {
+      return; // half-typed table: leave the lanes as they are
+    }
+    const split = grooveSplit(table);
+    st.time = split.time;
+    st.vel = split.vel;
+    st.session = { form: read.form, table: grooveMod.serializeGroove(table) };
   } else {
     const read = parseSwingCall(body);
     // Typed into a name, or into a plain subdivision: a different thing to be editing, and the
@@ -14125,6 +14286,9 @@ function makeDefRegistry(opts) {
         + '- take the name out of them first, or it will be re-created empty on the next evaluation');
     }
     const clipped = otherRefs(code, id);
+    if (clipped && otherRefsNoun !== 'clip') {
+      return refuse(`${clipped} ${otherRefsNoun}${clipped === 1 ? '' : 's'} still name${clipped === 1 ? 's' : ''} it - take the name out first`);
+    }
     if (clipped) {
       return refuse(`${clipped} clip${clipped === 1 ? '' : 's'} in the arrangement still play${clipped === 1 ? 's' : ''} it `
         + `- delete the clips (${hotkeyLabel('arrange')}) first, or the part goes silent where they are`);

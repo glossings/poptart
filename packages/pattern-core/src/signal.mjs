@@ -15,7 +15,7 @@ import {
   globalScale, scaleAtOctave, scaleParts, scaleSize, DEFAULT_SCALE, DEFAULT_SCALE_OCTAVE, ARP_ORDERS,
 } from './notes.mjs';
 import { parseShapePoints, serializeShapePoints, SHAPE_PRESETS, sampleShape, parseAutoPoints, sampleAutoPoints, parseBendPoints, sampleBendPoints, bendIsFlat, smoothShape } from './shape.mjs';
-import { grooveRef, resolveGroove, grooveTimeAt, grooveVelAt, grooveNameLike, looksLikeGrooveData, parseGroove, serializeGroove, setSessionGroove, sessionGroove, GROOVE_NAMES } from './groove.mjs';
+import { grooveRef, resolveGroove, grooveTimeAt, grooveVelAt, grooveNameLike, looksLikeGrooveData, parseGroove, serializeGroove, setSessionGroove, sessionGroove, GROOVE_NAMES, DEFAULT_SWING_GRID, plainSwingTable } from './groove.mjs';
 import { parsePianoRoll, normalizePianoRollSteps, noteIndex, noteSlice, noteNudgeChannel, pianoRollNoteGrid, PIANOROLL_DEFAULT_INDEX, PIANOROLL_MAX_NUDGE, PIANOROLL_MODES, looksLikeNoteString } from './pianoroll.mjs';
 import { inSpans, clipShiftNow } from './arrange.mjs';
 import { normalizeSlicePositions, normalizeSliceSet, sliceSetIsEmpty, sliceGridOf, isSliceGridLabel } from './slices.mjs';
@@ -1623,9 +1623,9 @@ export class Sig {
   /**
    * Swing: delays the offbeats of a subdivision grid, leaving the onbeats where they are.
    *
-   *   s("hh*8").swing(1/3)         // the classic triplet shuffle
-   *   s("hh*16").swing(0.2, 16)    // a light sixteenth-note swing
-   *   s("hh*8").swing("<0 0.33>")  // straight bar, swung bar
+   *   s("hh*16").swing(1/3)        // the classic triplet shuffle, on sixteenths
+   *   s("hh*8").swing(0.2, 8)      // a light eighth-note swing
+   *   s("hh*16").swing("<0 0.33>") // straight bar, swung bar
    *
    * (Write fractions as JS - swing(1/3). Inside a mini string "1/3" is the slow operator, not a
    * third, so a patterned amount takes decimals.)
@@ -1633,7 +1633,7 @@ export class Sig {
    * `amount` is how far a late note moves, as a fraction of one slot of the grid: 0 is straight,
    * 1/3 is the triplet feel the word usually means, and 0.5 (the maximum) drags the offbeat all the
    * way onto the next onbeat. A drum machine's percentage converts as (pct - 50) / 50, so an MPC's
-   * `grid` is how many slots the cycle is divided into, 8 (eighth notes) by default - it is the
+   * `grid` is how many slots the cycle is divided into, 16 (sixteenth notes) by default - it is the
    * `swinggrid` channel, so it can be patterned on its own too.
    *
    * In the `grid` position a NAME swings by that groove instead of by the alternating offbeats - a
@@ -1660,7 +1660,7 @@ export class Sig {
     // A control in head position - vel(0.3).swing(…) - has no grid yet and needs none: the channel
     // waits for the sound (or the layer) that brings the events. See _fromHeadCtl.
     if (!this.stepsForCycle && !this.ctl) {
-      throw new Error('[signal] .swing() needs a step pattern, e.g. s("hh*8").swing(1/3)');
+      throw new Error('[signal] .swing() needs a step pattern, e.g. s("hh*16").swing(1/3)');
     }
     // .swing("name") - a groove on its own, at full depth. A groove NAME has letters in it and an
     // amount never can (it is a number or a pattern of numbers), so the two readings can't collide.
@@ -1742,7 +1742,7 @@ export class Sig {
   }
 
   /**
-   * Which grid .swing() swings: 8 (eighth notes) by default, 16 for a sixteenth-note shuffle.
+   * Which grid .swing() swings: 16 (sixteenth notes) by default, 8 for an eighth-note shuffle.
    * The subdivision half of swing, as its own channel so it can be patterned - usually you just
    * pass it as .swing(amount, grid).
    */
@@ -6874,13 +6874,13 @@ export function channelAt(name, step, channels, time, cps = 1, pos = undefined) 
   return undefined;
 }
 
-// Swing lives on a subdivision grid: `swinggrid` per cycle, 8 (eighth notes) by the tradition the word
-// comes from. Half a slot is the most a late offbeat can move before it lands on the downbeat that
+// Swing lives on a subdivision grid: `swinggrid` per cycle, 16 (sixteenth notes) by default, as a
+// drum machine's swing control has it. Half a slot is the most a late offbeat can move before it lands on the downbeat that
 // follows it, so that is where both time controls stop: a swing of 0.5 is the whole slot's worth of
 // shuffle, and a nudge of 0.5 is half the event's own step. Clamping rather than refusing keeps a
 // swept control audible at its extremes (see the warn-don't-block rule); the builders warn about a
 // constant that was out of range, where the number is a typo rather than the end of a sweep.
-const DEFAULT_SWING_GRID = 8;
+// (DEFAULT_SWING_GRID is groove.mjs's, where setgroove()'s amount form reads it too.)
 const DEFAULT_SWING = 1 / 3; // bare .swing() is the triplet shuffle the word usually means
 const MAX_SWING = 0.5;
 const MAX_NUDGE = 0.5;
@@ -7010,7 +7010,13 @@ function grooveForce(step, channels, time, cps, pos, groove) {
   const amount = channelAt('swing', step, channels, time, cps, pos);
   if (amount !== undefined || own) return { amount: amount ?? 0, ref: own ?? null };
   const sess = sessionGroove();
-  return sess ? { amount: sess.depth, ref: sess.ref } : { amount: 0, ref: null };
+  if (!sess) return { amount: 0, ref: null };
+  // A moving depth - setgroove(knob(0.3)) - is read at this onset, the way the swing channel is.
+  if (sess.depthSig) {
+    const raw = Number(sess.depthSig.sample(time, cps, pos));
+    return { amount: Number.isFinite(raw) ? raw : 0, ref: sess.ref };
+  }
+  return { amount: sess.depth, ref: sess.ref };
 }
 
 /**
@@ -9396,10 +9402,17 @@ function defineGroove(id, str, quiet) {
  *   setgroove("clave16")        // the whole document laid back by that groove
  *   setgroove("clave16", 0.5)   // ...halfway there
  *   setgroove("<clave16 ~>")    // one bar of it, one bar straight
+ *   setgroove(0.3)              // a plain swing - what .swing(0.3) is on every track
+ *   setgroove(knob(0.3))        // ...turned live
  *   setgroove(null)             // nothing; back to straight
  *
  * The shape is whatever .swing() takes in the same position - a groove name, a pattern of names, or
  * a drawn table - and the depth is how much of it to apply, 1 (as drawn) by default.
+ *
+ * A NUMBER in the first position - or a knob, a signal, a pattern of numbers - is the plain swing's
+ * amount instead, exactly as .swing(amount) reads it: the offbeats of the default grid that fraction
+ * of a slot late. It is carried as the alternating table at that grid (see plainSwingTable), which
+ * moves every onset exactly as the plain swing does, so the session groove stays one kind of thing.
  *
  * A `.swing(...)` anywhere on a track replaces this outright rather than combining with it, which
  * is the controls-replace rule a level up: a track that states its own feel states all of it, and
@@ -9407,6 +9420,16 @@ function defineGroove(id, str, quiet) {
  */
 export function setGlobalGroove(shape, depth = 1) {
   if (shape == null || shape === '') return setSessionGroove(null);
+  const swingAmount = sessionSwingAmount(shape);
+  if (swingAmount) {
+    const fixed = swingAmount.constVal;
+    return setSessionGroove({
+      ref: plainSwingTable(DEFAULT_SWING_GRID),
+      depth: typeof fixed === 'number' ? fixed : Number(swingAmount.sample(0, 1, 0)),
+      depthSig: typeof fixed === 'number' ? null : swingAmount,
+      text: `swing${DEFAULT_SWING_GRID}`,
+    });
+  }
   // A name, a drawn table, or - via mini - a pattern of names, which is how `"<a b>"` arrives: the
   // host builder's argument stays a plain string (see locations.mjs), so the reading that .swing()
   // gets from the transpile is done here instead.
@@ -9424,6 +9447,35 @@ export function setGlobalGroove(shape, depth = 1) {
   const amount = Number(depth);
   if (!Number.isFinite(amount)) throw new Error('[signal] setgroove()\'s second argument is how much of the groove to apply - a number, 1 being as drawn');
   return setSessionGroove({ ref, depth: amount, text: typeof shape === 'string' ? shape.trim() : null });
+}
+
+/**
+ * setgroove()'s first argument as a plain swing AMOUNT - a signal - or null where it is a groove.
+ * A number, or any signal that yields no groove names (a knob, an lfo, `mini("<0 0.3>")`), is an
+ * amount. A string is one only where it can't be a groove: a name or a table that reads as one
+ * keeps the meaning it always had, so `"<0 0.3>"` is an amount and `"0 0.33"` is still a table.
+ */
+function sessionSwingAmount(shape) {
+  if (typeof shape === 'number') return toSignal(shape);
+  if (shape instanceof Sig) return grooveNamesIn(shape) ? null : shape;
+  if (typeof shape !== 'string') return null;
+  const text = shape.trim();
+  if (grooveNameLike(text) || /[a-z]/i.test(text)) return null;
+  if (looksLikeGrooveData(text)) {
+    try {
+      parseGroove(text);
+      return null; // a table
+    } catch {
+      // not a table - "<0 0.3>" has brackets a table can't - so it may be a pattern of amounts
+    }
+  }
+  let sig = null;
+  try {
+    sig = mini(text);
+  } catch {
+    return null;
+  }
+  return grooveNamesIn(sig) ? null : sig;
 }
 
 /** The session groove as `{ ref, depth }`, or null - what the host reports back to the editor. */
