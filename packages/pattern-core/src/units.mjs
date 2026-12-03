@@ -83,6 +83,12 @@ export function registerDeviceParams(list) {
   }
 }
 
+/** Whether `device` (a name or id the catalog holds) has a control that takes a scale. */
+export function deviceTakesScale(device) {
+  if (typeof device !== 'string') return false;
+  return (devices.get(device.trim().toLowerCase()) ?? []).some((p) => p.takes === 'scale');
+}
+
 /** Whether `device` is one of poptart's own devices (the catalog holds it), by name or id, ignoring case. */
 export function isCatalogDevice(device) {
   return typeof device === 'string' && devices.has(device.trim().toLowerCase());

@@ -9498,6 +9498,18 @@ const routes = {
     return { status: 200, body: deviceLiveBody(state, live, trackLabel, slot) };
   },
 
+  // The scale a device tuned to one is on, for its window's degree cells: the whole scale the
+  // scheduler last worked out for the slot ([root, period, interval...]), the label its Scale
+  // control shows, and the degrees a `.param("Degrees", ...)` picks of it (null for all). Polled by
+  // the editor while such a window is open, since a patterned scale or Degrees moves every cycle.
+  // The browser host answers the same (web/host.mjs).
+  'POST /api/deviceScale': async (body) => {
+    const trackId = String(body?.trackId ?? '');
+    const slot = Number(body?.slot ?? 0);
+    const scale = schedulers.get(trackId)?.scaleInEffect?.(slot) ?? null;
+    return { status: 200, body: scale ?? { list: null, label: null, degrees: null } };
+  },
+
   // "I'm back in the code" - the editor sends this on a click in the buffer, and every slot being
   // held by hand goes back to its pattern (see the hand-editing section). No body: a click is not
   // about one slot, it is about which of the two places you are working in.

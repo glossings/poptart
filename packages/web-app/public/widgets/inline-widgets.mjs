@@ -96,6 +96,20 @@ let focusKey = null;
 const focusRepaints = new Set();
 const FOCUSABLE = new Set(['steps', 'matrix', 'acid']);
 
+// A matrix(): the rows one written as nothing starts with in an s(), how many cells a row added
+// has, and what a row added is named: after the last note, or the next of these not taken yet.
+const MATRIX_SAMPLE_ROWS = ['bd', 'sd', 'hh', 'oh', 'cp', 'rim', 'lt', 'ht'];
+const MATRIX_ADD_STEPS = 16;
+function nextRowName(keys) {
+  const nums = keys.filter((k) => /^\d+$/.test(k)).map(Number);
+  if (nums.length === keys.length && nums.length) return String(Math.max(...nums) + 1);
+  const free = MATRIX_SAMPLE_ROWS.find((n) => !keys.includes(n));
+  if (free) return free;
+  for (let i = keys.length + 1; ; i++) if (!keys.includes(`row${i}`)) return `row${i}`;
+}
+// A row's name as an object key: bare when it can be, quoted otherwise ("hh:3").
+const keyText = (name) => (/^(?:[A-Za-z_$][\w$]*|\d+)$/.test(name) ? name : JSON.stringify(name));
+
 // What learn asks the hand to move, by the kind of control waiting.
 const MOVE_WHAT = {
   pads: 'the first pad',
@@ -1437,7 +1451,70 @@ export function createInlineWidgets({
     matrix(w) {
       const root = el('span');
       const grid = el('span', 'iw-matrix');
-      root.append(grid);
+      // [+] adds a row under the last, named after it: the next note, or the next sample name.
+      const add = el('button', 'small iw-matrix-add');
+      add.type = 'button';
+      add.textContent = '+';
+      add.title = 'a row more';
+      root.append(grid, add);
+      add.addEventListener('click', () => {
+        const rows = rowsNow();
+        const last = rows[rows.length - 1];
+        if (!last) return;
+        const name = nextRowName(rows.map((r) => r.key));
+        const at = locate(w);
+        const a = at?.pos[0];
+        if (!a) return;
+        // After the last row, before the object's closing brace: on a line of its own where the
+        // rows are one to a line, else on the last row's line.
+        const multi = a.text.includes('\n');
+        const lineStart = a.text.lastIndexOf('\n', last.keyFrom) + 1;
+        const indent = multi ? a.text.slice(lineStart, last.keyFrom).match(/^\s*/)[0] : '';
+        let end = a.text.lastIndexOf('}');
+        while (end > 0 && /\s/.test(a.text[end - 1])) end--;
+        const comma = a.text[end - 1] === ',' ? '' : ',';
+        const entry = `${keyText(name)}: ${MATRIX_ADD_STEPS}`;
+        const where = at.base + a.from + end;
+        asOneStep(() => replaceIdx(where, where, multi ? `${comma}\n${indent}${entry}` : `${comma} ${entry}`));
+        w.dirty = true;
+        evaluate?.();
+      });
+      // Double-click a row's name to name it again: Enter writes it, Escape leaves it as it was.
+      const rename = (label, row) => {
+        if (label.isContentEditable) return;
+        label.contentEditable = 'true';
+        label.focus();
+        doc.getSelection?.()?.selectAllChildren(label);
+        const done = (keep) => {
+          label.contentEditable = 'false';
+          label.removeEventListener('keydown', onKey);
+          label.removeEventListener('blur', onBlur);
+          const name = label.textContent.trim();
+          const now = rowsNow().find((r) => r.key === row.key);
+          if (!keep || !name || name === row.key || !now) {
+            label.textContent = row.key;
+            return;
+          }
+          const at = locate(w);
+          const quoted = at && at.pos[0] && /["']/.test(at.pos[0].text[now.keyFrom - 1] ?? '');
+          asOneStep(() => replaceIdx(now.abs + now.keyFrom, now.abs + now.keyTo, quoted ? name.replace(/["\\]/g, '\\$&') : keyText(name)));
+          w.dirty = true;
+          evaluate?.();
+        };
+        const onKey = (e) => {
+          e.stopPropagation();
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            done(true);
+          } else if (e.key === 'Escape') {
+            e.preventDefault();
+            done(false);
+          }
+        };
+        const onBlur = () => done(true);
+        label.addEventListener('keydown', onKey);
+        label.addEventListener('blur', onBlur);
+      };
       let shape = '';
       let rowEls = [];
       let paint = null;
@@ -1554,6 +1631,7 @@ export function createInlineWidgets({
       const sizeTo = (b) => cellSize(root, b);
       addGrip(w, root, { box: true, current: () => boxOf(w), preview: sizeTo });
       w.render = () => {
+        adoptMatrix(w);
         const rows = rowsNow();
         const parsed = rows.map((r) => calls.parseCells(r.text));
         sizeTo(boxOf(w));
@@ -1567,7 +1645,13 @@ export function createInlineWidgets({
             const line = el('span', 'iw-mrow');
             const label = el('span', 'iw-mlabel');
             label.textContent = r.key;
-            label.title = `${r.key}: what this row plays`;
+            label.title = `${r.key}: what this row plays - double-click to name it`;
+            label.addEventListener('dblclick', (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              rename(label, r);
+            });
+            label.addEventListener('pointerdown', (e) => e.stopPropagation());
             label.style.width = `${labelCh + 1}ch`;
             line.append(label);
             const cells = parsed[ri].map((_, ci) => {
@@ -3065,6 +3149,22 @@ export function createInlineWidgets({
     }
     push(w, thrown);
     w.dirty = true;
+  }
+
+  // A matrix() written as nothing and just evaluated: eight empty rows written into the call, named
+  // for samples when it is what an s() plays and for the notes from 36 up otherwise - then heard.
+  function adoptMatrix(w) {
+    const k = keyEntryOf(w);
+    if (!k || k.adopted || !k.entry?.value) return;
+    k.adopted = true;
+    if (locate(w)?.pos[0]) return; // its rows are written already
+    const idx = cm.indexFromPos(startOf(w));
+    const before = cm.getRange(cm.posFromIndex(Math.max(0, idx - 40)), cm.posFromIndex(idx));
+    const names = /(?:^|[^\w$.])s\(\s*$/.test(before) ? MATRIX_SAMPLE_ROWS : Object.keys(k.entry.value);
+    const text = `{ ${names.map((n) => `${keyText(n)}: ${MATRIX_ADD_STEPS}`).join(', ')} }`;
+    if (!writeQuietly(argEdits(w, [[0, text]]), w)) return;
+    w.dirty = true;
+    evaluate?.();
   }
 
   function ensureLoop() {

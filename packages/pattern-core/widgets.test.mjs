@@ -400,7 +400,7 @@ test('the editor reads a row as text, a count, nothing, or code it leaves unfold
   assert.equal(core.foldable('steps', args('steps({ size: 20 })')), true);
   assert.equal(core.foldable('steps', args('steps(myRow)')), false);
   assert.equal(core.foldable('matrix', args('matrix({ bd: 8, sd: "x . . ." })')), true);
-  assert.equal(core.foldable('matrix', args('matrix()')), false);
+  assert.equal(core.foldable('matrix', args('matrix()')), true, 'its rows are written in once evaluated');
   assert.equal(core.foldable('matrix', args('matrix({})')), false);
   assert.equal(core.foldable('matrix', args('matrix({ bd: row })')), false);
   assert.equal(core.foldable('matrix', args('matrix(rows)')), false);
@@ -541,15 +541,17 @@ test('.color() is metadata: a CSS name or hex, carried down the chain, never in 
   }
 });
 
-test('a matrix with no rows says so, plays nothing, and is left as text', () => {
+test('a matrix written as nothing starts with eight empty rows, named for notes from 36; one of no rows says so', () => {
   const warned = [];
   setPatternWarn((m) => warned.push(m));
   try {
     const { widgets, sigs } = evalLines('a: s(matrix())\nb: s(matrix({}))');
-    assert.deepEqual(widgets.inputs.map((w) => w.value), [{}, {}]);
-    assert.deepEqual(sigs.map((x) => x.stepsForCycle(0)), [[], []]);
-    assert.equal(warned.length, 2);
-    for (const m of warned) assert.match(m, /matrix\(\) needs at least one row, like matrix\(\{ bd: 8 \}\)/);
+    assert.deepEqual(Object.keys(widgets.inputs[0].value), ['36', '37', '38', '39', '40', '41', '42', '43']);
+    assert.ok(Object.values(widgets.inputs[0].value).every((t) => t === Array(16).fill('.').join(' ')));
+    assert.deepEqual(widgets.inputs[1].value, {});
+    assert.deepEqual(sigs.map((x) => x.stepsForCycle(0)), [[], []], 'all rests: nothing plays');
+    assert.equal(warned.length, 1);
+    assert.match(warned[0], /matrix\(\) needs at least one row, like matrix\(\{ bd: 8 \}\)/);
   } finally {
     setPatternWarn(null);
   }

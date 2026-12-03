@@ -468,10 +468,11 @@ export function releaseWidget(deck, at) {
 //
 // The header's capture button is .record() after the fact. Every drawn control - a knob(),
 // slider(), toggle(), button() or xy() - keeps the last CAPTURE_KEEP_CYCLES of how it moved, from
-// the same reads a .record() records (the scheduler's polls, and the steps it sends). Capture picks the latest phrase of
-// movement on each deck, the way the piano roll's capture picks the latest phrase of notes
-// (record.mjs's captureWindow), and hands back one take per control that moved in it, all one
-// length, for the editor to write in as `.record({ cycles, take })`.
+// the same reads a .record() records (the scheduler's polls, and the steps it sends). Capture takes
+// the one thing moved last - whatever you were just tweaking - and its latest phrase of movement,
+// the way the piano roll's capture picks the latest phrase of notes (record.mjs's captureWindow),
+// and hands back its take for the editor to write in as `.record({ cycles, take })`. Everything
+// else moved before it is left out.
 
 /** How much movement each control keeps, in cycles: the longest capture plus the phrase gap, with room. */
 export const CAPTURE_KEEP_CYCLES = 32;
@@ -480,6 +481,17 @@ export const CAPTURE_KEEP_CYCLES = 32;
 const RUN_GAP = 0.25;
 
 const history = new Map(); // control key -> { control, samples, runs, lastPos, lastVals }
+
+// When each thing that capture can write last moved, so capture can take the latest one: a count
+// that goes up with every move, in the order the moves were heard, and the host's time with it
+// (null without a clock) - the editor weighs that against the notes last played into a roll.
+let moveCount = 0;
+const lastMoved = new Map(); // 'control:'/'source:'/'press:'/'pads:' + key -> { order, sec }
+
+function markMoved(key) {
+  const sec = clock?.now?.();
+  lastMoved.set(key, { order: ++moveCount, sec: Number.isFinite(sec) ? sec : null });
+}
 
 function observeControl(control, pos) {
   if (control.kind === 'button') return; // kept from its presses instead (see pressHistory)
@@ -515,6 +527,7 @@ function keepControl(control, pos, vals, held = false) {
     const run = h.runs[h.runs.length - 1];
     if (run && pos - run.end <= RUN_GAP) Object.assign(run, { end: pos, exact: held });
     else h.runs.push({ start: pos, end: pos, exact: held });
+    markMoved(`control:${control.key}`);
   }
   h.lastPos = pos;
   h.lastVals = vals;
@@ -537,14 +550,17 @@ function keepPress(key, on, off) {
   if (!list) pressHistory.set(key, (list = []));
   list.push({ on, off });
   while (list.length && list[0].off < off - CAPTURE_KEEP_CYCLES) list.shift();
+  markMoved(`press:${key}`);
 }
 
 // The window a capture takes: the latest phrase of movement - the runs since the last stretch of
 // PHRASE_CYCLES without any - in the whole cycles that hold it, from the cycle the phrase began in
-// to the one it ended in. Not a power of two, and not aligned to a multiple of its length as the
-// piano roll's capture is (record.mjs's captureWindow): a take loops in step with the transport
-// from whatever cycle it starts in (see takePoints), and the length is yours to change afterwards
-// - the take keeps its own (see fitTake), so a longer `cycles` pads it and a shorter one cuts it.
+// to the one it ended in, made the nearest power of two long (1, 2, 4, 8...; halfway between two,
+// the longer). A shorter one keeps the phrase's end, a longer one runs on past it holding the last
+// value. Not aligned to a multiple of its length as the piano roll's capture is (record.mjs's
+// captureWindow): a take loops in step with the transport from whatever cycle it starts in (see
+// takePoints), and the length is yours to change afterwards - the take keeps its own (see
+// fitTake), so a longer `cycles` pads it and a shorter one cuts it.
 const CAPTURE_EDGE_TOL = 1 / 32;
 
 function motionCaptureWindow(runs, maxCycles = CAPTURE_KEEP_CYCLES) {
@@ -565,9 +581,16 @@ function motionCaptureWindow(runs, maxCycles = CAPTURE_KEEP_CYCLES) {
   const lastEnd = Math.max(...phrase.map((r) => (r.exact ? Math.floor(r.end) + 1 : Math.ceil(r.end - CAPTURE_EDGE_TOL))));
   const from = Math.floor(first + CAPTURE_EDGE_TOL);
   const to = Math.max(from + 1, lastEnd);
-  const cycles = Math.min(maxCycles, to - from);
-  const start = Math.max(from, to - cycles); // longer than the cap: its end
+  const cycles = Math.min(maxCycles, nearestPowerOfTwo(to - from));
+  const start = Math.max(from, to - cycles); // shorter than the phrase: its end
   return { start, end: start + cycles, cycles };
+}
+
+// The power of two nearest `n` (n >= 1): 3 is 4, 5 is 4, 6 is 8 - halfway between two, the longer.
+function nearestPowerOfTwo(n) {
+  let lo = 1;
+  while (lo * 2 <= n) lo *= 2;
+  return n - lo < lo * 2 - n ? lo : lo * 2;
 }
 
 /**
@@ -650,6 +673,7 @@ function sourceFedOne(key, fed, value, sec) {
   const run = h.runs[h.runs.length - 1];
   if (run && sec - run.end <= 0.5) run.end = sec;
   else h.runs.push({ start: sec, end: sec });
+  markMoved(`source:${key}`);
   h.lastSec = sec;
   h.lastVal = value;
   const reach = sec - CAPTURE_KEEP_SEC;
@@ -703,89 +727,105 @@ function sourceOnDeck(h, deck) {
 }
 
 /**
- * Capture: the takes of the latest phrase of movement on each deck, as
- * `[{ deck, at, kind, axes, shapes, cycles, source }]` - `at` where the control or source is
- * written, `shapes` one drawn shape per axis, every take of a deck the same `cycles` long, and
- * `source` true for a take of a live source (`cc`, `osc`, `macro`) rather than a drawn control. A
+ * Capture: the take of the one thing moved last - a drawn control, a button, pads, a live source
+ * (`cc`, `osc`, `macro`) or a device control moved by hand - over its latest phrase of movement, as
+ * `[{ deck, at, kind, axes, shapes, cycles, source, ago }]`: `at` where the control or source is
+ * written, `shapes` one drawn shape per axis, `cycles` a power of two, `source` true for a take of
+ * a live source rather than a drawn control, and `ago` how many seconds since it moved (null
+ * without a clock). Usually one take; a source read in more than one place gets one at each. A
  * control that records itself (a `.record()` on it already) is left out: it made its own take
- * when it moved.
+ * when it moved. Whatever else moved before the last thing is not captured.
  */
 export function captureMotion() {
-  const out = [];
+  // Everything capture could write, on both decks: what it is (`moved`, the key it was last moved
+  // under), how it moved (`runs`), and how to make its take from a window.
+  const found = [];
   for (const deck of ['a', 'b']) {
-    const controls = [...history.values()].filter((h) => h.control.deck === deck
-      && h.runs.length
-      && widgetValue(deck, h.control.at) !== undefined // still in the code
-      && !recordsItself(h.control.key));
+    for (const h of history.values()) {
+      if (h.control.deck !== deck || !h.runs.length
+        || widgetValue(deck, h.control.at) === undefined // still in the code
+        || recordsItself(h.control.key)) continue;
+      found.push({
+        moved: `control:${h.control.key}`, runs: h.runs, make: (win) => {
+          const samples = [...h.samples];
+          if (samples[samples.length - 1][0] < h.lastPos - 1e-9) samples.push([h.lastPos, ...h.lastVals]);
+          const { control } = h;
+          const shapes = control.ranges.map((range, dim) => serializeShapePoints(takePoints(samples, win.start, win.cycles, range, dim, control.curves?.[dim] ?? null)));
+          return { deck, at: control.at, kind: control.kind, axes: control.axes, shapes, cycles: win.cycles, source: false };
+        },
+      });
+    }
     // Each source call in the deck's code that reads a source that moved, with that movement.
-    const sources = [];
     for (const call of sourceCalls(deck)) {
       for (const [key, h] of sourceHistory) {
         if (h.src.kind === 'param' || !sourceReads(call, { ...h, key })) continue;
         const on = sourceOnDeck(h, deck);
-        if (on) sources.push({ call, ...on });
+        if (!on) continue;
+        found.push({
+          moved: `source:${key}`, runs: on.runs, make: (win) => {
+            const shapes = [serializeShapePoints(takePoints(on.samples, win.start, win.cycles, [0, 1], 0))];
+            return { deck, at: call.at, kind: call.kind, axes: [''], shapes, cycles: win.cycles, source: true };
+          },
+        });
       }
     }
     // Each device control moved by hand on this deck (see feedParamMove).
-    const params = [];
-    for (const h of sourceHistory.values()) {
+    for (const [key, h] of sourceHistory) {
       if (h.src.kind !== 'param' || h.src.deck !== deck) continue;
       const on = sourceOnDeck(h, deck);
-      if (on) params.push({ src: h.src, ...on });
+      if (!on) continue;
+      found.push({
+        moved: `source:${key}`, runs: on.runs, make: (win) => {
+          const shapes = [serializeShapePoints(takePoints(on.samples, win.start, win.cycles, [0, 1], 0))];
+          const { kind, deck: _d, ...meta } = h.src;
+          return { deck, at: null, kind: 'param', axes: [''], shapes, cycles: win.cycles, source: 'param', ...meta };
+        },
+      });
     }
     // Each button on this deck pressed lately, its presses as its runs.
-    const buttons = [];
     for (const [key, list] of pressHistory) {
       const at = Number(key.slice(2));
       if (!key.startsWith(`${deck}:`) || !list.length || widgetValue(deck, at) === undefined || recordsItself(key)) continue;
-      buttons.push({ at, presses: list, runs: list.map((p) => ({ start: p.on, end: p.off })) });
+      found.push({
+        moved: `press:${key}`, runs: list.map((p) => ({ start: p.on, end: p.off })), make: (win) => {
+          // The presses in the window, as the row a .record() on the button would have written.
+          const cells = buttonGrid(key) * win.cycles;
+          let row = null;
+          for (const p of list) if (p.off >= win.start && p.on < win.end) row = rowWithPress(row, p.on, { cycles: win.cycles, cells });
+          return { deck, at, kind: 'button', axes: [''], row, cycles: win.cycles, source: false };
+        },
+      });
     }
     // ...and each pads() hit lately, its hits as its runs.
-    const padsHit = [];
     for (const [key, list] of padHistory) {
       const at = Number(key.slice(2));
       if (!key.startsWith(`${deck}:`) || !list.length || widgetValue(deck, at) === undefined || recordsItself(key)) continue;
-      padsHit.push({ key, at, hits: list, runs: list.map((h) => ({ start: h.on, end: h.on })) });
+      found.push({
+        moved: `pads:${key}`, runs: list.map((h) => ({ start: h.on, end: h.on })), make: (win) => {
+          // The hits in the window, as the row a .record() on the pads would have written.
+          const cells = padsGrid(key) * win.cycles;
+          let row = null;
+          for (const h of list) if (h.on >= win.start && h.on < win.end) row = rowWithHit(row, h.on, h.pad, { cycles: win.cycles, cells, nearest: padsPlayNow(key) });
+          return row === null ? null : { deck, at, kind: 'pads', axes: [''], row, cycles: win.cycles, source: false };
+        },
+      });
     }
-    if (!controls.length && !sources.length && !params.length && !buttons.length && !padsHit.length) continue;
-    const win = motionCaptureWindow([...controls, ...sources, ...params, ...buttons, ...padsHit].flatMap((x) => x.runs));
-    if (!win) continue;
-    const inWindow = (runs) => runs.some((r) => r.end >= win.start && r.start < win.end);
-    for (const h of controls) {
-      if (!inWindow(h.runs)) continue;
-      const samples = [...h.samples];
-      if (samples[samples.length - 1][0] < h.lastPos - 1e-9) samples.push([h.lastPos, ...h.lastVals]);
-      const { control } = h;
-      const shapes = control.ranges.map((range, dim) => serializeShapePoints(takePoints(samples, win.start, win.cycles, range, dim, control.curves?.[dim] ?? null)));
-      out.push({ deck, at: control.at, kind: control.kind, axes: control.axes, shapes, cycles: win.cycles, source: false });
-    }
-    for (const b of buttons) {
-      if (!inWindow(b.runs)) continue;
-      // The presses in the window, as the row a .record() on the button would have written.
-      const cells = buttonGrid(`${deck}:${b.at}`) * win.cycles;
-      let row = null;
-      for (const p of b.presses) if (p.off >= win.start && p.on < win.end) row = rowWithPress(row, p.on, { cycles: win.cycles, cells });
-      out.push({ deck, at: b.at, kind: 'button', axes: [''], row, cycles: win.cycles, source: false });
-    }
-    for (const p of padsHit) {
-      if (!inWindow(p.runs)) continue;
-      // The hits in the window, as the row a .record() on the pads would have written.
-      const cells = padsGrid(p.key) * win.cycles;
-      let row = null;
-      for (const h of p.hits) if (h.on >= win.start && h.on < win.end) row = rowWithHit(row, h.on, h.pad, { cycles: win.cycles, cells, nearest: padsPlayNow(p.key) });
-      if (row !== null) out.push({ deck, at: p.at, kind: 'pads', axes: [''], row, cycles: win.cycles, source: false });
-    }
-    for (const s of sources) {
-      if (!inWindow(s.runs)) continue;
-      const shapes = [serializeShapePoints(takePoints(s.samples, win.start, win.cycles, [0, 1], 0))];
-      out.push({ deck, at: s.call.at, kind: s.call.kind, axes: [''], shapes, cycles: win.cycles, source: true });
-    }
-    for (const p of params) {
-      if (!inWindow(p.runs)) continue;
-      const shapes = [serializeShapePoints(takePoints(p.samples, win.start, win.cycles, [0, 1], 0))];
-      const { kind, deck: _d, ...meta } = p.src;
-      out.push({ deck, at: null, kind: 'param', axes: [''], shapes, cycles: win.cycles, source: 'param', ...meta });
-    }
+  }
+  // The one moved last; each place it is found is taken over its own phrase.
+  let last = null;
+  for (const f of found) {
+    const m = lastMoved.get(f.moved);
+    if (m && (!last || m.order > last.order)) last = m;
+  }
+  if (!last) return [];
+  const now = clock?.now?.();
+  const ago = last.sec !== null && Number.isFinite(now) ? Math.max(0, now - last.sec) : null;
+  const out = [];
+  for (const f of found) {
+    if (lastMoved.get(f.moved) !== last) continue;
+    const win = motionCaptureWindow(f.runs);
+    const take = win && f.make(win);
+    if (take) out.push({ ...take, ago });
   }
   return out;
 }
@@ -796,6 +836,7 @@ export function clearCaptureHistory() {
   pressHistory.clear();
   padHistory.clear();
   sourceHistory.clear();
+  lastMoved.clear();
   playing.clear();
 }
 
@@ -970,6 +1011,7 @@ onPadHit((key, deck, pos, pad) => {
   if (!list) padHistory.set(key, (list = []));
   list.push({ on: pos, pad });
   while (list.length && list[0].on < pos - CAPTURE_KEEP_CYCLES) list.shift();
+  markMoved(`pads:${key}`);
   for (const r of padRecorders.get(key) ?? []) {
     if (r.generation !== builtGeneration(r.deck)) continue; // its evaluation has been replaced
     const row = r.hit(pos, pad);

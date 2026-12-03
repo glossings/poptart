@@ -2160,6 +2160,50 @@ li.CodeMirror-hint-active {
   text-overflow: ellipsis;
 }
 
+/* A control that takes a scale: a root and a mode side by side, the name in force under them, and
+   a cell for each degree. One width whatever the scale, so a scale of 31 steps in place of 7 does
+   not move anything around it: the cells share the row's width rather than adding to it. */
+.device-widget-scale {
+  width: 232px;
+  align-items: stretch;
+}
+
+.device-scale-pick {
+  display: flex;
+  gap: 4px;
+}
+
+.device-widget-scale select {
+  padding: 5px 30px 5px 8px;
+  background-position: right 10px center;
+}
+
+.device-widget-scale .device-scale-root {
+  flex: none;
+  width: 64px;
+}
+
+.device-widget-scale .device-scale-mode {
+  flex: 1;
+  min-width: 0;
+}
+
+.device-degrees {
+  display: flex;
+  gap: 2px;
+  height: 20px;
+}
+
+.device-widget .device-degree {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 0;
+  font-size: 9px;
+  font-family: var(--mono);
+  color: var(--text-dim);
+  overflow: hidden;
+}
+
 .device-widget .small.on,
 .iw-switch.on {
   color: var(--accent);

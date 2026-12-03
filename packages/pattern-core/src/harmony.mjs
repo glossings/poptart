@@ -6,7 +6,7 @@
 // c3 = 60 convention) and return NEW sorted arrays or plain analysis objects - the roll editor
 // owns clamping to 0..127 and writing notes back.
 
-import { degreeToMidi, midiToDegree, parseScaleName, scaleParts } from './notes.mjs';
+import { degreeToMidi, midiToDegree, noteToMidi, parseScaleName, scaleParts } from './notes.mjs';
 
 // ---------------------------------------------------------------------------------------------
 // Chord quality dictionary. Order matters: it is the analyzer's preference among interpretations
@@ -435,6 +435,74 @@ export const CHORD_NAMES = Object.freeze([...QUALITY_BY_NAME.keys()]);
 export function chordIntervals(name) {
   const intervals = QUALITY_BY_NAME.get(String(name));
   return intervals ? [...intervals] : null;
+}
+
+// A chord's root as written in front of its quality: a letter and its accidentals ("C", "F#", "Bb").
+const CHORD_ROOT_RE = /^([a-gA-G])([#b]*)(.*)$/;
+
+/**
+ * A chord written by name - a root and a quality, "Cm9", "F#m7b5", "Bb7", "E" (a bare root is the
+ * major triad) - as `{ rootMidi, intervals }`, the root in octave 3 (c3 = 60). The quality is any
+ * name chordIntervals takes, or a chord symbol of the dictionary's own (a bare "7", "9" or "6/9"
+ * is the dominant or sixth chord it names on a chord chart). Null for anything else. Where the accidentals could be read either way
+ * ("Cb5"), the reading that leaves a quality there is the one taken, the root's own first.
+ */
+export function chordNameNotes(text) {
+  const m = CHORD_ROOT_RE.exec(String(text ?? '').trim());
+  if (!m) return null;
+  const [, letter, accidentals, rest] = m;
+  for (let keep = accidentals.length; keep >= 0; keep--) {
+    const quality = accidentals.slice(keep) + rest;
+    const intervals = chordIntervals(quality) ?? CHORD_QUALITIES.find((q) => q.symbol === quality)?.intervals;
+    if (!intervals) continue;
+    const rootMidi = noteToMidi(`${letter}${accidentals.slice(0, keep)}3`);
+    if (rootMidi == null) continue;
+    return { rootMidi, intervals: [...intervals] };
+  }
+  return null;
+}
+
+/**
+ * Notes written out - "c eb g bb", "60 63 67", or the two mixed - as MIDI numbers: two or more of
+ * them, each a note name (c3 = 60) or a number. Null for anything else.
+ */
+export function noteListNotes(text) {
+  const words = String(text ?? '').trim().split(/\s+/).filter(Boolean);
+  if (words.length < 2) return null;
+  const notes = [];
+  for (const w of words) {
+    const midi = /^-?\d+(\.\d+)?$/.test(w) ? Number(w) : noteToMidi(w);
+    if (midi == null || !Number.isFinite(midi)) return null;
+    notes.push(midi);
+  }
+  return notes;
+}
+
+/**
+ * Whether `text` is whole numbers only, one of them above 16: MIDI notes, not the ratios a tuning
+ * written out as pitches would read them as ("60 63 67" is a chord, where "5/4 3/2 2" is a tuning).
+ */
+export function readsAsMidiNotes(text) {
+  const words = String(text ?? '').trim().split(/\s+/).filter(Boolean);
+  return words.length >= 2 && words.every((w) => /^\d+$/.test(w)) && words.some((w) => Number(w) > 16);
+}
+
+/**
+ * A chord name or a list of notes as a scale, the way a scale name is read (notes.mjs's
+ * parseScaleName): `{ rootMidi, intervals, period: 12 }`, the root its lowest note and the
+ * intervals every note's distance above it, each once and in order. Notes reaching an octave or
+ * more above the root are folded back into the octave, since the scale repeats there anyway. Null
+ * when `text` is neither.
+ */
+export function pitchSetScale(text) {
+  const chord = chordNameNotes(text);
+  const notes = chord ? chord.intervals.map((iv) => chord.rootMidi + iv) : noteListNotes(text);
+  if (!notes) return null;
+  const rootMidi = Math.min(...notes);
+  const span = Math.max(...notes) - rootMidi;
+  const above = notes.map((n) => n - rootMidi).map((iv) => (span >= 12 ? ((iv % 12) + 12) % 12 : iv));
+  const intervals = [...new Set(above)].sort((a, b) => a - b);
+  return { rootMidi, intervals, period: 12 };
 }
 
 /**

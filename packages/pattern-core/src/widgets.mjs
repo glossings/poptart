@@ -854,9 +854,18 @@ function rowValue(key) {
   return key.trim() !== '' && !Number.isNaN(n) ? n : key;
 }
 
+/** How many rows a matrix() written as nothing starts with, and the note the first is named for. */
+export const MATRIX_ROWS = 8;
+export const MATRIX_FIRST_NOTE = 36;
+export const MATRIX_STEPS = 16;
+
 function matrixWidget(where, [rows]) {
   const initial = {};
-  if (rows === undefined || (isOptions(rows) && !Object.keys(rows).length)) {
+  if (rows === undefined) {
+    // Nothing written: eight empty rows, named for the notes from 36 up - the editor writes them in,
+    // named for samples instead when the matrix is in an s() (see inline-widgets.mjs's adoptMatrix).
+    for (let i = 0; i < MATRIX_ROWS; i++) initial[String(MATRIX_FIRST_NOTE + i)] = restRow(MATRIX_STEPS);
+  } else if (isOptions(rows) && !Object.keys(rows).length) {
     warnPattern('[widgets] matrix() needs at least one row, like matrix({ bd: 8 }) - it plays nothing');
   } else if (!rows || typeof rows !== 'object' || Array.isArray(rows) || rows instanceof Sig) {
     warnPattern('[widgets] matrix() takes one row of cells per sound, like matrix({ bd: "x . . . x . . .", sd: 8 }) - it plays nothing');

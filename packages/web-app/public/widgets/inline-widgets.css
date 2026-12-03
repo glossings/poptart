@@ -222,6 +222,17 @@ body.iw-learn .iw-fold.iw-learning .iw-bars {
 .iw-mrow {
   align-items: center;
 }
+.CodeMirror-widget .iw-matrix-add {
+  margin-top: 2px;
+  line-height: 12px;
+  font-size: 10px;
+  padding: 0 5px;
+}
+.iw-mlabel[contenteditable='true'] {
+  color: var(--text);
+  outline: 1px solid var(--accent);
+  text-overflow: clip;
+}
 .iw-mlabel {
   flex: none;
   overflow: hidden;

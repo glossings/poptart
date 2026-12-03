@@ -357,7 +357,7 @@ test('capture: a knob without .record() keeps its movement, and capture makes it
   close(shapeAt(t.shapes[0], 9.9, 1), 1, 0.02);
 });
 
-test('capture: everything moved in the latest phrase shares one window; an older phrase is not in it', () => {
+test('capture: only the control moved last is captured, over its own latest phrase', () => {
   clearCaptureHistory();
   beginWidgets('a');
   const old = _input([1100, -1], 'knob', 0.5);
@@ -372,8 +372,16 @@ test('capture: everything moved in the latest phrase shares one window; an older
     if (Math.abs(p - 14.6) < 1e-6) setWidgetValue('a', 1140, 1);
   });
   const takes = captureMotion();
-  assert.deepEqual(takes.map((t) => t.at).sort(), [1120, 1140], 'the knob moved a phrase of stillness before');
-  assert.deepEqual(new Set(takes.map((t) => t.cycles)), new Set([3]), 'one length for the phrase: 12.2 to 14.6 is cycles 12-15');
+  assert.deepEqual(takes.map((t) => [t.at, t.cycles]), [[1140, 1]], 'the toggle, moved last; the slider and the knob are left out');
+  // The slider again, later: now it is the one, over a phrase of its own - its move at 12.2 is
+  // more than a phrase before - and without the toggle.
+  play(all, null, 20, 24, (p) => {
+    if (Math.abs(p - 20.3) < 1e-6) setWidgetValue('a', 1120, 0.4);
+  });
+  const again = captureMotion();
+  assert.deepEqual(again.map((t) => [t.at, t.cycles]), [[1120, 1]], 'the slider, moved last');
+  close(shapeAt(again[0].shapes[0], 20.1, 1), 0.9);
+  close(shapeAt(again[0].shapes[0], 20.6, 1), 0.4);
 });
 
 test('capture: a control that records itself, or has left the code, is not captured', () => {
@@ -449,7 +457,7 @@ test('capture: a MIDI CC is kept as it arrives and lands on every place in the c
   assert.equal(takes[1].shapes[0], takes[0].shapes[0], 'the same movement, wherever it is read');
 });
 
-test('capture: an OSC value and a macro knob too, in one window with a drawn control that moved', () => {
+test('capture: an OSC value and a macro knob too - whichever moved last, a source or a drawn control', () => {
   clearCaptureHistory();
   useClock();
   beginWidgets('a');
@@ -466,14 +474,23 @@ test('capture: an OSC value and a macro knob too, in one window with a drawn con
   play(knob, 2320, 22, 24, (p) => (Math.abs(p - 22.5) < 1e-6 ? 0.9 : undefined));
   sec = 50;
   const takes = captureMotion();
-  assert.deepEqual(takes.map((t) => [t.at, t.kind, t.source]).sort((x, y) => x[0] - y[0]), [[2200, 'osc', true], [2240, 'osc', true], [2280, 'macro', true], [2320, 'knob', false]]);
-  assert.deepEqual(new Set(takes.map((t) => t.cycles)), new Set([3]), 'one window, cycles 20-23, for all of them');
-  const of = (at) => takes.find((t) => t.at === at).shapes[0];
-  // A source holds its value until its next message: still at 20.4, stepped by 20.6.
-  close(shapeAt(of(2200), 20.4, 3), 0.2); close(shapeAt(of(2200), 20.6, 3), 0.9);
-  close(shapeAt(of(2240), 21.4, 3), 0.5); close(shapeAt(of(2240), 21.6, 3), 0.8);
-  close(shapeAt(of(2280), 22.2, 3), 0.1); close(shapeAt(of(2280), 22.3, 3), 0.6);
-  close(shapeAt(of(2320), 22.9, 3), 0.9);
+  assert.deepEqual(takes.map((t) => [t.at, t.kind, t.source, t.cycles]), [[2320, 'knob', false, 1]], 'the knob, moved last');
+  close(shapeAt(takes[0].shapes[0], 22.9, 1), 0.9);
+  // Then the fader, after the knob: the fader alone. Its phrase began at 20 and ran to 20.5 - two
+  // cycles, one ago. A source holds its value until its next message: still at 20.4, stepped by 20.6.
+  sec = 51; feedOsc('/1/fader3', [0.95]); feedOsc('/1/fader3', [0.9]);
+  sec = 52;
+  const [fader, ...rest] = captureMotion();
+  assert.equal(rest.length, 0);
+  assert.deepEqual([fader.at, fader.kind, fader.source, fader.ago], [2200, 'osc', true, 1]);
+  assert.equal(fader.cycles, 1, 'cycle 25.5, a phrase of its own: the move at 20.5 is a phrase before');
+  close(shapeAt(fader.shapes[0], 25.4, 1), 0.9);
+  // And the macro knob, last of all.
+  sec = 53; setMacro(4, 0.3); // cycle 26.5
+  sec = 54;
+  const [mac] = captureMotion();
+  assert.deepEqual([mac.at, mac.kind, mac.ago], [2280, 'macro', 1]);
+  close(shapeAt(mac.shapes[0], 26.4, 1), 0.6); close(shapeAt(mac.shapes[0], 26.6, 1), 0.3);
 });
 
 test('capture: a source read on a stopped deck, or read by nobody, makes no take', () => {
@@ -622,7 +639,7 @@ test('through .record(): a second touch keeps the loop and overwrites what it to
   close(shapeAt(whole.shapes[0], 0.8, 1), 0.9); close(shapeAt(whole.shapes[0], 0.2, 1), 0.9);
 });
 
-test('capture: the window is the whole cycles the movement covers - a move from 7.2 to 9.3 is three cycles from 7', () => {
+test('capture: the window is the whole cycles the movement covers, made the nearest power of two - a move from 7.2 to 9.3 is four cycles from 7', () => {
   clearCaptureHistory();
   beginWidgets('a');
   const sig = _input([3400, -1], 'knob', 0.2);
@@ -630,13 +647,31 @@ test('capture: the window is the whole cycles the movement covers - a move from 
   // Moving from 7.2 to 9.3, then still for a phrase.
   play(sig, 3400, 6, 14, (p) => (p >= 7.2 && p < 9.3 ? 0.2 + (p - 7.2) * 0.3 : undefined));
   const [t] = captureMotion();
-  assert.equal(t.cycles, 3, 'cycles 7, 8 and 9');
-  // The take starts at cycle 7 and loops in step: what was played at 8.2 plays at 11.2, and the
-  // movement fills the take rather than a sliver of it.
-  close(shapeAt(t.shapes[0], 7.2, 3), 0.2, 0.02);
-  close(shapeAt(t.shapes[0], 8.2, 3), 0.5, 0.03);
-  close(shapeAt(t.shapes[0], 9.3, 3), 0.83, 0.03);
-  close(shapeAt(t.shapes[0], 11.2, 3), 0.5, 0.03);
+  assert.equal(t.cycles, 4, 'cycles 7, 8 and 9 - three, halfway between two and four - made four');
+  // The take starts at cycle 7 and loops in step: what was played at 8.2 plays at 12.2, and the
+  // last value is held through the fourth cycle.
+  close(shapeAt(t.shapes[0], 7.2, 4), 0.2, 0.02);
+  close(shapeAt(t.shapes[0], 8.2, 4), 0.5, 0.03);
+  close(shapeAt(t.shapes[0], 9.3, 4), 0.83, 0.03);
+  close(shapeAt(t.shapes[0], 10.5, 4), 0.83, 0.03);
+  close(shapeAt(t.shapes[0], 12.2, 4), 0.5, 0.03);
+});
+
+test('capture: a take nearer the shorter power of two keeps the end of the movement', () => {
+  clearCaptureHistory();
+  beginWidgets('a');
+  const sig = _input([3420, -1], 'knob', 0);
+  takeWidgets();
+  // Moving from 2.2 to 6.5 - cycles 2 to 6, five of them - then still for a phrase.
+  play(sig, 3420, 1, 12, (p) => (p >= 2.2 && p < 6.5 ? (p - 2.2) / 5 : undefined));
+  const [t] = captureMotion();
+  assert.equal(t.cycles, 4, 'five is nearer four than eight');
+  close(shapeAt(t.shapes[0], 3.1, 4), 0.18, 0.02); // the take is cycles 3 to 7
+  close(shapeAt(t.shapes[0], 6.4, 4), 0.84, 0.02);
+  // Six cycles, from 2 to 8, is halfway between four and eight: eight.
+  clearCaptureHistory();
+  play(sig, 3420, 13, 24, (p) => (p >= 13.2 && p < 18.5 ? (p - 13.2) / 6 : undefined));
+  assert.equal(captureMotion()[0].cycles, 8);
 });
 
 test('a take keeps its own length: a longer .record() pads it with its last value, a shorter one cuts it', () => {
@@ -734,19 +769,19 @@ test('capture: a stepped knob read as a pattern argument comes back as a take th
 });
 
 test('capture: a take that does not start on a multiple of its length plays its first step on its first position', () => {
-  // Turned through cycles 2, 3 and 4: a three-cycle take from cycle 2, which loops from 2, 5, 8 - so
-  // the window's start sits inside the stored shape, and the read at exactly that position (cycle
-  // 5.0, 8.0, ...: .struct() reads its value at each step's start) is the window's first value, not
-  // its last.
+  // Turned through cycles 2, 3 and 4: three cycles, made a four-cycle take from cycle 2, which
+  // loops from 2, 6, 10 - so the window's start sits inside the stored shape, and the read at
+  // exactly that position (cycle 6.0, 10.0, ...: .struct() reads its value at each step's start) is
+  // the window's first value, not its last.
   const { t, heard, replay } = captureAndReplay((k) => core.n(k).struct(core.mini('x*4', 0)).synth('W'), {
     at: 4050, value: 0, min: 0, max: 7, step: 1,
     turn: (c) => (c < 2 ? undefined : c < 2.6 ? 2 : c < 3.6 ? 5 : c < 4.3 ? 3 : c < 5 ? 6 : undefined),
   });
-  assert.equal(t.cycles, 3);
-  const want = notesIn(heard, 2, 3);
+  assert.equal(t.cycles, 4);
+  const want = notesIn(heard, 2, 4);
   assert.equal(want[0], '0:0', 'cycle 2 starts on the value it held');
-  assert.equal(want[want.length - 1], '2.75:6', 'and ends somewhere else');
-  for (const from of [5, 8]) assert.deepEqual(notesIn(replay, from, 3), want, `the pass from ${from}`);
+  assert.equal(want[want.length - 1], '3.75:6', 'and ends somewhere else');
+  for (const from of [2, 6]) assert.deepEqual(notesIn(replay, from, 4), want, `the pass from ${from}`);
 });
 
 test('capture: a knob read once a cycle by .fast() keeps the cycle it was heard in, and plays it back', () => {

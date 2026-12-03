@@ -2293,7 +2293,7 @@ function findParamCall(code, block, name, slot = null, last = false) {
     const args = paramCallArgs(code, open, close);
     if (!args || args.name !== name) continue;
     if (slot != null && paramSlotAt(code, m.index, args.target) !== slot) continue;
-    found = { valueStart: args.valueStart, valueEnd: close };
+    found = { valueStart: args.valueStart, valueEnd: close, dot: m.index };
     if (!last) return found;
   }
   return found;
@@ -3065,12 +3065,12 @@ function showWrittenTake(ed, ids) {
 }
 
 /**
- * The header's capture: .record() after the fact. Every drawn control, and every `cc(12)`,
- * `osc("/x")` and `macro1`, that moved in the latest phrase gets the take of it -
+ * The header's capture: .record() after the fact, of the one thing you were just tweaking. The
+ * drawn control, `cc(12)`, `osc("/x")` or `macro1` moved last gets the take of its latest phrase -
  * `knob(0.5).record({ cycles: 2, take: "lead-take" })`, the shape written in as a definition -
- * and its deck is evaluated so the take plays from the next poll. The
- * piano roll on screen captures what was played into its track as well, as its own capture
- * button does. Each deck's takes land in that deck's code.
+ * and its deck is evaluated so the take plays from the next poll. When what was played into the
+ * piano roll on screen is newer than any move, the roll captures it instead, as its own capture
+ * button does. Everything else stays as it was.
  */
 async function captureAll() {
   let takes = [];
@@ -3079,6 +3079,10 @@ async function captureAll() {
   } catch (e) {
     logLine(`capture: ${e.message ?? e}`, true);
   }
+  // How long ago the thing moved last was moved, in seconds: notes played into the roll since then win.
+  const movedAgo = takes?.length ? (takes[0].ago ?? 0) : Infinity;
+  const notes = prState ? await prCapture({ quiet: true, newerThan: movedAgo }) : 0;
+  if (notes) takes = [];
   const written = [];
   const lengths = new Set();
   let byHand = false; // a device control moved by hand was written: the slot goes back to its pattern
@@ -3124,7 +3128,6 @@ async function captureAll() {
     if (byHand) await api('POST', '/api/releaseEditors', {}).catch(() => {});
     evalEditor(ed);
   }
-  const notes = prState ? await prCapture({ quiet: true }) : 0;
   if (written.length) logLine(`capture: ${written.join(', ')} (${[...lengths].map((c) => `${c} cycle${c === 1 ? '' : 's'}`).join(', ')})`, 'ok');
   if (!written.length && !notes) logLine('capture: nothing has moved or been played lately', true);
 }
@@ -7825,13 +7828,24 @@ function showDevicePanel(trackLabel, slot, panel, { raise = true } = {}) {
   // A figure belonging to no section - a device with one picture and no groups - goes above the lot.
   drawFigures(deviceSectionsEl, panel.figures);
 
+  // Controls taking a scale that a figure took over: each drawn again as a picker in its own
+  // section, or the figure's where its own has no section.
+  const scalePickers = [
+    ...(panel.figures ?? []).map((f) => [f, null]),
+    ...panel.sections.flatMap((s) => (s.figures ?? []).map((f) => [f, s.title])),
+  ].flatMap(([f, home]) => (f.widgets ?? []).filter((w) => w.takes === 'scale')
+    .map((w) => ({ ...w, onFigure: true, group: panel.sections.some((s) => s.title === w.group) ? w.group : home })));
+
   // The sections in the rows the device laid out, side by side within a row.
   for (const row of panel.rows ?? panel.sections.map((_, i) => [i])) {
     const rowEl = document.createElement('div');
     rowEl.className = 'device-row';
     for (const index of row) {
       const section = panel.sections[index];
-      if (!section || (!section.widgets.length && !section.figures?.length)) continue;
+      // A scale a figure took over is named on the picture, and picked in its own section, where
+      // there is room for a root, a mode and its degrees (see deviceScaleWidget).
+      const pickers = scalePickers.filter((w) => w.group === section?.title);
+      if (!section || (!section.widgets.length && !section.figures?.length && !pickers.length)) continue;
       const sectionEl = document.createElement('div');
       sectionEl.className = 'device-section';
       if (section.title) {
@@ -7843,10 +7857,10 @@ function showDevicePanel(trackLabel, slot, panel, { raise = true } = {}) {
       // The picture first, then whatever knobs it did not replace: an envelope's curve stands in
       // for its four knobs, while a filter's response curve joins its six.
       drawFigures(sectionEl, section.figures);
-      if (section.widgets.length) {
+      if (section.widgets.length || pickers.length) {
         const widgets = document.createElement('div');
         widgets.className = 'device-widgets';
-        for (const widget of section.widgets) widgets.appendChild(deviceWidget(trackLabel, slot, widget));
+        for (const widget of [...pickers, ...section.widgets]) widgets.appendChild(deviceWidget(trackLabel, slot, widget));
         sectionEl.appendChild(widgets);
       }
       rowEl.appendChild(sectionEl);
@@ -7976,6 +7990,13 @@ function setByCodeOnly(trackLabel, slot, widget) {
 }
 
 const deviceMenuEl = document.getElementById('deviceMenu');
+// The menu goes away on any press outside it (its items act on click, so a press ON it must not
+// hide them first) and on Escape - taken here, in capture, so that Escape puts the menu away
+// before the device window's own Escape closes the window under it.
+document.addEventListener('pointerdown', (e) => { if (!deviceMenuEl.contains(e.target)) deviceMenuEl.classList.add('hidden'); }, true);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !deviceMenuEl.classList.contains('hidden')) { deviceMenuEl.classList.add('hidden'); e.stopPropagation(); }
+}, true);
 
 /**
  * What a right-click on a device window control offers: what moves it - an envelope, an LFO - or
@@ -8040,6 +8061,220 @@ function writeDeviceControl(trackLabel, slot, widget, text, open = null) {
   if (open) openWidgetAt(ed.getValue(), at, ed);
 }
 
+/**
+ * Takes every `.param()` naming a device control (by either of `spec`'s names) off this slot of a
+ * track's code - with the line it stood on, when it had one to itself - and evaluates.
+ */
+function removeDeviceParam(trackLabel, slot, spec) {
+  const { ed, label } = deckTrackParts(trackLabel);
+  if (!ed || !labelsMod) return;
+  let removed = false;
+  for (let guard = 0; guard < 32; guard++) {
+    const code = ed.getValue();
+    const block = blockForTrack(code, label);
+    if (!block) break;
+    const calls = [...new Set([spec.name, spec.id])].filter((n) => n != null)
+      .map((spelling) => findParamCall(code, block, spelling, slot, true)).filter(Boolean);
+    if (!calls.length) break;
+    const call = calls.reduce((a, b) => (b.dot > a.dot ? b : a));
+    const end = call.valueEnd + 1;
+    let from = call.dot;
+    while (from > 0 && (code[from - 1] === ' ' || code[from - 1] === '\t')) from--;
+    const lineEnd = code.indexOf('\n', end);
+    const restBlank = !code.slice(end, lineEnd < 0 ? code.length : lineEnd).trim();
+    if (code[from - 1] === '\n' && restBlank) from -= 1;
+    else from = call.dot;
+    ed.replaceRange('', ed.posFromIndex(from), ed.posFromIndex(end));
+    removed = true;
+  }
+  if (!removed) return;
+  refoldAll(ed);
+  evalEditor(ed);
+}
+
+// The roots the window's scale picker offers, one for each of the twelve notes.
+const DEVICE_SCALE_ROOTS = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'];
+// The mode picker's choice that takes the Scale off the code: the track's key (or the song's).
+const DEVICE_SCALE_TRACK = 'track';
+// A Degrees call the window can rewrite: one plain list of whole numbers, or one number.
+const DEVICE_DEGREES_PLAIN = /^(?:(["'`])\s*-?\d+(?:\s+-?\d+)*\s*\1|-?\d+)$/;
+// Mini notation's own syntax: a Scale written with any of it is a pattern, not a name to pick over.
+const DEVICE_SCALE_PATTERNED = /[<>[\]{}*!@?~,|]/;
+
+/**
+ * The control of a device tuned to a scale (a takes 'scale' control: the Resonator's Scale), drawn
+ * as a picker and a row of its degrees.
+ *
+ * The picker is a root and a mode, and writes `.param("Scale", "F minor")` for the slot ("track"
+ * takes it out, leaving the track's key, or the song's). A Scale the code sets some other way - a
+ * chord, notes, a tuning - is shown as written; one that is a pattern is shown and not rewritten.
+ *
+ * The row has a cell for each degree of the scale the device is on now, as the host last worked it
+ * out (its /api/deviceScale, polled while the window is open, since a scale or Degrees in a
+ * pattern moves every cycle). A cell switches its degree on or off in `.param("Degrees", "0 2
+ * 4")`; every one on takes the call out. A Degrees the code sets with anything but one plain list
+ * is shown and not rewritten.
+ */
+function deviceScaleWidget(trackLabel, slot, widget, cell) {
+  cell.classList.add('device-widget-scale');
+  const degreesSpec = { id: 'degrees', name: 'Degrees' };
+  const make = (tag, cls, text) => {
+    const el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text != null) el.textContent = text;
+    return el;
+  };
+  const modes = (notesMod?.modeNames?.() ?? []).map((m) => m.name);
+  const modeKey = (name) => String(name).toLowerCase().replace(/[\s\-_:'"`]/g, '');
+  const pcOf = (root) => {
+    const midi = notesMod?.noteToMidi?.(`${root}3`);
+    return midi == null ? null : ((midi % 12) + 12) % 12;
+  };
+
+  const pick = make('div', 'device-scale-pick');
+  const rootSel = make('select', 'small device-scale-root');
+  DEVICE_SCALE_ROOTS.forEach((r, i) => rootSel.appendChild(Object.assign(make('option', null, r), { value: String(i) })));
+  const modeSel = make('select', 'small device-scale-mode');
+  pick.append(rootSel, modeSel);
+  // The name of the scale in force, under the picker - except where the figure that took the
+  // control over already prints it on its heading.
+  const readout = make('div', 'device-widget-value', widget.text ?? '');
+  const degreesName = make('div', 'device-widget-name', degreesSpec.name);
+  const row = make('div', 'device-degrees');
+  cell.append(pick, ...(widget.onFigure ? [] : [readout]), degreesName, row);
+
+  // What the code says now: the Scale as written (a plain string, its root and mode where it is
+  // one the picker has), and the Degrees as written.
+  const codeScale = () => {
+    const call = codeParamCall(trackLabel, slot, widget);
+    if (!call) return { kind: 'track' };
+    const lit = /^(["'`])((?:\\.|(?!\1)[^\\])*)\1$/.exec(call.text);
+    if (!lit || DEVICE_SCALE_PATTERNED.test(lit[2])) return { kind: 'driven', text: call.text };
+    const text = lit[2].trim();
+    const parts = notesMod?.scaleParts?.(text);
+    const mode = parts ? modes.find((m) => modeKey(m) === modeKey(parts.mode)) : null;
+    const pc = parts ? pcOf(parts.root) : null;
+    if (mode && pc != null && /\S\s+\S/.test(text)) return { kind: 'mode', text, pc, mode, octave: parts.octave };
+    return { kind: 'text', text };
+  };
+  const codeDegrees = () => {
+    const call = codeParamCall(trackLabel, slot, degreesSpec);
+    if (!call) return { kind: 'all' };
+    return DEVICE_DEGREES_PLAIN.test(call.text) ? { kind: 'plain' } : { kind: 'driven', text: call.text };
+  };
+
+  let shown = null; // the last answer from the host, { list, label, degrees }
+  const fillModes = (scale) => {
+    modeSel.innerHTML = '';
+    modeSel.appendChild(Object.assign(make('option', null, DEVICE_SCALE_TRACK), { value: DEVICE_SCALE_TRACK }));
+    // A Scale the picker has no name for is listed as written, so the menu says what is in force.
+    if (scale.kind === 'text' || scale.kind === 'driven') {
+      modeSel.appendChild(Object.assign(make('option', null, scale.text), { value: '', disabled: true }));
+    }
+    for (const m of modes) modeSel.appendChild(Object.assign(make('option', null, m), { value: m }));
+    modeSel.value = scale.kind === 'mode' ? scale.mode : scale.kind === 'track' ? DEVICE_SCALE_TRACK : '';
+    if (scale.kind === 'text' || scale.kind === 'driven') modeSel.selectedIndex = 1;
+  };
+  const paintPicker = () => {
+    const scale = codeScale();
+    fillModes(scale);
+    const driven = scale.kind === 'driven';
+    rootSel.disabled = modeSel.disabled = driven;
+    cell.classList.toggle('driven', driven);
+    // The root of the scale in force where the code names none of its own.
+    const inForce = shown?.list ? ((Math.round(shown.list[0]) % 12) + 12) % 12 : 0;
+    rootSel.value = String(scale.kind === 'mode' ? scale.pc : inForce);
+  };
+
+  // The mode of the scale in force, by name, for a root picked with no mode of the code's own.
+  const modeInForce = () => {
+    const parts = shown?.label ? notesMod?.scaleParts?.(shown.label) : null;
+    return (parts && modes.find((m) => modeKey(m) === modeKey(parts.mode))) ?? 'major';
+  };
+  const writeScale = (root, mode, octave = null) => {
+    writeDeviceControl(trackLabel, slot, widget, JSON.stringify(`${DEVICE_SCALE_ROOTS[root]}${octave ?? ''} ${mode}`));
+  };
+  modeSel.onchange = () => {
+    const scale = codeScale();
+    if (scale.kind === 'driven') return;
+    if (modeSel.value === DEVICE_SCALE_TRACK) removeDeviceParam(trackLabel, slot, widget);
+    else if (modeSel.value) writeScale(Number(rootSel.value), modeSel.value, scale.kind === 'mode' ? scale.octave : null);
+  };
+  rootSel.onchange = () => {
+    const scale = codeScale();
+    if (scale.kind === 'driven') return;
+    writeScale(Number(rootSel.value), scale.kind === 'mode' ? scale.mode : modeInForce(), scale.kind === 'mode' ? scale.octave : null);
+  };
+
+  const paintDegrees = () => {
+    const size = shown?.list ? shown.list.length - 2 : 0;
+    const code = codeDegrees();
+    const driven = code.kind === 'driven';
+    row.classList.toggle('driven', driven);
+    if (row.childElementCount !== size) {
+      row.replaceChildren(...Array.from({ length: size }, (_, i) => {
+        // Numbered while there is room for the numbers; a scale of more steps than that (31edo)
+        // keeps its cells and says each one's number on hover.
+        const b = make('button', 'small device-degree', size <= 16 ? String(i) : '');
+        b.title = String(i);
+        b.tabIndex = -1;
+        b.onclick = () => toggleDegree(i);
+        return b;
+      }));
+    }
+    const on = shown?.degrees ? new Set(shown.degrees) : null;
+    [...row.children].forEach((b, i) => {
+      b.classList.toggle('on', !on || on.has(i));
+      b.disabled = driven;
+    });
+    degreesName.title = driven ? `Driven by ${code.text}.` : '';
+  };
+  const toggleDegree = (i) => {
+    if (!shown?.list || codeDegrees().kind === 'driven') return;
+    const size = shown.list.length - 2;
+    const on = new Set(shown.degrees ?? Array.from({ length: size }, (_, k) => k));
+    if (on.has(i)) on.delete(i);
+    else on.add(i);
+    if (!on.size) return; // none at all would be no bands: the last one stays
+    if (on.size === size) { removeDeviceParam(trackLabel, slot, degreesSpec); return; }
+    writeDeviceControl(trackLabel, slot, degreesSpec, JSON.stringify([...on].sort((a, b) => a - b).join(' ')));
+  };
+
+  const paint = () => {
+    paintPicker();
+    paintDegrees();
+    if (!shown?.label) return;
+    readout.textContent = shown.label;
+    // The same name on the heading of the figure that took the control over, which is drawn
+    // once with the window and would otherwise keep the scale it was opened on.
+    for (const el of devicePanelEl.querySelectorAll('[data-scale-of]')) {
+      if (el.dataset.scaleOf === widget.id) el.textContent = `${widget.name} ${shown.label}`;
+    }
+  };
+  paint();
+  // Followed while the window is up: the poll stops itself once the cell has been taken off the
+  // page (the window closed, or rebuilt by an evaluation, which draws a new one).
+  let last = '';
+  let attached = false;
+  let tries = 0;
+  const poll = () => {
+    attached ||= cell.isConnected;
+    if (attached ? !cell.isConnected : ++tries > 20) return;
+    api('POST', '/api/deviceScale', { trackId: trackLabel, slot })
+      .then((res) => {
+        const key = JSON.stringify(res ?? null);
+        if (key === last) return;
+        last = key;
+        shown = res?.list ? res : null;
+        paint();
+      })
+      .catch(() => {})
+      .finally(() => setTimeout(poll, 250));
+  };
+  poll();
+  return cell;
+}
+
 /** One control: its name, the widget itself, and what it currently reads. */
 function deviceWidget(trackLabel, slot, widget, { bare = false } = {}) {
   const plain = !widget.modulatedBy && !widget.takes && widget.widget !== 'button';
@@ -8073,6 +8308,9 @@ function deviceWidget(trackLabel, slot, widget, { bare = false } = {}) {
     widget.description,
     widget.modulatedBy ? `Driven by ${widget.modulatedBy}.` : null,
   ].filter(Boolean).join(' ');
+
+  // A control that takes a scale is a picker and the scale's degrees (see deviceScaleWidget).
+  if (widget.takes === 'scale' && !widget.modulatedBy && !bare) return deviceScaleWidget(trackLabel, slot, widget, cell);
 
   // Under the control, except on a number box: that prints its own value, and a second copy of
   // it below was two numbers for one control, one of them stale.
@@ -8163,6 +8401,8 @@ function deviceWidget(trackLabel, slot, widget, { bare = false } = {}) {
   if (isList) {
     // On a figure's heading there is no name above it, so the name goes with what it reads.
     if (bare) readout.textContent = `${widget.name} ${widget.text}`;
+    // A scale's name there follows the scale in force (see deviceScaleWidget).
+    if (bare && widget.takes === 'scale') readout.dataset.scaleOf = widget.id;
     cell.appendChild(readout);
     return cell;
   }
@@ -20519,6 +20759,18 @@ function ingestGrid(region, grid) {
   });
 }
 
+// The ranges of a document drawn as a control in place of their text (a folded steps(), matrix()...),
+// as document offsets.
+function foldedRanges(ed) {
+  const out = [];
+  for (const mk of ed.getAllMarks()) {
+    if (!mk.replacedWith) continue;
+    const f = mk.find();
+    if (f) out.push([ed.indexFromPos(f.from), ed.indexFromPos(f.to)]);
+  }
+  return out;
+}
+
 // Every atom the grid can light is split into a span of its own up front (an unstyled cm-atom
 // mark). A split moves the rest of the line by a fraction of a pixel, so splitting on each hit
 // made a box after the atom (a steps() row) hop a pixel every time it sounded. Split once here
@@ -20645,7 +20897,11 @@ function highlightTick() {
     // sounding (the roll panel, following a pianoroll("<0 chorus>")) can read it off here rather
     // than re-deriving the grid.
     r.litSpans = lit.map((loc) => [base + loc[0], base + loc[1]]);
-    r.marks = lit.map((loc) =>
+    // Nothing is marked inside a folded control: it lights its own cells from litSpans, and a mark
+    // there redraws the folded line - the control's buttons with it, many times a second, so a
+    // press on one lands on nothing.
+    const folded = foldedRanges(r.cm);
+    r.marks = lit.filter((loc) => !folded.some(([a, b]) => base + loc[0] >= a && base + loc[1] <= b)).map((loc) =>
       r.cm.markText(r.cm.posFromIndex(base + loc[0]), r.cm.posFromIndex(base + loc[1]), {
         className: 'cm-playing',
       })
@@ -20750,7 +21006,7 @@ const REC_POLL_MS = 120; // the take is drawn into the open roll from these, so 
 
 recOptsBtn.addEventListener('click', () => recPanel.classList.toggle('hidden'));
 recBtn.addEventListener('click', () => (recState ? cancelMidiRecord(true) : startMidiRecord()));
-// Capture: what you just moved and played, written in as if record had been on (see captureAll).
+// Capture: what you just moved or played, written in as if record had been on (see captureAll).
 const captureBtn = document.getElementById('captureBtn');
 captureBtn.addEventListener('click', () => captureAll());
 
@@ -21067,20 +21323,27 @@ function rollTargetForTrack(label, ed = cm) {
  * loop for a roll with notes, a fitted power-of-two length for an empty one) and writes it with
  * the same conversion a recording uses. An empty roll takes the captured length as its loop.
  */
-async function prCapture({ quiet = false } = {}) {
+async function prCapture({ quiet = false, newerThan = null } = {}) {
   if (!prState || !recordMod) return 0;
   // From the header's capture, a roll with nothing played into it is simply not part of it.
   const miss = (text) => { if (!quiet) logLine(text, true); return 0; };
   const trackId = prPlayingTrack();
   if (!trackId) return miss('capture: nothing plays this roll yet - put pianoroll(…) in a track first');
-  let events;
+  let events, now, transport;
   try {
-    ({ events } = await api('POST', '/api/liveNotes', { trackId }));
+    ({ events, now, transport } = await api('POST', '/api/liveNotes', { trackId }));
   } catch (e) {
     logLine(`capture: ${e.message ?? e}`, true);
     return 0;
   }
   if (!prState || prPlayingTrack() !== trackId) return 0; // the panel moved on while we waited
+  if (newerThan != null && newerThan !== Infinity) {
+    // From the header's capture, only when the last note played is newer than the last control
+    // moved, `newerThan` seconds ago: capture takes one thing, the one you touched last.
+    const lastEnd = Math.max(-Infinity, ...(events ?? []).map((ev) => ev.end));
+    const ago = (now - lastEnd) / (transport?.cps ?? NaN);
+    if (!(ago < newerThan)) return 0;
+  }
   const hasNotes = prLiveNotes(prState.notes).length > 0;
   const win = recordMod.captureWindow(events ?? [], { loopCycles: hasNotes ? prState.len / prState.grid : null });
   if (!win) return miss(`capture: nothing has been played on "${trackId}" lately`);

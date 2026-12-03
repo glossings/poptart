@@ -194,3 +194,15 @@ test('the live poll answers with nothing rather than with a guess', () => {
   const body = route('POST /api/deviceLive');
   assert.match(body, /values: null, figures: \[\]/);
 });
+
+test('a window on a device tuned to a scale asks the desktop for that scale as the browser host answers it', () => {
+  // The route reads the track's scheduler, which both hosts run (pattern-core's scaleInEffect),
+  // and answers with nothing in the same shape when there is nothing tuned there.
+  const body = route('POST /api/deviceScale');
+  assert.match(body, /schedulers\.get\(trackId\)\?\.scaleInEffect\?\.\(slot\)/);
+  assert.match(body, /\{ list: null, label: null, degrees: null \}/);
+  const web = fs.readFileSync(path.join(__dirname, 'public', 'web', 'host.mjs'), 'utf8');
+  const at = web.indexOf("'POST /api/deviceScale'");
+  assert.ok(at > 0, 'the browser host has the route too');
+  assert.match(web.slice(at, at + 600), /scaleInEffect\?\.\(slot\)[\s\S]*\{ list: null, label: null, degrees: null \}/);
+});

@@ -738,13 +738,15 @@ export function matrixRows(code, open) {
  * Whether the editor can draw a steps(), sliders() or matrix() call in place of its text: every
  * row it would draw is written as text or a count, or - for steps() and sliders() - not written at
  * all (drawn as the default count). A row written as an expression stays text - folding it would
- * hide code the control can't show - and so does a matrix with no rows: it has nothing to draw.
+ * hide code the control can't show - and so does a matrix whose object has no rows. A matrix()
+ * written as nothing folds: its evaluation gives it rows, which the editor writes in.
  */
 export function foldable(kind, args) {
   const pos = positionalArgs(kind, args);
   if (kind === 'matrix') {
     const a = pos[0];
-    if (!a || a.text[0] !== '{') return false;
+    if (!a) return true; // written as nothing: its rows are thrown empty and written in
+    if (a.text[0] !== '{') return false;
     const rows = matrixRows(a.text, 0);
     return rows.length > 0 && rows.every((r) => r.form !== 'code');
   }

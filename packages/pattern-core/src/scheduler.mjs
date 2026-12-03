@@ -27,7 +27,8 @@
 
 import { defScopeOf, withDefDeck } from './rolls.mjs';
 import { Sig, steadyValue, sampleBound, CHANNEL_DEFAULTS, channelDefault, GRAIN_CHANNELS, DEFAULT_BEND_RANGE, bendRangeWarning, bendIsMidi, LOOP_MODES, loopModeAt, channelAt, soundingEnd, timeShift, grooveVelScale, endEdgeStep, warnPattern, lfoRateHz, lfoPhaseCount, lfoShapes, resolvePreset, paramExpr, lfoRateChanges, envSettingsAt, ENV_SETTING_KEYS, withNoteGate, withEventSpan, noteGateFromGrid, withSampleLength, currentEventSpan, setTrackGate } from './signal.mjs';
-import { scalePitchClasses, parseScaleName, degreeToMidi, quantizeToScale, globalScale } from './notes.mjs';
+import { scalePitchClasses, parseScaleName, degreeToMidi, quantizeToScale, globalScale, noteToMidi } from './notes.mjs';
+import { pitchSetScale, readsAsMidiNotes } from './harmony.mjs';
 import { songSteps, stepsUnderShift, withClipShift } from './arrange.mjs';
 import { sliceSetIsEmpty } from './slices.mjs';
 import { resolveInputChannels } from './audio-inputs.mjs';
@@ -37,9 +38,28 @@ import { playsPads, withPadsNow, padPlayed } from './pads.mjs';
 import { probedRows, withRowProbe, rowStep } from './row-probe.mjs';
 import { stepLocs } from './mini.mjs';
 import { routePlan, routeLatencies, routeControlDefault, routeItems } from './route.mjs';
-import { deviceParamSpec, isCountSpec, unitConversion, unitPosition, unitTree, noteHz, midiHz, midiHzTree, takesHz, secondsPerBeat, BEATS } from './units.mjs';
+import { deviceParamSpec, deviceTakesScale, isCountSpec, unitConversion, unitPosition, unitTree, noteHz, midiHz, midiHzTree, takesHz, secondsPerBeat, BEATS } from './units.mjs';
 import { plainText } from './eval-errors.mjs';
 import { ENV_DEFAULTS } from './envctl.mjs';
+
+// A hit's pitch on an instrument: a number as it is, a note name ("c3", a matrix() row named so) as
+// its note. A word that is neither - a matrix() row named "bd" played by a synth - plays middle C,
+// as a steps() hit does, and says so once.
+const WORD_NOTE = 60;
+const warnedWords = new Set();
+function pitchOfValue(v) {
+  if (typeof v === 'number') return v;
+  const n = Number(v);
+  if (v !== '' && v != null && !Number.isNaN(n)) return n;
+  const midi = noteToMidi(v);
+  if (midi != null) return midi;
+  const word = String(v);
+  if (!warnedWords.has(word)) {
+    warnedWords.add(word);
+    warnPattern(`"${word}" is not a note: played at c3`);
+  }
+  return WORD_NOTE;
+}
 
 // Resolves an input()'s channel request against the booted device's live layout (see
 // audio-inputs.mjs). Done here, per eval, rather than when input() is called: the layout changes
@@ -772,20 +792,86 @@ export function cycleList(sig, cycle, atSec, cps) {
 
 const warnedScales = new Set();
 
-/** A scale name as a list - [root, period, interval...] - or null, said once, for one that is not a scale. */
-export function scaleList(name, who = '') {
+/**
+ * What a scale control's text names, as `{ list, kind }` - the list [root, period, interval...]
+ * and `kind` 'scale' or 'notes' - or null. In this order: a scale name ("F minor", "c3 31edo");
+ * else a chord name ("Cm9"); else two or more notes ("c eb g bb", "60 63 67"), the chord or the
+ * notes rooted on their lowest note (harmony.mjs's pitchSetScale). Whole numbers that read as
+ * MIDI notes are notes before they are a tuning's ratios (see readsAsMidiNotes). `err` is told why
+ * a text is none of them.
+ */
+function scaleTextList(name, err = null) {
+  const text = String(name).trim();
+  const asSet = () => {
+    const set = pitchSetScale(text);
+    return set ? { list: [set.rootMidi, set.period, ...set.intervals], kind: 'notes' } : null;
+  };
+  if (readsAsMidiNotes(text)) return asSet();
   try {
-    const { rootMidi, intervals, period } = parseScaleName(name);
-    return [rootMidi, period, ...intervals];
-  } catch (err) {
-    if (who === null) return null; // only asking
-    const key = `${who}|${name}`;
-    if (!warnedScales.has(key)) {
-      warnedScales.add(key);
-      warnPattern(`[scheduler] ${who ? `track "${who}": ` : ''}${err.message ?? err} - the device stays on the scale it had.`);
-    }
-    return null;
+    const { rootMidi, intervals, period } = parseScaleName(text);
+    return { list: [rootMidi, period, ...intervals], kind: 'scale' };
+  } catch (e) {
+    const set = asSet();
+    if (!set && err) err.message = e.message ?? String(e);
+    return set;
   }
+}
+
+/**
+ * A scale name - or a chord name, or a list of notes (see scaleTextList) - as a list, [root,
+ * period, interval...], or null, said once, for one that is none of them.
+ */
+export function scaleList(name, who = '') {
+  const err = {};
+  const found = scaleTextList(name, err);
+  if (found) return found.list;
+  if (who === null) return null; // only asking
+  const key = `${who}|${name}`;
+  if (!warnedScales.has(key)) {
+    warnedScales.add(key);
+    const why = err.message ?? `"${String(name).trim()}" is not a scale`;
+    warnPattern(`[scheduler] ${who ? `track "${who}": ` : ''}${why}, nor a chord or a list of notes - the device stays on the scale it had.`);
+  }
+  return null;
+}
+
+/**
+ * One cycle's degrees (see Scheduler#_pollListParams) as the part of a scale `list` they pick:
+ * [root, period, interval...] with only the intervals of those degrees. 0-based; any whole number
+ * wraps round the scale's length, so 7 in a seven-note scale is degree 0 again (the bands are on
+ * every octave already); each degree once. `values` naming none leaves the whole scale.
+ */
+export function degreesOfScale(list, values) {
+  const picked = degreesPicked(list, values);
+  if (!picked.length) return list;
+  const [root, period, ...intervals] = list;
+  return [root, period, ...picked.map((d) => intervals[d])];
+}
+
+/** The degrees of scale `list` that `values` pick, wrapped, each once, in order (see degreesOfScale). */
+export function degreesPicked(list, values) {
+  const size = list.length - 2;
+  if (!(size > 0)) return [];
+  const picked = new Set();
+  for (const v of values ?? []) {
+    const d = typeof v === 'number' ? v : Number(v);
+    if (!Number.isInteger(d)) continue;
+    picked.add(((d % size) + size) % size);
+  }
+  return [...picked].sort((a, b) => a - b);
+}
+
+/** Whether a `.param()` name is Degrees (see Scheduler#_degreesEntry), in any case. */
+export function isDegreesName(name) {
+  return typeof name === 'string' && name.trim().toLowerCase() === 'degrees';
+}
+
+/** The values one cycle of a list control's pattern holds, in order (see cycleList). */
+function cycleValues(sig, cycle, atSec, cps) {
+  const triples = cycleList(sig, cycle, atSec, cps);
+  const out = [];
+  for (let i = 2; i < triples.length; i += 3) out.push(triples[i]);
+  return out;
 }
 
 // Steps walked as a look ahead that sends nothing (the note gate's): a control a step reads on the
@@ -835,6 +921,8 @@ export class Scheduler {
     this._heldParams = new Set();
     // What each list control was last sent (see _pollListParams): "slot:id" -> { epoch, text }.
     this._sentLists = new Map();
+    // The scale each slot's device was last worked out to be on, for its window (see scaleInEffect).
+    this._scalesInEffect = new Map();
     this._sentAudioInjects = new Map(); // fx slot -> audioRouteKey last wired, for diffing and teardown
     this._sentExprs = new Map();        // "slot:name" -> JSON of the expression last sent (see _expanded)
     this._adoptedExprs = false;         // whether the expressions the engine already held have been read in
@@ -1117,7 +1205,11 @@ export class Scheduler {
   /** Every control signal the pattern carries: plugin params by slot, channel strip as slot -1. */
   _controlEntries(sig) {
     return [
-      ...Object.values(sig.paramSignals).map(({ slot, name, sig: s }) => ({ slot, name, sig: s })),
+      ...Object.values(sig.paramSignals)
+        // Degrees on a device tuned to a scale is read with the scale, never sent as a control
+        // (see _degreesEntry): not polled, held or run as a modulator.
+        .filter(({ slot, name }) => !(isDegreesName(name) && deviceTakesScale(slot === 0 ? sig.instrument : sig.fxChain?.[slot - 1])))
+        .map(({ slot, name, sig: s }) => ({ slot, name, sig: s })),
       ...Object.entries(this._channelSigs(sig)).map(([name, s]) => ({ slot: CHANNEL_SLOT, name, sig: s })),
     ];
   }
@@ -2316,7 +2408,7 @@ export class Scheduler {
         // should get it. Whatever speaks MIDI rounds on its own side (see the OSC engine).
         // Whole octaves on top of whatever the chain made of the pitch (see Sig#octave).
         const octaves = Math.round(Number(channelAt('octave', step, this.pattern.noteChannels, gridSec, this.transport.cps, songStart)) || 0);
-        const midiNote = Number(step.value) + 12 * octaves;
+        const midiNote = pitchOfValue(step.value) + 12 * octaves;
         const vel = velocity ?? 1.0; // unset velocity on a synth note is full
         if (logAt) {
           this._logEvent(logAt[0], logAt[1], formatNoteEvent(midiNote, vel));
@@ -2905,15 +2997,34 @@ export class Scheduler {
           at = this.transport.secAt(this.transport.cycleAt(applySec) - (songPos - cycle));
           list = cycleList(entry.sig, cycle, at, this.transport.cps);
         } else if (w.takes === 'scale') {
-          // A scale name with a space in it is one name, not a two-step pattern: the literal as written.
+          // A scale name with a space in it is one name, not a two-step pattern: the literal as
+          // written. So is a list of notes ("c eb g bb"), which would otherwise be four steps.
           const literal = typeof entry?.sig?.miniText === 'string' && scaleList(entry.sig.miniText, null) ? entry.sig.miniText : null;
           const named = literal ?? (entry ? entry.sig.sample(applySec, this.transport.cps, songPos) : null);
           const patterned = this._trackScales ? this._trackScales.sample(applySec, this.transport.cps, songPos) : null;
-          const name = typeof named === 'string' && named.trim() ? named : patterned != null ? String(patterned) : this._trackScale;
+          // Degrees pick some of the scale (see degreesOfScale); with no scale anywhere, of the
+          // chromatic one the device is on by itself.
+          const degrees = this._degreesEntry(slot);
+          if (degrees) handled.add(`${slot}:${degrees.name}`);
+          const name = typeof named === 'string' && named.trim() ? named : patterned != null ? String(patterned) : this._trackScale ?? (degrees ? 'chromatic' : null);
           if (!name) continue;
-          list = scaleList(name, this.label ?? this.trackId);
+          const found = scaleTextList(name);
+          list = found?.list ?? scaleList(name, this.label ?? this.trackId);
           if (!list) continue;
-          label = String(name).trim().replace(/:/g, ' ');
+          // As written: a scale's name with its colons as spaces, a chord or notes untouched.
+          label = found?.kind === 'scale' ? String(name).trim().replace(/:/g, ' ') : String(name).trim();
+          let picked = null;
+          if (degrees) {
+            // One cycle of the pattern, as a list control is read: the degrees that cycle holds,
+            // due at its start.
+            const cycle = Math.floor(songPos);
+            at = this.transport.secAt(this.transport.cycleAt(applySec) - (songPos - cycle));
+            picked = cycleValues(degrees.sig, cycle, at, this.transport.cps);
+          }
+          const full = list;
+          if (picked) list = degreesOfScale(full, picked);
+          // What a window showing this slot reads (see scaleInEffect).
+          this._scalesInEffect.set(slot, { list: full, label, degrees: picked && list !== full ? degreesPicked(full, picked) : null });
         }
         if (!list) continue;
         const key = `${slot}:${w.id}`;
@@ -2925,6 +3036,28 @@ export class Scheduler {
       }
     }
     return handled;
+  }
+
+  /**
+   * The pattern's `.param("Degrees", ...)` on `slot`, or null. Degrees is the scheduler's own word,
+   * not a control of the device's: it picks which degrees of the scale a device tuned to one is
+   * sent (see _pollListParams), and is never sent to the engine itself.
+   */
+  _degreesEntry(slot) {
+    const signals = this.pattern?.paramSignals;
+    if (!signals) return null;
+    return Object.values(signals).find((e) => e.slot === slot && isDegreesName(e.name)) ?? null;
+  }
+
+  /**
+   * The scale a device in `slot` was last sent, for a window to draw: `{ list, label, degrees }` -
+   * the whole scale [root, period, interval...] whatever Degrees picks of it, the label its
+   * control shows, and the degrees picked (0-based, each once, in order), or null for all of them.
+   * Null when no scale has been worked out for the slot.
+   */
+  scaleInEffect(slot) {
+    const held = this._scalesInEffect.get(Number(slot));
+    return held ? { list: [...held.list], label: held.label, degrees: held.degrees ? [...held.degrees] : null } : null;
   }
 
   /**

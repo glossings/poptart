@@ -1464,3 +1464,27 @@ for (const [label, value] of [['plain', 'knob(0.2).record({ cycles: 1, take: "pt
     shutdown(rig);
   });
 }
+
+test('a device window is told the scale its device is on, and the degrees picked of it', async () => {
+  const rig = makeHost();
+  const code = 'lead: n("0").scale("C minor").synth("Wavetable").fx("Resonator").param("Scale", "Cm9").param("Degrees", "<[0 2] [1 3]>")';
+  await rig.host.call('POST', '/api/evaluate', { code, start: true });
+  const tid = rig.evaluator.trackIds.get('lead');
+  const tick = (sec) => { rig.ctx.advance(sec); for (const s of rig.evaluator.schedulers.values()) s._tick(); };
+  tick(0.05);
+  const first = await rig.host.call('POST', '/api/deviceScale', { trackId: 'lead', slot: 1 });
+  assert.deepEqual(first, { list: [60, 12, 0, 2, 3, 7, 10], label: 'Cm9', degrees: [0, 2] });
+  // What the device itself was handed: the degrees picked, under the chord's name.
+  const held = rig.engine.tracks.get(tid).slots.get(1).lists.scale;
+  assert.ok(held.byRef.has('60,12,0,3'), `the device got the picked list: ${[...held.byRef.keys()]}`);
+  // A cycle later (two seconds at the rig's tempo), the next degrees.
+  for (let i = 0; i < 45; i++) tick(0.05);
+  const second = await rig.host.call('POST', '/api/deviceScale', { trackId: 'lead', slot: 1 });
+  assert.deepEqual(second.degrees, [1, 3]);
+  assert.ok(held.byRef.has('60,12,2,7'));
+  // Degrees is the scheduler's word, not the device's: the engine never heard of it.
+  assert.ok(![...rig.engine.warned].some((k) => /degrees/i.test(k)), `warned: ${[...rig.engine.warned]}`);
+  // A slot with nothing tuned there answers with nothing.
+  assert.deepEqual(await rig.host.call('POST', '/api/deviceScale', { trackId: 'lead', slot: 0 }), { list: null, label: null, degrees: null });
+  shutdown(rig);
+});

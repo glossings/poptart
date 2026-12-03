@@ -289,7 +289,7 @@ const API_DOCS = {
   param: {
     kind: 'method',
     sig: 'param(device?, name, value)',
-    desc: 'Sets a parameter by name, on the last plugin in the chain or the named device.',
+    desc: 'Sets a parameter by name, on the last plugin in the chain or the named device. A device tuned to a scale (the Resonator) takes a scale, a chord ("Cm9") or notes ("c eb g bb") as its Scale, and "Degrees" picks some of that scale, counted from 0 ("0 2 4").',
     eg: '.param("Filter 1 Freq", sine(0.2).range(300, 6000))',
   },
   preset: {

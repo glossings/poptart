@@ -1020,6 +1020,15 @@ export function createHost({
       return { values, figures: figures.filter((f) => (seen.has(f.id) ? false : seen.add(f.id))) };
     },
 
+    // The scale a device tuned to one is on, for its window's degree cells - the desktop's route of
+    // the same name, answer for answer.
+    'POST /api/deviceScale': async (body) => {
+      const label = String(body?.trackId ?? '');
+      const slot = Number(body?.slot ?? 0);
+      const scale = evaluator.schedulers?.get(label)?.scaleInEffect?.(slot) ?? null;
+      return scale ?? { list: null, label: null, degrees: null };
+    },
+
     // A knob moved in that panel. The gesture sends a 0..1 position and this turns it into a
     // real value on the parameter's own curve, because the units and the curve belong to the
     // descriptor and the panel should not have to carry a second copy of them. What comes back

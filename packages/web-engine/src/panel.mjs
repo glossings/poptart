@@ -113,6 +113,9 @@ export function buildPanel(descriptor, values = {}, modulated = new Map(), opts 
         options: p.options ? optionsWithExtras(p, loaded) : null,
         optionGroups: p.optionGroups,
         takes: p.takes,
+        // The section the control belongs to, which the window draws a control a figure took over
+        // in as well, where it is more than a name on the picture (a scale's picker).
+        group: p.group ?? null,
         // What a file loaded here becomes, and how many of the options are the device's OWN -
         // the ones past that are files somebody loaded, and the picker tells the two apart.
         sampleAs: p.sampleAs,
