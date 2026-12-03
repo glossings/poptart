@@ -344,11 +344,12 @@ acid: acid("0 0.5! . 0.29~ 0.71 0' 0.14 0.29").scale("A minor").add(12).synth("W
         <h2 id="seq">Step sequencer</h2>
         <p>
           <code>seq()</code> is a row of 16 steps, and <code>seq(8)</code> one of that many; the count
-          stays what it was made with. A step is off, or a hit with a height and a length in steps. The
-          heights are notes as <code>acid()</code>'s are: degrees of the song's scale from the root in
-          octave 1 to two octaves above it. A hit never moves the steps after it: a long one rings over
-          them, whatever they hold. Two <code>|</code> mark the loop, as in <code>acid()</code>: only its
-          steps play, each still a step of the whole row.
+          stays what it was made with. A step is off, or a hit with a height and a length in steps. It
+          plays one note at a time: a hit takes up its length - held, or struck on each step - and
+          everything after it comes that much later, so a pass is the rests plus each hit's length.
+          <code>seq("0 . 0:4 . 0 0 0 0:3 . . . 0:3 . . . .")</code> is 16 steps that play as 23,
+          drifting across the cycle, each step still 1/16 of it. Two <code>|</code> mark the loop, as in
+          <code>acid()</code>: only its steps play.
         </p>
         <table>
           <tr><th>step</th><th></th></tr>
@@ -374,23 +375,36 @@ seq: seq("0 . 0.5:2 . | 0.29*2 . 0.71 . | 0.14 . . 0.43:3 . . . .").synth("Analo
         </p>
         <p>
           Hold <strong>tap</strong> while it plays: each press writes a hit on the step it lands on,
-          as long as it was held, and only ever in the loop. The first press after the button has been
-          still for a whole pass of the loop clears the loop's hits, so each take replaces the last.
-          A step takes back the height it had before; a new one takes the height of the hit before it.
+          as long as it was held, and only ever in the loop, over whatever that step held; every other
+          step stays as it is. A hit keeps the height its step had; a new one takes the height of the
+          hit before it. A press while a held note sounds is on the step after it. While it plays, a
+          mark on the <strong>loop</strong> ruler shows the step playing, as it does on
+          <code>acid()</code> and <code>kit()</code>.
         </p>
         <p>
-          <code>.scale()</code> is its note bank: a scale name, a chord name or the notes written out.
-          The picker under the head writes it after the call: a root and a mode, or <strong>song</strong>
-          to take it out and play in the song's key. A cell for each degree of the scale takes that
-          note out, and what is left is written as notes from the root up
-          (<code>.scale("a1 c2 e2")</code>); a root picked moves them, or a chord, with it.
-          <strong>octaves</strong> is how far the heights reach, root to top, written
-          <code>{ octaves: 3 }</code> (two when left out). <strong>mono</strong> writes
-          <code>{ mono: true }</code>: each hit cuts off the one still ringing, where by itself a long
-          hit rings on under the hits after it.
+          The heights are notes: a height of 0 plays <strong>root</strong>, and 1 plays
+          <strong>span</strong> steps of the scale above it, the heights between rounded to the nearest
+          step; a span of 0 plays every hit at the root (<code>{ root: 60, span: 0 }</code> plays a sample
+          at its own pitch). The scale is the song's (C minor when there is no <code>setscale</code>), or the one a
+          <code>.scale()</code> after the call names: a scale name, a chord name or the notes written
+          out, a step being each note of it - a semitone of <code>"chromatic"</code>, one of seven an
+          octave of a mode, a tuning's own step. A root not in the scale is the scale's next note up; a
+          scale name's own root only says which notes it has. Drag <strong>root</strong>, a MIDI note
+          shown with its name (<code>root C2 · 48</code>), or double-click it to type one,
+          <code>c2</code> or <code>48</code>; drag <strong>span</strong>. They are written
+          <code>{ root: 48, span: 12 }</code>, and left out at 60 (C3) and two octaves of the scale. Either
+          can be a pattern or a signal - <code>{ root: "&lt;36 41&gt;" }</code>, a <code>knob()</code> -
+          read as each note begins; its slider then shows what it reads and is the code's to move.
+        </p>
+        <p>
+          <strong>mono</strong> is lit while it plays one note at a time. Switched off it writes
+          <code>{ mono: false }</code>: the row on its grid, every hit on its step and a long one ringing
+          on under the hits after it.
         </p>
         <pre data-run><code>setbpm(120)
-seq: seq("0 0.25 0.5 0.75 1 0.75 0.5 0.25").scale("c eb g bb").synth("Analog")</code></pre>
+chromatic: seq("0 0.25 0.5 0.75 1 0.75 0.5 0.25", { root: 48, span: 12 }).scale("chromatic").synth("Analog")</code></pre>
+        <pre data-run><code>setbpm(120)
+minor: seq("0 0.25 0.5 0.75 1 0.75 0.5 0.25").scale("a minor").synth("Analog")</code></pre>
         <h2 id="switcher">Switching patterns</h2>
         <p>
           <code>switcher()</code> holds several patterns, and plays one of them: the one its

@@ -216,10 +216,12 @@ function presetRig(code, { library = {} } = {}) {
     findDef: (src, id, sc) => defsInBuffer(src).find((d) => d.id === id && d.scope === sc) ?? null,
     defsEdit: (src, ids, body) => [src.length, src.length, `\n_preset(${JSON.stringify(ids[0])}, ${body(ids[0])})`],
     librarySource: async (id) => (library[id] ? { scope: 'Kit', body: library[id] } : null),
+    inLibrary: (id) => Object.hasOwn(library, id),
   };
   const fns = ['kitCallFor', 'kitPresetState', 'kitPresetOf', 'kitPresetNow', 'writeKitSounds', 'restoreKitDefaults', 'loadKitPreset',
-    'saveKitPreset', 'applyBufferEdits', 'presetDefParts', 'splitFirstArg', 'idLiteralValue'];
-  const lib = new Function('inlineWidgetsMod', 'labelsMod', 'deckTrackParts', 'blockForTrack', 'presetDefs', 'refoldAll', 'evalEditor', 'logLine', `
+    'saveKitPreset', 'applyBufferEdits', 'presetDefParts', 'splitFirstArg', 'idLiteralValue', 'kitBuiltIn', 'kitPresetRows', 'presetStepId',
+    'duplicateKitBuiltIn', 'freshDefId'];
+  const lib = new Function('inlineWidgetsMod', 'labelsMod', 'deckTrackParts', 'blockForTrack', 'presetDefs', 'refoldAll', 'evalEditor', 'logLine', 'preferredDefId', `
     const KIT_PRESET_SCOPE = 'Kit';
     const kitPresetLoaded = new Map();
     ${fns.map(grab).join('\n\n')}
@@ -233,6 +235,7 @@ function presetRig(code, { library = {} } = {}) {
     () => {},
     () => evals.push(text),
     (line) => said.push(line),
+    (label, base) => (/^[A-Za-z_][\w]*$/.test(label ?? '') ? label : base),
   );
   return { lib, text: () => text, set: (t) => { text = t; }, evals, said, undo };
 }
@@ -285,6 +288,72 @@ test('a library kit preset loads from its source, and is shown as the one on whi
   assert.equal(r.text(), 'drums: kit({ boom: "x . x", rim: ". x" }, { decay: 0.5 })');
   assert.equal(r.lib.kitPresetNow('drums'), 'lib1');
   assert.equal(await r.lib.loadKitPreset('drums', 'missing'), false);
+});
+
+// The built-in kits: pattern-core's KIT_PRESETS, listed after the kept presets and loaded by the same rule.
+const EIGHT = `drums: kit(${calls.kitRowsText(['boom', 'rim', 'tick', 'tom', 'conga', 'bongo', 'block', 'ping'], ['x . . .', '. . x .', '. x . x', 'x', '', '. x', 'x . x', '. . . x'])})`;
+const BUILT_IN = Object.keys(calls.KIT_PRESETS);
+
+test('the built-in kits are listed after the kept presets, marked built in, unless a kept one has the name', () => {
+  assert.ok(BUILT_IN.length >= 16 && BUILT_IN.length <= 24, `${BUILT_IN.length} built-in kits`);
+  const r = presetRig(EIGHT);
+  const kept = [{ id: 'mine', scope: 'Kit', note: '', own: true }, { id: BUILT_IN[1], scope: 'Kit', note: 'library', own: false }];
+  const rows = r.lib.kitPresetRows(kept, 'Kit');
+  assert.deepEqual(rows.slice(0, 2), kept);
+  assert.deepEqual(rows.slice(2).map((x) => x.id), BUILT_IN.filter((id) => id !== BUILT_IN[1]));
+  for (const row of rows.slice(2)) assert.deepEqual({ ...row, id: null }, { id: null, scope: 'Kit', note: 'built-in', own: false });
+});
+
+test('a built-in kit loads over the cells: each row its sound and settings, the kit-wide options written', async () => {
+  // The kit's own pitch is taken out where the preset has none; the options it has are written.
+  const r = presetRig(`${EIGHT.slice(0, -1)}, { pitch: 3, width: 300 })`);
+  const id = BUILT_IN.find((k) => Object.keys(calls.KIT_PRESETS[k].options).length && !('pitch' in calls.KIT_PRESETS[k].options));
+  const kit = calls.KIT_PRESETS[id];
+  assert.ok(await r.lib.loadKitPreset('drums', id));
+  const cells = ['x . . .', '. . x .', '. x . x', 'x', '', '. x', 'x . x', '. . . x'];
+  const rows = kit.sounds.map((s, i) => `  ${s.name}: ["${cells[i]}", { ${Object.entries(s.settings).map(([k, v]) => `${k}: ${v}`).join(', ')} }]`);
+  const opts = ['width: 300', ...calls.KIT_SOUND_OPTIONS.filter((k) => k in kit.options).map((k) => `${k}: ${kit.options[k]}`)];
+  assert.equal(r.text(), `drums: kit({\n${rows.join(',\n')}\n}, { ${opts.join(', ')} })`);
+  assert.deepEqual(r.undo, ['kitsounds'], 'one undo step');
+  assert.equal(r.evals.length, 1, 'and heard');
+  assert.equal(r.lib.kitPresetNow('drums'), id);
+  // Shown as the one on from the code alone, as after a reload.
+  const again = presetRig(r.text());
+  assert.equal(again.lib.kitPresetNow('drums'), id);
+});
+
+test('› steps through the built-in kits in order and round; ‹ goes back; "(none)" restores the defaults', async () => {
+  const r = presetRig(EIGHT);
+  const list = () => [{ id: '(none)', none: true }, ...r.lib.kitPresetRows([], 'Kit')];
+  assert.equal(r.lib.kitPresetNow('drums'), null);
+  const seen = [];
+  for (let i = 0; i <= BUILT_IN.length; i++) {
+    const to = r.lib.presetStepId(list(), r.lib.kitPresetNow('drums'), 1);
+    assert.ok(await r.lib.loadKitPreset('drums', to));
+    seen.push(r.lib.kitPresetNow('drums'));
+  }
+  assert.deepEqual(seen, [...BUILT_IN, BUILT_IN[0]], 'from none to the first, through every one, and round');
+  assert.equal(r.lib.presetStepId(list(), r.lib.kitPresetNow('drums'), -1), BUILT_IN.at(-1));
+  assert.equal(r.lib.presetStepId(list(), null, -1), BUILT_IN.at(-1));
+  assert.ok(r.lib.restoreKitDefaults('drums'));
+  assert.equal(r.text(), `drums: kit({\n${calls.KIT_PRESETS[BUILT_IN[0]].sounds.map((s, i) => `  ${s.name}: "${['x . . .', '. . x .', '. x . x', 'x', '', '. x', 'x . x', '. . . x'][i]}"`).join(',\n')}\n})`);
+  assert.equal(r.lib.kitPresetNow('drums'), null);
+});
+
+test('a kept preset of a built-in kit\'s name wins over it, and a built-in duplicates into the buffer', async () => {
+  const id = BUILT_IN[0];
+  const src = presetRig('drums: kit({ boom: "x", rim: ". x" }, { decay: 0.5 })');
+  src.lib.saveKitPreset('drums', id);
+  const body = src.text().match(/_preset\("[a-z]+", ("Kit", "[^"]*")\)/)[1];
+  const r = presetRig('drums: kit({ thud: "x . x", snap: ". x" })', { library: { [id]: body } });
+  assert.ok(await r.lib.loadKitPreset('drums', id));
+  assert.equal(r.text(), 'drums: kit({ boom: "x . x", rim: ". x" }, { decay: 0.5 })', 'the library\'s, not the built-in');
+
+  const d = presetRig(EIGHT);
+  assert.ok(d.lib.duplicateKitBuiltIn('drums', id));
+  assert.match(d.text(), new RegExp(`\\n_preset\\("${id}2", "Kit", "[A-Za-z0-9+/=]+"\\)$`));
+  assert.ok(await d.lib.loadKitPreset('drums', `${id}2`));
+  assert.equal(d.lib.kitPresetNow('drums'), `${id}2`, 'the buffer\'s copy is the one shown');
 });
 
 test('the kit-wide Decay knob reaches 0.01 at the bottom, 4 at the top, and 1x in the middle', () => {

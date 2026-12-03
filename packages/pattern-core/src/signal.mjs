@@ -7,6 +7,7 @@
 // it is modeled as exactly that - plain data + closures, with no event object system and no
 // separate continuous and discrete models to reconcile.
 
+import { seqReach } from './seq.mjs';
 import { probeSafe } from './row-probe.mjs';
 import { warningWhere } from './eval-errors.mjs';
 import { parseMini, getStepsForCycle, warpSteps, stepLocs, joinLocs, withLocs, DIVISION_LABEL, euclidHits, miniStepCount } from './mini.mjs';
@@ -167,8 +168,6 @@ function assertPluginName(builder, pluginId) {
   }
 }
 
-/** How many octaves of its scale an acid() line's heights reach over, root to top. */
-export const ACID_OCTAVES = 2;
 
 export class Sig {
   /**
@@ -365,8 +364,9 @@ export class Sig {
     // were picked by. Metadata like the rest, so it rides through time transforms; .range(), .scale()
     // and a control read the heights back (see Sig#_acidHeights).
     this.acidLine = opts.acidLine ?? false;
-    // ...and how many octaves of its scale its heights reach over, 0 to 1 (see acidLine).
-    this.acidOctaves = opts.acidOctaves ?? ACID_OCTAVES;
+    // ...and, for a seq() row, the note its heights start from and how many steps of the scale they
+    // reach over (see seqLine): `{ root, span }`, null for an acid() line.
+    this.seqPick = opts.seqPick ?? null;
   }
 
   _clone(overrides) {
@@ -438,7 +438,7 @@ export class Sig {
       groupOps: this.groupOps,
       stepCount: this.stepCount,
       acidLine: this.acidLine,
-      acidOctaves: this.acidOctaves,
+      seqPick: this.seqPick,
     };
   }
 
@@ -566,7 +566,9 @@ export class Sig {
     if (names) scaleName = firstScaleName(names) ?? DEFAULT_SCALE;
     else parseScaleName(scaleName);
     // An acid() line picks its notes again, from this scale's degrees (see acidLine).
-    if (!names && this.acidLine) return acidLine(this._acidHeights(), acidScale(scaleName), this.acidOctaves);
+    if (!names && this.acidLine) {
+      return this.seqPick ? seqLine(this._acidHeights(), scaleName, this.seqPick) : acidLine(this._acidHeights(), acidScale(scaleName));
+    }
     keys = literalWord(keys); // a "nearest" literal arrives wrapped by the editor's mini() transpile
     if (keys !== 'steps' && keys !== 'nearest') {
       warnUser(`[signal] .scale(${JSON.stringify(scaleName)}, ${JSON.stringify(keys)}) - live keys in a tuning are "steps" or "nearest". Using "steps".`);
@@ -7690,26 +7692,62 @@ export const acidSongScale = () => scaleAtOctave(globalScale() ?? 'c minor', ACI
 
 /**
  * An acid() line as notes: each bar's height, 0 to 1, picks a degree of `scaleName` from its root
- * (0) to `octaves` octaves above it (1) - two unless said (seq()'s `{ octaves }`) - rounded to the
- * nearest. The steps keep the height they were picked
+ * (0) to two octaves above it (1), rounded to the nearest. The steps keep the height they were picked
  * by (acidHeight) beside the note (acidNote), so .range(), .scale() and a control can read the
  * heights back (see Sig#_acidHeights).
  */
-export function acidLine(heights, scaleName, octaves = ACID_OCTAVES) {
-  const top = octaves * scaleSize(scaleName);
+export function acidLine(heights, scaleName) {
+  const top = 2 * scaleSize(scaleName);
   const noteOf = (h) => degreeToMidi(Math.round(Math.min(1, Math.max(0, Number(h) || 0)) * top), scaleName);
+  return heightsAsNotes(heights, scaleName, noteOf);
+}
+
+/**
+ * A seq() row as notes: each height, 0 to 1, picks a step of `scaleName` from the row's root (0,
+ * see seqReach) to `span` steps above it (1), rounded to the nearest. `pick` is `{ root, span }`,
+ * each a number, null for its default, or a pattern or signal read at each note's onset. As
+ * acidLine's, the steps keep their heights beside their notes, and .scale() picks again - from the
+ * same root and span.
+ */
+export function seqLine(heights, scaleName, pick = {}) {
+  const at = (v, pos) => {
+    if (!(v instanceof Sig)) return v ?? null;
+    const got = readEvent(v, pos).value;
+    // A note's name in a pattern of roots ("<c2 f2>") is its MIDI note.
+    const n = typeof got === 'string' && !Number.isFinite(Number(got)) ? noteToMidi(got) : Number(got);
+    return Number.isFinite(n) ? n : null;
+  };
+  const reaches = new Map();
+  const reachAt = (pos) => {
+    const root = at(pick.root, pos);
+    const span = at(pick.span, pos);
+    const key = `${root}|${span}`;
+    if (!reaches.has(key)) reaches.set(key, seqReach(scaleName, { root: root == null ? null : Math.min(127, Math.max(0, Math.round(root))), span }));
+    return reaches.get(key);
+  };
+  const noteOf = (h, pos) => {
+    const { degree, span } = reachAt(pos);
+    return degreeToMidi(degree + Math.round(Math.min(1, Math.max(0, Number(h) || 0)) * span), scaleName);
+  };
+  return heightsAsNotes(heights, scaleName, noteOf, { seqPick: { root: pick.root ?? null, span: pick.span ?? null } });
+}
+
+// A row of heights played as the notes `noteOf(height, pos)` picks, `pos` the cycle position the
+// note begins at, each step keeping its height (acidHeight) beside its note (acidNote): acid() and
+// seq() lines both.
+function heightsAsNotes(heights, scaleName, noteOf, meta = {}) {
   const base = heights.stepsForCycle;
   const stepsForCycle = base
     ? (cycle) => base(cycle).map((s) => {
       if (s.value == null) return s;
-      const note = noteOf(s.value);
+      const note = noteOf(s.value, cycle + s.start);
       return { ...s, value: note, acidHeight: s.value, acidNote: note };
     })
     : null;
   const out = new Sig((t, cps, pos) => {
     const h = heights.sample(t, cps, pos);
-    return h == null ? null : noteOf(h);
-  }, { ...heights._meta(), stepsForCycle, pitchKind: 'note', scaleName, scaleNames: null, acidLine: true, acidOctaves: octaves });
+    return h == null ? null : noteOf(h, pos ?? t * cps);
+  }, { ...heights._meta(), stepsForCycle, pitchKind: 'note', scaleName, scaleNames: null, acidLine: true, ...meta });
   out.acidHeights = heights;
   // Read through, since a live row's loop can change whether it is (see widgets.mjs's acid).
   Object.defineProperty(out, 'sameEveryCycle', { get: () => !!heights.sameEveryCycle });

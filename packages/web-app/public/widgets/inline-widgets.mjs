@@ -35,7 +35,7 @@
 import * as M from './widget-math.mjs';
 import { editOutsideHistory } from './history-rebase.mjs';
 import { openTypeField } from './type-field.mjs';
-import { createScalePicker, scaleOfText, modeOfLabel, toggledDegrees, SCALE_ROOTS, SCALE_PATTERNED } from './scale-picker.mjs';
+import { SCALE_PATTERNED } from './scale-picker.mjs';
 
 const INLINE_KINDS = new Set(['slider', 'knob', 'toggle', 'button', 'meter']);
 const HARDWARE = new Set(['slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'matrix', 'sliders', 'switcher']); // what a MIDI controller moves
@@ -940,20 +940,52 @@ export function createInlineWidgets({
   function loopRuler(ruler, read, write, loopOf = calls.acidLoop, setLoop = calls.setAcidLoop) {
     const bar = el('span', 'iw-acid-loopbar');
     ruler.append(bar);
+    // While the deck plays, a mark over the step playing now, hits or not (see `play`).
+    const head = el('span', 'iw-acid-playhead');
+    head.hidden = true;
     const EDGE_PX = 6;
-    const lr = { bar, els: [], at: null };
+    const lr = { bar, els: [], at: null, now: null };
+    // The playhead over step `lr.now`, or hidden: moved, never sized by the row, so nothing reflows.
+    const placeHead = () => {
+      const c = lr.now == null ? null : lr.els[lr.now];
+      if (c && head.parentNode !== ruler) ruler.append(head);
+      head.hidden = !c;
+      if (!c) return;
+      const left = `${c.offsetLeft}px`;
+      const width = `${c.offsetWidth}px`;
+      if (head.style.left !== left) head.style.left = left;
+      if (head.style.width !== width) head.style.width = width;
+    };
+    // The step playing at cycle position `pos` while `running` - or, given `stepAt`, the one it says
+    // (seq()'s mono row, pushed) - marked on the ruler. A step is 1/(the row's steps) of a cycle and
+    // the loop's steps play over and over from cycle 0, as acid(), kit() and seq() play them.
+    lr.play = (pos, running, stepAt = null) => {
+      let step = null;
+      if (running && lr.els.length) {
+        if (stepAt) step = stepAt(pos);
+        else {
+          const { from, to } = loopOf(read());
+          const span = Math.max(1, to - from);
+          const g = Math.floor(pos * lr.els.length + 1e-9);
+          step = from + (((g % span) + span) % span);
+        }
+      }
+      lr.now = step;
+      placeHead();
+    };
     // The loop's bar, from its first step's left edge to its last step's right; none when the
     // whole row loops. Placed again every frame it is drawn, since it is measured from the steps
     // and they have no place until the widget is on the page.
     lr.place = () => {
       bar.hidden = !lr.at;
-      if (!lr.at) return;
+      if (!lr.at) return placeHead();
       const first = lr.els[lr.at.from];
       const last = lr.els[lr.at.to - 1];
       const left = `${first.offsetLeft}px`;
       const width = `${last.offsetLeft + last.offsetWidth - first.offsetLeft}px`;
       if (bar.style.left !== left) bar.style.left = left;
       if (bar.style.width !== width) bar.style.width = width;
+      placeHead();
     };
     lr.show = (text) => {
       const loop = loopOf(text);
@@ -1028,10 +1060,12 @@ export function createInlineWidgets({
   // A slider in the head of acid() or seq(): the value where the hand is across the box, from a
   // press anywhere in it and on through a drag. `spec` is `{ key, min, max, step }`, read at each
   // press; `hold()` is what a press keeps for its drag, and `set(v, held, raw)` what a value does
-  // (`raw` the value where the hand is, before it is rounded to a step). The
+  // (`raw` the value where the hand is, before it is rounded to a step), and `done(moved)` the
+  // let-go. With `jump` false a press sets nothing until the hand moves, so a click or a
+  // double-click (to type a value) leaves the value as it was; while `locked()` it takes no hand. The
   // drag is measured against the box as it was pressed: the box can change size under the hand
   // (more steps, a wider widget). `show(v)` draws a value.
-  function headSlider(head, spec, { hold, set }) {
+  function headSlider(head, spec, { hold, set, done = null, jump = true, locked = null }) {
     const box = el('span', 'pr-box-slider iw-acid-box');
     const fill = el('span', 'pr-box-fill');
     const val = el('span', 'pr-box-val');
@@ -1046,24 +1080,33 @@ export function createInlineWidgets({
     };
     onDrag(box, {
       down: (e) => {
-        held = { rect: box.getBoundingClientRect(), data: hold() };
+        if (locked?.()) return false;
+        held = { rect: box.getBoundingClientRect(), data: hold(), x: e.clientX, moved: jump };
         box.classList.add('dragging');
-        setAt(e);
+        if (jump) setAt(e);
         return true;
       },
-      move: (e) => { if (held) setAt(e); },
+      move: (e) => {
+        if (!held) return;
+        if (!held.moved && Math.abs(e.clientX - held.x) < 3) return;
+        held.moved = true;
+        setAt(e);
+      },
       up: () => {
+        const moved = !!held?.moved;
         held = null;
         box.classList.remove('dragging');
+        done?.(moved);
       },
     });
     return {
       box,
-      show(v, width = String(spec.max).length) {
+      // `text`, when given, is what the value reads as (written as wide whatever the value).
+      show(v, width = String(spec.max).length, text = null) {
         const span = spec.max - spec.min;
-        fill.style.width = `${span > 0 ? ((v - spec.min) / span) * 100 : 0}%`;
+        fill.style.width = `${span > 0 ? ((Math.min(spec.max, v) - spec.min) / span) * 100 : 0}%`;
         // Fixed width, so the box holds still while it is dragged.
-        val.textContent = `${spec.key} ${spec.step ? String(v).padStart(width, ' ') : v.toFixed(2)}`;
+        val.textContent = `${spec.key} ${text ?? (spec.step ? String(v).padStart(width, ' ') : v.toFixed(2))}`;
       },
     };
   }
@@ -1993,6 +2036,7 @@ export function createInlineWidgets({
       const tick = w.tick;
       w.tick = (pos, running) => {
         lr.place();
+        lr.play(pos, running && keyOf(w) != null);
         tick(pos, running);
       };
       const render = w.render;
@@ -2287,6 +2331,7 @@ export function createInlineWidgets({
       w.tick = (pos, running) => {
         adoptRow(w);
         lr.place();
+        lr.play(pos, running && keyOf(w) != null);
         const spans = running ? litWithin(w) : [];
         if (!spans.length) return lightCells(w, noteEls, []);
         const s = state();
@@ -2298,8 +2343,9 @@ export function createInlineWidgets({
 
     // A seq() row (see pattern-core's seq.mjs): the loop ruler, a bar per step for its height, and a
     // row each for its length and for whether it is struck again on every step of it - under a head
-    // of the tap button and the euclid's pulses and turn. The euclid's values are the widget's own,
-    // not the code's: turning one writes the rhythm of the loop.
+    // of the tap button and the euclid's pulses and turn, and a line of its root, span and mono. The
+    // euclid's values are the widget's own, not the code's: turning one writes the rhythm of the
+    // loop. The root, span and mono are the call's options.
     seq(w) {
       const root = el('span', 'iw-acid iw-seq');
       const head = el('span', 'iw-acid-head');
@@ -2313,13 +2359,13 @@ export function createInlineWidgets({
       tap.textContent = 'tap';
       tap.title = 'a hit where it lands, as long as it is held';
       head.append(tap);
-      // Under it, the scale it picks its notes from, how many octaves of it the heights reach over,
-      // and whether it plays one note at a time; under those, the scale's degrees.
+      // Under it, the note the heights start from, how many steps of the scale they reach over, and
+      // whether it plays one note at a time.
       const keyHead = el('span', 'iw-acid-head iw-seq-key');
       const mono = el('button', 'small iw-acid-roll iw-seq-mono');
       mono.type = 'button';
       mono.textContent = 'mono';
-      mono.title = 'one note at a time: each cuts off the last';
+      mono.title = 'one note at a time, each hit pushing the steps after it later; off, the grid holds and long hits ring on';
       for (const [rowEl, name] of [[ruler, 'loop'], [notes, 'step'], [lengths, 'length'], [repeats, 'repeat']]) {
         const line = el('span', 'iw-acid-line');
         const label = el('span', 'iw-acid-label');
@@ -2400,139 +2446,161 @@ export function createInlineWidgets({
           write(next);
         },
       });
-      // The scale: a `.scale("...")` straight after the call, read back from the code and written
-      // there by the picker (see widgets/scale-picker.mjs) - added when there is none, taken out by
-      // "song", which leaves the song's key in force. Degrees left out are written as the notes left
-      // in, from the root up (see notes.mjs's scaleNotesText). A scale the code writes some other way
-      // is shown and not rewritten. These and the options below change what an evaluation reads,
-      // so each write is evaluated.
-      const SONG = 'song';
-      // The call's text reaches on past its close here, so the `.scale(...)` after it is in it (a call
-      // folded whole is read only as far as its close, see locate).
-      const scaleCall = () => {
-        const at = locate(w);
-        if (!at || at.parsed.close < 0) return null;
-        const from = cm.posFromIndex(at.base);
-        const last = Math.min(cm.lineCount() - 1, cm.posFromIndex(at.base + at.parsed.close).line + 20);
-        const text = cm.getRange(from, { line: last, ch: (cm.getLine(last) ?? '').length });
-        const call = { ...at, text };
-        return { at: call, trailing: calls.trailingScale(text, at.parsed.close) };
-      };
-      const codeScale = () => {
-        const c = scaleCall();
-        if (!c?.trailing) return { kind: 'none' };
-        const arg = c.trailing.arg?.text ?? '';
-        const lit = M.stringContent(arg);
-        const text = lit && lit.from === 1 && lit.to === arg.length - 1 ? arg.slice(lit.from, lit.to) : null;
-        if (text == null || SCALE_PATTERNED.test(text)) return { kind: 'driven', text: arg };
-        return scaleOfText(text, calls);
-      };
-      // The scale the row plays in: the call's, else the song's, else C minor (see signal.mjs's
-      // acidSongScale), as `{ list, label, degrees }` - its root in the register it plays in.
-      const inForce = (scale = codeScale()) => {
-        const label = scale.kind === 'mode' || scale.kind === 'text' ? scale.text : songScale?.() ?? 'c minor';
-        try {
-          const placed = calls.scaleParts(label).octave == null ? calls.scaleAtOctave(label, calls.SEQ_ROOT_OCTAVE) : label;
-          const { rootMidi, period, intervals } = calls.parseScaleName(placed);
-          return { list: [rootMidi, period, ...intervals], label, degrees: null };
-        } catch {
-          return null;
-        }
-      };
-      const writeCode = (edit, at) => {
-        if (!edit) return;
-        cm.operation(() => replaceIdx(at.base + edit.from, at.base + edit.to, edit.text));
-        w.dirty = true;
-        evaluate?.();
-      };
-      const writeScale = (text) => {
-        const c = scaleCall();
-        if (c) writeCode(calls.trailingScaleEdit(c.at.text, c.at.parsed.close, text), c.at);
-      };
-      const picker = createScalePicker({
-        doc,
-        notes: calls,
-        none: SONG,
-        onMode: (value, scale) => {
-          if (value === SONG) writeScale(null);
-          else writeScale(`${SCALE_ROOTS[Number(picker.rootSel.value)]}${scale.kind === 'mode' && scale.octave != null ? scale.octave : ''} ${value}`);
-        },
-        // A root picked: the same mode on it, a chord or notes moved with it, or - with no scale of
-        // the call's own - the song's mode on it.
-        onRoot: (pc, scale) => {
-          if (scale.kind === 'mode') writeScale(`${SCALE_ROOTS[pc]}${scale.octave ?? ''} ${scale.mode}`);
-          else if (scale.kind === 'text') writeScale(calls.transposePitchSet(scale.text, pc, calls.SEQ_ROOT_OCTAVE) ?? `${SCALE_ROOTS[pc]} ${modeOfLabel(scale.text, calls)}`);
-          else writeScale(`${SCALE_ROOTS[pc]} ${modeOfLabel(songScale?.() ?? 'c minor', calls)}`);
-        },
-      });
-      // A degree's cell, taken on the press as every control in the code is (see onDrag): the
-      // editor keeps a click inside a fold for itself.
-      const toggleDegree = (i) => {
-        const now = inForce(codeScale());
-        const on = toggledDegrees(now, i);
-        if (on) writeScale(calls.scaleNotesText(now.label, on, calls.SEQ_ROOT_OCTAVE));
-      };
-      onDrag(picker.row, {
-        down: (e) => {
-          const b = e.target?.closest?.('.scale-degree');
-          const i = b ? [...picker.row.children].indexOf(b) : -1;
-          if (i < 0 || b.disabled) return false;
-          toggleDegree(i);
-          return false;
-        },
-      });
-      // How many octaves of the scale the heights reach over: `{ octaves }`, left out at 2.
+      // The options the head writes: `{ root }`, `{ span }` and `{ mono: false }`, each left out at
+      // its default. They change what an evaluation reads, so the code is evaluated once a value is
+      // set (a drag's at its let-go).
       const optionsAt = () => {
         const at = locate(w);
         return at && at.parsed.close >= 0 ? at : null;
       };
-      const octavesOf = () => {
+      const writeOpt = (key, value, evaluateNow = true) => {
         const at = optionsAt();
-        const v = at?.opts ? calls.optionNumber(at.opts.text, 'octaves') : null;
-        return Number.isFinite(v) ? Math.min(calls.SEQ_OCTAVES.max, Math.max(calls.SEQ_OCTAVES.min, Math.round(v))) : calls.SEQ_OCTAVES.default;
+        const edit = at && calls.optionWrite('seq', at.parsed, key, value);
+        if (!edit) return;
+        cm.operation(() => replaceIdx(at.base + edit.from, at.base + edit.to, edit.text));
+        w.dirty = true;
+        if (evaluateNow) evaluate?.();
+      };
+      const optOf = (key) => {
+        const at = optionsAt();
+        return at?.opts ? calls.optionNumber(at.opts.text, key) : null;
+      };
+      // A root or span the code writes as a pattern or a signal - "<36 41>", a knob(), an lfo - is
+      // the code's: its slider shows what it reads now and takes no hand, as any control the code
+      // drives. What it reads is the knob's place, or asked of the host (see optionAt) at most every
+      // DRIVEN_POLL_MS.
+      const DRIVEN_POLL_MS = 150;
+      const drivenNow = { root: null, span: null };
+      let drivenAsked = 0;
+      const drivenOf = (key) => {
+        const at = optionsAt();
+        if (!at?.opts) return false;
+        const written = new RegExp(`(?:^|[{,\\s])${key}\\s*:`).test(calls.optionsMask(at.opts.text));
+        return written && calls.optionNumber(at.opts.text, key) === null;
+      };
+      const askDriven = () => {
+        const now = Date.now();
+        if (now - drivenAsked < DRIVEN_POLL_MS) return;
+        drivenAsked = now;
+        for (const key of ['root', 'span']) {
+          if (!drivenOf(key)) continue;
+          Promise.resolve(optionAt(w, key, cyclePos()))
+            .then((v) => {
+              if (!Number.isFinite(v) || w.gone) return;
+              const next = Math.round(v);
+              if (drivenNow[key] !== next) {
+                drivenNow[key] = next;
+                w.dirty = true;
+              }
+            })
+            .catch(() => {});
+        }
       };
       const monoOf = () => {
         const at = optionsAt();
-        return !!at?.opts && /(?:^|[{,\s])mono\s*:\s*true\b/.test(calls.optionsMask(at.opts.text));
+        return !(at?.opts && /(?:^|[{,\s])mono\s*:\s*false\b/.test(calls.optionsMask(at.opts.text)));
       };
-      const writeOpt = (key, value) => {
+      // The scale the row plays in: the `.scale("...")` written straight after the call, else the
+      // song's, else C minor (see signal.mjs's acidSongScale). One written as a pattern is not known
+      // here, and the song's stands in for it. The call's text is read on past its close for it (a
+      // call folded whole is read only as far as its close, see locate).
+      const scaleNow = () => {
+        const fallback = songScale?.() ?? 'c minor';
         const at = optionsAt();
-        if (at) writeCode(calls.optionWrite('seq', at.parsed, key, value), at);
+        if (!at) return fallback;
+        const last = Math.min(cm.lineCount() - 1, cm.posFromIndex(at.base + at.parsed.close).line + 20);
+        const text = cm.getRange(cm.posFromIndex(at.base), { line: last, ch: (cm.getLine(last) ?? '').length });
+        const arg = calls.trailingScale(text, at.parsed.close)?.arg?.text ?? '';
+        const lit = M.stringContent(arg);
+        return lit && !SCALE_PATTERNED.test(lit.text) ? lit.text : fallback;
       };
-      const octavesSpec = { key: 'octaves', min: calls.SEQ_OCTAVES.min, max: calls.SEQ_OCTAVES.max, step: 1 };
-      keyHead.append(picker.pick);
-      const octavesEl = headSlider(keyHead, octavesSpec, {
-        hold: () => ({}),
-        set: (v) => {
-          if (v === octavesOf()) return;
-          writeOpt('octaves', v === calls.SEQ_OCTAVES.default ? null : v);
+      // Where the heights start and how far they reach, as the code says them or by default (see
+      // seq.mjs's seqReach): root 60 and two octaves of the scale.
+      const reachNow = () => {
+        const root = drivenOf('root') ? drivenNow.root : optOf('root');
+        const span = drivenOf('span') ? drivenNow.span : optOf('span');
+        let size = 7;
+        try {
+          size = calls.parseScaleName(scaleNow()).intervals.length;
+        } catch {
+          // a scale this side cannot read: a mode's seven steps stand in for it
+        }
+        return {
+          root: Number.isFinite(root) ? Math.min(127, Math.max(0, Math.round(root))) : calls.SEQ_ROOT,
+          span: Number.isFinite(span) ? Math.max(1, Math.round(span)) : 2 * size,
+          size,
+        };
+      };
+      const rootSpec = { key: 'root', min: 0, max: 127, step: 1 };
+      const spanSpec = { key: 'span', min: 0, max: 28, step: 1 };
+      // A drag shows its value as it goes and writes it at the let-go - an option written into a
+      // call that had none changes what folds, which a write under the hand would pull away from
+      // it. A click alone writes nothing.
+      const showRoot = (v) => rootEl.show(v, 3, `${calls.midiNoteName(v).padEnd(3, ' ')} · ${String(v).padStart(3, ' ')}`);
+      let dragged = null;
+      const rootEl = headSlider(keyHead, rootSpec, {
+        jump: false,
+        locked: () => drivenOf('root'),
+        hold: () => (dragged = { key: 'root', value: null }),
+        set: (v, held) => { held.value = v; showRoot(v); },
+        done: (moved) => {
+          const d = dragged;
+          dragged = null;
+          if (moved && d?.value != null && d.value !== reachNow().root) writeOpt('root', d.value === calls.SEQ_ROOT ? null : d.value);
+          else w.dirty = true;
         },
       });
+      const spanEl = headSlider(keyHead, spanSpec, {
+        jump: false,
+        locked: () => drivenOf('span'),
+        hold: () => (dragged = { key: 'span', value: null, size: reachNow().size }),
+        set: (v, held) => { held.value = v; spanEl.show(v, String(spanSpec.max).length); },
+        done: (moved) => {
+          const d = dragged;
+          dragged = null;
+          if (moved && d?.value != null && d.value !== reachNow().span) writeOpt('span', d.value === 2 * d.size ? null : d.value);
+          else w.dirty = true;
+        },
+      });
+      // The root typed: a MIDI note or a note's name ("c2"), read as a typed value is anywhere.
+      rootEl.box.addEventListener('dblclick', () => {
+        if (learning || drivenOf('root')) return;
+        openTypeField(rootEl.box, {
+          text: String(reachNow().root),
+          doc,
+          win,
+          parse: (typed) => {
+            const r = typedValue ? typedValue(typed, { min: 0, max: 127, step: 1 }) : null;
+            const v = Number.isFinite(r?.value) ? r.value : calls.noteToMidi(String(typed).trim());
+            return Number.isFinite(v) ? Math.min(127, Math.max(0, Math.round(v))) : null;
+          },
+          commit: (v) => {
+            if (w.gone) return;
+            writeOpt('root', v === calls.SEQ_ROOT ? null : v);
+          },
+          onClose: (away) => { if (!away) cm.focus?.(); },
+        });
+      });
       keyHead.append(mono);
-      root.insertBefore(picker.row, grid);
-      picker.row.classList.add('iw-seq-degrees');
-      onDrag(mono, { down: () => { writeOpt('mono', monoOf() ? null : true); return false; } });
-      // The tap button, while the deck plays: a press writes a hit on the step it lands on, and the
-      // let-go makes it as long as it was held (see seq.mjs's seqTapPress). Its take is kept here,
-      // so a press after a still pass of the loop starts a new one.
-      let take = null;
+      onDrag(mono, { down: () => { writeOpt('mono', monoOf() ? false : null); return false; } });
+      // The tap button, while the deck plays: a press writes a hit on the step it lands on - in
+      // mono, the step sounding on the pushed line - over whatever was there, and the let-go makes it
+      // as long as it was held (see seq.mjs's seqTapPress). Every other step stays as it was.
+      let held = null;
       onDrag(tap, {
         down: () => {
           if (!isPlaying() || keyOf(w) == null) return false;
-          const s = state();
-          const out = calls.seqTapPress(s.text, cyclePos(), take);
-          take = out.take;
-          for (const [i, h] of Object.entries(take.heights)) kept[i] ??= h;
+          const out = calls.seqTapPress(state().text, cyclePos(), { mono: monoOf(), kept });
+          held = out.held;
           tap.classList.add('held');
           write(out.text);
           return true;
         },
         up: () => {
           tap.classList.remove('held');
-          if (!take?.held) return;
-          const out = calls.seqTapRelease(state().text, cyclePos(), take);
-          take = out.take;
-          write(out.text);
+          if (!held) return;
+          write(calls.seqTapRelease(state().text, cyclePos(), held));
+          held = null;
         },
       });
       // A step's bar: dragged, its height is where the hand is; clicked, the step is turned off, or
@@ -2628,6 +2696,9 @@ export function createInlineWidgets({
         },
         up: () => { paint = null; },
       });
+      // "randomize" on the editor menu: a new height for every hit in the loop, the rhythm as it was
+      // (see seq.mjs's randomSeqHeights), one undo step of its own.
+      w.randomize = () => asOneStep(() => write(calls.randomSeqHeights(state().text)));
       // The density slider on the editor menu: the row thinned or filled from how it stood when the
       // slider was first moved (see seqDensityRow), written as the hand moves it.
       w.densityStart = () => {
@@ -2665,9 +2736,14 @@ export function createInlineWidgets({
           lengthEls = steps.map((_, i) => cell(lengths, i));
           repeatEls = steps.map((_, i) => cell(repeats, i));
         }
-        const scale = codeScale();
-        picker.paint({ scale, inForce: inForce(scale), degreesDriven: scale.kind === 'driven' });
-        octavesEl.show(octavesOf(), 1);
+        // The real numbers whether written or not: the root by name and number, the span in steps.
+        const reach = reachNow();
+        spanSpec.max = Math.max(4 * reach.size, reach.span);
+        // Mid-drag the value under the hand is what shows (see the sliders above).
+        if (dragged?.key !== 'root' || dragged.value == null) showRoot(reach.root);
+        if (dragged?.key !== 'span' || dragged.value == null) spanEl.show(reach.span, String(spanSpec.max).length);
+        rootEl.box.classList.toggle('disabled', drivenOf('root'));
+        spanEl.box.classList.toggle('disabled', drivenOf('span'));
         mono.classList.toggle('on', monoOf());
         const loop = lr.show(s.text);
         // The euclid reaches over the loop's steps; its values are written as wide as the row's
@@ -2698,6 +2774,9 @@ export function createInlineWidgets({
       };
       w.tick = (pos, running) => {
         lr.place();
+        // In mono the row plays pushed: the playhead follows the step sounding (see seqPlayStep).
+        lr.play(pos, running && keyOf(w) != null, (p) => calls.seqPlayStep(state().text, p, monoOf()));
+        askDriven();
         tap.classList.toggle('idle', !running);
         const spans = running ? litWithin(w) : [];
         if (!spans.length) return lightCells(w, noteEls, []);

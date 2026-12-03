@@ -17,7 +17,7 @@
 // Like macros.mjs this keeps its own store, apart from signal.mjs: the host writes it (POST
 // /api/widgets/set) and every widget signal reads it when it is sampled.
 
-import { Sig, GROUP_OWN_METHODS, mini, toSignal, selectorJoin, channelAt, soundingEnd, timeShift, warnPattern, noteLiveRead, clipsOwnerNow, withTrackGate, acidLine, acidSongScale, seq as joinSeq } from './signal.mjs';
+import { seqLine, Sig, GROUP_OWN_METHODS, mini, toSignal, selectorJoin, channelAt, soundingEnd, timeShift, warnPattern, noteLiveRead, clipsOwnerNow, withTrackGate, acidLine, acidSongScale, seq as joinSeq } from './signal.mjs';
 import { CURVES } from './curves.mjs';
 import { songSteps } from './arrange.mjs';
 import { notePress, forgetPresses, pressPosition, schedulingWindow } from './triggers.mjs';
@@ -28,7 +28,8 @@ import { configurePads, forgetPads, isPads, padHit, padSteps } from './pads.mjs'
 import { rowProbed } from './row-probe.mjs';
 import { KIT_SOUNDS, KIT_STEPS, kitNoteOf, newKitSeed, throwKitSounds, throwKitGroove, parseKitSound, kitSoundsList } from './kit.mjs';
 import { ACID_DEFAULT_STEPS, ACID_ACCENT_VEL, ACID_PLAIN_VEL, throwAcidRow, newAcidSeed, parseAcidRow, acidNotes, acidLoop } from './acid.mjs';
-import { SEQ_DEFAULT_STEPS, SEQ_OCTAVES, parseSeqRow, seqNotes, seqMonoNotes, seqRestRow } from './seq.mjs';
+import { SEQ_DEFAULT_STEPS, parseSeqRow, seqTimeline, seqRestRow } from './seq.mjs';
+import { noteToMidi } from './notes.mjs';
 import {
   INPUT_WIDGETS, DISPLAY_WIDGETS, AUDIO_DISPLAYS, INPUT_SIZES, DISPLAY_SIZES, WIDGET_BOXES,
   parseCells, cellLoop, cellCount, restRow, middleRow, randomRow, DEFAULT_CELL_COUNT, MUTATE_OPTION, DEVIATION_OPTION,
@@ -430,7 +431,7 @@ const ROW_OPTIONS = {
   steps: [MUTATE_OPTION],
   matrix: [MUTATE_OPTION],
   kit: [MUTATE_OPTION, 'spread', 'drift', 'pitch', 'decay'],
-  seq: ['octaves', 'mono'],
+  seq: ['root', 'span', 'mono'],
   shiftreg: [MUTATE_OPTION],
   acid: [MUTATE_OPTION],
   sliders: [MUTATE_OPTION, DEVIATION_OPTION],
@@ -461,8 +462,8 @@ function inputOpts(kind, opts, at = null, count = null) {
       out[k] = raw;
       continue;
     }
-    if (kind === 'seq' && (k === 'octaves' || k === 'mono')) {
-      seqOption(k, raw, out);
+    if (kind === 'seq' && (k === 'root' || k === 'span' || k === 'mono' || k === 'octaves')) {
+      seqOption(k, raw, out, at);
       continue;
     }
     if (ROW_OPTIONS[kind]?.includes(k)) {
@@ -506,21 +507,60 @@ function inputOpts(kind, opts, at = null, count = null) {
   return out;
 }
 
-// seq()'s own options into `out`: `octaves`, a whole number of them the heights reach over, and
-// `mono`, true to play one note at a time. Read once, as the code says them; anything else is said.
-function seqOption(key, raw, out) {
+// What seq({ octaves }) was is span's now: said once.
+let seqOctavesSaid = false;
+
+// The patterns and signals seq()'s root and span are written as, kept beside its options (where the
+// host's copy of them, which is plain data, does not carry them).
+const SEQ_DRIVEN = Symbol('seq options written as patterns');
+
+// seq()'s own options into `out`: `root`, the MIDI note its heights start from (0 to 127; a note's
+// name too, "c2"), `span`, how many steps of the scale they reach over (a whole number from 0: 0 plays every hit at the root), and
+// `mono`, true to play one note at a time (the default; false plays poly). A root or a span written
+// as a pattern or a signal - "<36 41>", sine.range(4, 14), a knob() - is read at each note's onset
+// (see signal.mjs's seqLine): kept under SEQ_DRIVEN, with `<key>Live` said for the editor, and a
+// knob's or slider's call as `<key>From`, as a row option is.
+function seqOption(key, raw, out, at = null) {
+  if (key === 'octaves') {
+    if (!seqOctavesSaid) warnPattern('[widgets] seq({ octaves }) is gone - { span } says how many steps of the scale the heights reach over (two octaves of it when left out)');
+    seqOctavesSaid = true;
+    return;
+  }
   if (key === 'mono') {
     const v = raw instanceof Sig ? raw.constVal : raw;
     if (typeof v === 'boolean') out.mono = v;
     else warnPattern(`[widgets] seq({ mono }) is true or false - got ${JSON.stringify(textOf(raw) ?? raw)}`);
     return;
   }
-  const v = numberOf(raw, NaN);
-  const kept = Math.min(SEQ_OCTAVES.max, Math.max(SEQ_OCTAVES.min, Math.round(v)));
-  if (!Number.isFinite(v)) warnPattern(`[widgets] seq({ octaves }) is a whole number from ${SEQ_OCTAVES.min} to ${SEQ_OCTAVES.max} - got ${JSON.stringify(textOf(raw) ?? raw)}`);
+  const said = textOf(raw) ?? raw;
+  // A pattern or a signal: a Sig that is no one number, or a string written in mini notation.
+  const text = typeof said === 'string' ? said.trim() : null;
+  const patterned = text !== null ? /[<>[\]{}*!|?@,~\s]/.test(text) : raw instanceof Sig && typeof raw.constVal !== 'number';
+  let v = numberOf(raw, NaN);
+  if (key === 'root' && !Number.isFinite(v) && text !== null) v = noteToMidi(text) ?? NaN;
+  if (patterned) {
+    const sig = raw instanceof Sig ? raw : mini(text);
+    out[SEQ_DRIVEN] = { ...out[SEQ_DRIVEN], [key]: sig };
+    out[`${key}Live`] = true;
+    if (Number.isFinite(sig.widgetAt)) out[`${key}From`] = sig.widgetAt;
+    // The editor asks the host what it reads now, to show it (see widgetOption).
+    if (at !== null) optionSigs.set(keyOf(currentDeck, at), { ...optionSigs.get(keyOf(currentDeck, at)), [key]: sig, block: clipsOwnerNow().label });
+    return;
+  }
+  if (key === 'root') {
+    const kept = Math.min(127, Math.max(0, Math.round(v)));
+    if (!Number.isFinite(v)) warnPattern(`[widgets] seq({ root }) is a MIDI note from 0 to 127, or a note's name - got ${JSON.stringify(said)}`);
+    else {
+      if (kept !== v) warnPattern(`[widgets] seq({ root }) is a MIDI note from 0 to 127 - got ${v}, using ${kept}`);
+      out.root = kept;
+    }
+    return;
+  }
+  const kept = Math.max(0, Math.round(v));
+  if (!Number.isFinite(v)) warnPattern(`[widgets] seq({ span }) is a whole number of the scale's steps, from 0 - got ${JSON.stringify(said)}`);
   else {
-    if (kept !== v) warnPattern(`[widgets] seq({ octaves }) is a whole number from ${SEQ_OCTAVES.min} to ${SEQ_OCTAVES.max} - got ${v}, using ${kept}`);
-    out.octaves = kept;
+    if (kept !== v) warnPattern(`[widgets] seq({ span }) is a whole number of the scale's steps, from 0 - got ${v}, using ${kept}`);
+    out.span = kept;
   }
 }
 
@@ -1288,8 +1328,9 @@ function acidWidget(where, [cells]) {
 // its place in the loop and its length in steps, and the step it plays. A step is a cycle over the
 // whole row's count; the loop's steps play over and over, counted from cycle 0, so a loop shorter
 // than the row comes round inside the cycle and drifts across it. Played as notes, each height a
-// degree of the song's scale (see acidLine); .range() and a control still read the heights.
-function loopedLine(where, current, octaves = undefined) {
+// degree of the song's scale (`line`: acidLine's picking, or seq()'s); .range() and a control still
+// read the heights.
+function loopedLine(where, current, line = (sig) => acidLine(sig, acidSongScale())) {
   const stepsForCycle = (cycle = 0) => {
     const { total, span, notes } = current();
     const c = Math.floor(cycle);
@@ -1325,16 +1366,19 @@ function loopedLine(where, current, octaves = undefined) {
   // The same every cycle when the loop goes into the row a whole number of times.
   Object.defineProperty(sig, 'sameEveryCycle', { get: () => { const { total, span } = current(); return total % span === 0; } });
   if (where) sig.widgetLive = true;
-  return acidLine(sig, acidSongScale(), octaves);
+  return line(sig);
 }
 
 // A fixed row of steps (see seq.mjs): each off, or a hit with a height and a length in steps, held
-// or struck again on every step of it - played as notes, each height a degree of the song's scale
-// as acid()'s are, over `{ octaves }` of it (two unless said). Written as a count (or nothing), the
-// row is that many steps off. `{ mono: true }` plays one note at a time: each cuts off the last.
+// or struck again on every step of it - played as notes, each height a step of the song's scale (or
+// the one a .scale() after it says) from `{ root }` to `{ span }` steps above it (see signal.mjs's
+// seqLine). Written as a count (or nothing), the row is that many steps off. It plays one note at a
+// time: each hit takes up its length and pushes the steps after it later; `{ mono: false }` plays
+// the row on its grid instead, a long hit ringing on under the hits after it.
 function seqWidget(where, [cells], plainOpts = {}) {
   const opts = where ? where.opts ?? {} : plainOpts;
-  const octaves = opts.octaves ?? SEQ_OCTAVES.default;
+  const driven = opts[SEQ_DRIVEN] ?? {};
+  const pick = { root: driven.root ?? opts.root ?? null, span: driven.span ?? opts.span ?? null };
   const text = cells === undefined ? seqRestRow(SEQ_DEFAULT_STEPS) : rowOf('seq', cells, seqRestRow, 'seq("0 . 0.4:3 . 0.7*2") or seq(16)');
   let read = () => text;
   let litAt = () => -1;
@@ -1355,19 +1399,19 @@ function seqWidget(where, [cells], plainOpts = {}) {
       lastText = t;
       lastBase = base;
       const row = parseSeqRow(t);
-      const { from, to } = acidLoop(t);
-      // Every note carries the span of the token it is written as, a struck-again one too.
-      const played = seqNotes(row.slice(from, to));
-      const notes = (opts.mono ? seqMonoNotes(played, to - from) : played).map((nt) => {
+      // A pass as the row plays it - each hit pushing the steps after it later unless it is poly (see
+      // seqTimeline). Every note carries the span of the token it is written as, a struck-again one too.
+      const { total, from, span, notes: played } = seqTimeline(t, opts.mono !== false);
+      const notes = played.map((nt) => {
         const step = { value: nt.value };
         if (base >= 0) step.loc = [base + row[nt.at + from].from, base + row[nt.at + from].to];
         return { index: nt.index, length: nt.length, step };
       });
-      shape = { total: row.length || 1, span: to - from || 1, notes };
+      shape = { total, span, notes };
     }
     return shape;
   };
-  return loopedLine(where, current, octaves);
+  return loopedLine(where, current, (sig) => seqLine(sig, acidSongScale(), pick));
 }
 
 /**
@@ -1378,11 +1422,13 @@ function seqWidget(where, [cells], plainOpts = {}) {
 export function seq(...all) {
   // The same reading as the editor's (see widget-calls' isSeqWidgetCall): nothing, a count, or one
   // row of steps, with options or not.
+  // An options value left undefined (`seq(16, opts)` with no opts) is no argument at all.
+  while (all.length > 1 && all[all.length - 1] === undefined) all.pop();
   const { args, opts } = splitArgs('seq', all);
   const widget = args.length === 0 || (args.length === 1 && (typeof args[0] === 'number' || typeof args[0] === 'string'));
   if (!widget) return joinSeq(...all);
   const plain = {};
-  for (const [k, v] of Object.entries(opts ?? {})) if (k === 'octaves' || k === 'mono') seqOption(k, v, plain);
+  for (const [k, v] of Object.entries(opts ?? {})) if (k === 'root' || k === 'span' || k === 'mono' || k === 'octaves') seqOption(k, v, plain);
   return seqWidget(null, args, plain);
 }
 

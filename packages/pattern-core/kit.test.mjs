@@ -351,3 +351,34 @@ test('every edit that rewrites a row keeps its marks', () => {
   const rows = matrixRows('{ rim: ["x . | x . | x .", { pitch: 3 }] }', 0);
   assert.equal(rows[0].text, 'x . | x . | x .');
 });
+
+test('the built-in kits: eight sounds each, every name a sound, every setting in range, and they read back as written', () => {
+  const { KIT_PRESETS, KIT_SOUND_OPTIONS } = core;
+  const ids = Object.keys(KIT_PRESETS);
+  assert.ok(ids.length >= 16 && ids.length <= 24, `${ids.length} kits`);
+  const seen = new Set();
+  for (const id of ids) {
+    assert.match(id, /^[a-z]+$/, `"${id}" is one plain lowercase word`);
+    const kit = KIT_PRESETS[id];
+    assert.equal(kit.sounds.length, KIT_SOUNDS, id);
+    assert.equal(new Set(kit.sounds.map((s) => s.name)).size, KIT_SOUNDS, `${id}: no row name twice`);
+    for (const s of kit.sounds) {
+      assert.ok(parseKitSound(s.name), `${id}: ${s.name} is a sound`);
+      const sound = kitSound(s.name, s.settings);
+      for (const [k, v] of Object.entries(s.settings)) {
+        assert.ok(KIT_FIELDS.includes(k), `${id}: ${s.name}.${k} is a setting`);
+        assert.equal(sound[k], v, `${id}: ${s.name}.${k} is in range`);
+      }
+      assert.ok('level' in s.settings, `${id}: ${s.name} sets its level`);
+    }
+    for (const k of Object.keys(kit.options)) assert.ok(KIT_SOUND_OPTIONS.includes(k), `${id}: ${k} travels with the sounds`);
+    // Written into a kit() and read back, it is the same kit.
+    const code = `kit(${kitRowsText(kit.sounds.map((_, i) => `r${'abcdefgh'[i]}`), kit.sounds.map(() => 'x'))})`;
+    const e = kitSoundsEdit(code, code.indexOf('('), kit);
+    const written = code.slice(0, e.from) + e.text + code.slice(e.to);
+    assert.ok(sameKitSounds(kitSoundsOf(written, written.indexOf('(')), kit), `${id} reads back`);
+    const key = JSON.stringify(kit);
+    assert.ok(!seen.has(key), `${id} is not another kit again`);
+    seen.add(key);
+  }
+});

@@ -17,12 +17,12 @@ export { CURVES, positionOnCurve, valueOnCurve } from './curves.mjs';
 export { HARDWARE_KINDS, HARDWARE_OPTIONS, BINDING_KEYS, HARDWARE_RELEASE_MS, GRID_KINDS, MIDI_OPTION, MIDI_KEYED, MIDI_KEYS, OLD_BINDING_KEYS, bindingOptions, midiObjectText, hardwareBinding, hardwareMatches, gridNumber, gridItem, driveHardware, learnHardware, traceHardware, withBinding } from './widget-hardware.mjs';
 // acid()'s row and the randomize that throws it, which the editor runs with the same code.
 // kit()'s sounds and grooves, thrown by the editor with the same code (see kit.mjs).
-export { KIT_SOUNDS, KIT_STEPS, KIT_FIELDS, kitNoteOf, KIT_TYPES, parseKitSound, throwKitSounds, throwKitGroove, kitRowsText, newKitSeed, kitPartOf, kitSound } from './kit.mjs';
+export { KIT_SOUNDS, KIT_STEPS, KIT_FIELDS, kitNoteOf, KIT_TYPES, parseKitSound, throwKitSounds, throwKitGroove, kitRowsText, newKitSeed, kitPartOf, kitSound, KIT_PRESETS } from './kit.mjs';
 export { ACID_KNOBS, ACID_DEFAULT_STEPS, acidLoop, setAcidLoop, acidKnob, throwAcidRow, newAcidSeed, parseAcidRow, acidNotes, mutateAcidRow, setAcidStep, acidToken, acidPoolFor } from './acid.mjs';
 // seq()'s row, its euclid, its density and its tap button, which the editor runs with the same code.
-// Its scale picker reads and writes scales with notes.mjs's own reading of them.
-export { parseScaleName, scaleParts, scaleAtOctave, modeNames, noteToMidi, pitchSetOf, scaleNotesText, transposePitchSet } from './notes.mjs';
-export { SEQ_DEFAULT_STEPS, SEQ_OCTAVES, SEQ_ROOT_OCTAVE, seqMonoNotes, parseSeqRow, seqToken, seqRestRow, seqNotes, setSeqStep, seqHeightFor, euclidSeqRow, rotateSeqLoop, seqLoopHits, seqDensityRow, seqStepAt, seqTapPress, seqTapRelease } from './seq.mjs';
+// Its head reads the scale in force, and names notes, with notes.mjs's own reading of them.
+export { parseScaleName, noteToMidi, midiNoteName } from './notes.mjs';
+export { SEQ_DEFAULT_STEPS, SEQ_ROOT, seqReach, seqTimeline, seqPlayStep, parseSeqRow, seqToken, seqRestRow, seqNotes, setSeqStep, seqHeightFor, euclidSeqRow, rotateSeqLoop, randomSeqHeights, seqLoopHits, seqDensityRow, seqStepAt, seqTapPress, seqTapRelease } from './seq.mjs';
 import { KIT_SOUNDS } from './kit.mjs';
 
 export const INPUT_WIDGETS = Object.freeze(['slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'sliders', 'matrix', 'kit', 'shiftreg', 'acid', 'seq', 'switcher']);
@@ -1070,20 +1070,6 @@ export function trailingScale(code, close) {
   let from = close + 1;
   while (/\s/.test(src[from])) from++;
   return { from, to: parsed.close + 1, arg: parsed.args[0] ?? null };
-}
-
-/**
- * The one edit that makes the call closing at `close` be followed by `.scale("text")`: its argument
- * rewritten when one is there, one written straight after the call when not - or, for null, the
- * `.scale(...)` taken out. `{ from, to, text }`, or null when there is nothing to do.
- */
-export function trailingScaleEdit(code, close, text) {
-  const at = trailingScale(code, close);
-  if (text == null) return at ? { from: close + 1, to: at.to, text: '' } : null;
-  const lit = JSON.stringify(String(text));
-  if (!at) return { from: close + 1, to: close + 1, text: `.scale(${lit})` };
-  if (at.arg) return { from: at.arg.from, to: at.arg.to, text: lit };
-  return { from: at.to - 1, to: at.to - 1, text: lit };
 }
 
 // ---------------------------------------------------------------------------- switcher()

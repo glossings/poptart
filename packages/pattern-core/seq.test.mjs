@@ -22,6 +22,8 @@ function evalLines(code, base = 0, deck = 'a') {
 }
 
 const r = (x) => Math.round(x * 1000) / 1000;
+// A row on its grid: seq()'s poly, `{ mono: false }` (it plays mono, pushed, unless it says so).
+const POLY = { mono: false };
 // Each event as [height, start step, end step] over a row of `total` steps.
 const played = (sig, total, cycle = 0) => sig.stepsForCycle(cycle).filter((s) => s.value != null).map((s) => [s.acidHeight, r(s.start * total), r(s.end * total)]);
 
@@ -49,36 +51,36 @@ test('seq() and seq(16) are sixteen steps off; seq(8) eight; the count is the ro
 });
 
 test('timing: a step is 1/(the row) of a cycle, a hold rings over later steps and never moves them', () => {
-  const s = seq('0 . 0.5:3 0.25 . . . 1');
+  const s = seq('0 . 0.5:3 0.25 . . . 1', POLY);
   assert.deepEqual(played(s, 8), [[0, 0, 1], [0.5, 2, 5], [0.25, 3, 4], [1, 7, 8]]);
 });
 
 test('repeat: a hit struck again on every step of its length', () => {
-  assert.deepEqual(played(seq('0.5*3 . . 0.25'), 4), [[0.5, 0, 1], [0.5, 1, 2], [0.5, 2, 3], [0.25, 3, 4]]);
+  assert.deepEqual(played(seq('0.5*3 . . 0.25', POLY), 4), [[0.5, 0, 1], [0.5, 1, 2], [0.5, 2, 3], [0.25, 3, 4]]);
 });
 
 test('a hold past the end of the row carries into the next cycle', () => {
-  const s = seq('. . . 0.5:3');
+  const s = seq('. . . 0.5:3', POLY);
   // Counted from before cycle 0 too, as acid()'s loop is: the tail of the last step's note opens it.
   assert.deepEqual(played(s, 4, 0), [[0.5, 0, 2], [0.5, 3, 6]]);
   assert.deepEqual(s.stepsForCycle(1).map((e) => [e.acidHeight, r(e.start * 4), r(e.end * 4), !!e.cont]), [[0.5, 0, 2, true], [0.5, 3, 6, false]]);
 });
 
 test('loop: only the steps between the marks play, at the step length of the whole row', () => {
-  const s = seq('0 0.2 | 0.4 . 0.5:2 0.7 | 0.9 0.1');
+  const s = seq('0 0.2 | 0.4 . 0.5:2 0.7 | 0.9 0.1', POLY);
   assert.deepEqual(played(s, 8), [[0.4, 0, 1], [0.5, 2, 4], [0.7, 3, 4], [0.4, 4, 5], [0.5, 6, 8], [0.7, 7, 8]]);
   assert.equal(s.sameEveryCycle, true);
   // A loop that does not go into the row evenly drifts across the cycle, as acid()'s does.
-  const drift = seq('0 | 0.4 . 0.5 | . . . .');
+  const drift = seq('0 | 0.4 . 0.5 | . . . .', POLY);
   assert.equal(drift.sameEveryCycle, false);
   assert.deepEqual(played(drift, 8, 0).map((e) => e.slice(0, 2)), [[0.4, 0], [0.5, 2], [0.4, 3], [0.5, 5], [0.4, 6]]);
 });
 
-test('heights are notes as acid()\'s are: degrees of the song scale from the root in octave 1, two octaves up', () => {
+test('heights are notes: degrees of the song scale from C3, two octaves up', () => {
   setGlobalScale(null);
   const notes = (sig) => sig.stepsForCycle(0).map((e) => e.value);
-  assert.deepEqual(notes(seq('0 0.5 1')), notes(core.acid('0 0.5 1')));
-  assert.deepEqual(notes(seq('0 . 1 .')), [36, 60]); // C minor: C1 to C3
+  assert.deepEqual(notes(seq('0 0.5 1')), notes(core.acid('0 0.5 1')).map((m) => m + 24));
+  assert.deepEqual(notes(seq('0 . 1 .')), [60, 84]); // C minor: C3 to C5
 });
 
 test('.scale() takes a chord name or written notes, as the scale control does', () => {
@@ -88,10 +90,10 @@ test('.scale() takes a chord name or written notes, as the scale control does', 
   assert.deepEqual(notes(n('0 1 2 3 4').scale('Cm9')), [60, 62, 63, 67, 70]);
   assert.deepEqual(notes(n('0 1 2').scale('60 63 67')), [60, 63, 67]);
   assert.deepEqual(notes(n('0 1 2').scale('d3 f3 a3')), [62, 65, 69]);
-  // On seq() they are its note bank: the heights pick from them, in the acid register unless the
-  // notes say an octave.
-  assert.deepEqual(notes(seq('0 0.25 0.5 0.75 1').scale('c eb g bb')), [36, 43, 48, 55, 60]);
-  assert.deepEqual(notes(seq('0 . 1').scale('Cm9')), [36, 60]);
+  // On seq() they are its note bank: the heights pick from them, from its root (C3 by default) up
+  // two octaves of them - where the notes are written only says which notes they are.
+  assert.deepEqual(notes(seq('0 0.25 0.5 0.75 1').scale('c eb g bb')), [60, 67, 72, 79, 84]);
+  assert.deepEqual(notes(seq('0 . 1').scale('Cm9')), [60, 84]);
   assert.deepEqual(notes(seq('0 0.5 1').scale('60 63 67')), [60, 72, 84]);
   assert.deepEqual(core.scaleAtOctave('c eb g bb', 1), '36 39 43 46');
   assert.equal(core.scaleParts('c eb g bb').octave, null);
@@ -131,6 +133,20 @@ test('rotate: what the loop holds turns along it, wrapping, every hit as written
   assert.equal(rotateSeqLoop(rotateSeqLoop(row, 3), -3), row);
 });
 
+test('randomize: new heights for the loop\'s hits, the rhythm, lengths, repeats and marks kept', () => {
+  const { randomSeqHeights } = core;
+  const draws = [0.123, 0.5, 0.999];
+  let k = 0;
+  const random = () => draws[k++ % draws.length];
+  assert.equal(randomSeqHeights('0.9 | 0.1:3 . 0.2*2 0.4 | 0.7', random), '0.9 | 0.12:3 . 0.5*2 1 | 0.7');
+  // No loop: the whole row; steps that are off stay off.
+  k = 0;
+  assert.equal(randomSeqHeights('0 . . 0.3', random), '0.12 . . 0.5');
+  const row = '0.5 . 0.5:2 . 0.5*3 . . .';
+  const out = randomSeqHeights(row);
+  assert.deepEqual(parseSeqRow(out).map((s) => [s.kind, s.length, s.repeat]), parseSeqRow(row).map((s) => [s.kind, s.length, s.repeat]));
+});
+
 test('density: hits go the weakest first, and steps come on the strongest first, the marks kept', () => {
   const row = '0.5 . 0.2 . 0.7:2 . 0.3 . | . . . . | . . . .';
   assert.equal(seqDensityRow(row, 1), row);
@@ -159,35 +175,32 @@ test('tap: a press lands on the nearest step, quantized, and only ever in the lo
 test('tap: a held press is as many steps long as it was held, at least one', () => {
   const t1 = seqTapPress('. . . . . . . .', 0.25);
   assert.equal(t1.text, '. . 0 . . . . .');
-  assert.equal(seqTapRelease(t1.text, 0.27, t1.take).text, '. . 0 . . . . .');
-  assert.equal(seqTapRelease(t1.text, 0.62, t1.take).text, '. . 0:3 . . . . .');
+  assert.equal(seqTapRelease(t1.text, 0.27, t1.held), '. . 0 . . . . .');
+  assert.equal(seqTapRelease(t1.text, 0.62, t1.held), '. . 0:3 . . . . .');
 });
 
-test('tap: a take - the first press after a still pass clears the loop, the next ones add', () => {
-  const row = setAcidLoop('0.9 0.1 0.6 . 0.3 . 0.2 0.5', 2, 6); // 0.9 0.1 | 0.6 . 0.3 . | 0.2 0.5
+test('tap: a press adds or overwrites the hit where it lands and leaves every other step as it was', () => {
+  const row = setAcidLoop('0.9 0.1 0.6 . 0.3:2 . 0.2 0.5', 2, 6); // 0.9 0.1 | 0.6 . 0.3:2 . | 0.2 0.5
   // The grid's steps 4, 5, 6 are the loop's steps 0, 1, 2 (row steps 2, 3, 4) on its second pass.
-  // The first press starts a take: the loop's hits go, outside it nothing moves, and the press lands
-  // where it lands, keeping the height that step had.
-  let t = seqTapPress(row, 4 / 8);
-  assert.equal(t.text, '0.9 0.1 | 0.6 . . . | 0.2 0.5');
-  t = { ...t, ...seqTapRelease(t.text, 4.2 / 8, t.take) };
-  // Within a pass of the loop (four steps), each press adds a hit. One on a step that had none
-  // takes the height of the hit to its left.
-  t = seqTapPress(t.text, 5 / 8, t.take);
-  assert.equal(t.text, '0.9 0.1 | 0.6 0.6 . . | 0.2 0.5');
-  t = { ...t, ...seqTapRelease(t.text, 5.1 / 8, t.take) };
-  t = seqTapPress(t.text, 6 / 8, t.take);
-  assert.equal(t.text, '0.9 0.1 | 0.6 0.6 0.3 . | 0.2 0.5', 'a step that had a height before the take gets it back');
-  t = { ...t, ...seqTapRelease(t.text, 6.1 / 8, t.take) };
-  // Not quite a pass later: still the same take, nothing cleared.
-  const same = seqTapPress(t.text, 9.9 / 8, t.take);
-  assert.equal(same.text, '0.9 0.1 | 0.6 0.6 0.3 . | 0.2 0.5');
-  // Still for a whole pass of the loop: the next press is a new take, which clears it again.
-  t = seqTapPress(t.text, 10.2 / 8, t.take);
-  assert.equal(t.text, '0.9 0.1 | . . 0.3 . | 0.2 0.5');
-  // The clock gone back (stopped and started again) is a new take too.
-  const back = seqTapPress(t.text, 0, seqTapRelease(t.text, 10.3 / 8, t.take).take);
-  assert.equal(back.text, '0.9 0.1 | 0.1 . . . | 0.2 0.5');
+  let t = seqTapPress(row, 5 / 8);
+  assert.equal(t.text, '0.9 0.1 | 0.6 0.6 0.3:2 . | 0.2 0.5', 'a step that had none takes the height of the hit to its left');
+  // On a hit: its height kept, written one step long - or as long as the press is held.
+  t = seqTapPress(t.text, 6 / 8);
+  assert.equal(t.text, '0.9 0.1 | 0.6 0.6 0.3 . | 0.2 0.5');
+  // Long after, and with the clock gone back: still only the step it lands on.
+  assert.equal(seqTapPress(t.text, 42.9 / 8).text, '0.9 0.1 | 0.6 0.6 0.3 0.3 | 0.2 0.5');
+  assert.equal(seqTapPress(t.text, 0).text, t.text);
+  // A height kept for a step since turned off comes back.
+  assert.equal(seqTapPress('0.2 . . .', 0.5, { kept: { 2: 0.8 } }).text, '0.2 . 0.8 .');
+});
+
+test('tap in mono: a press lands on the step sounding on the pushed line; inside a held note, the step after it', () => {
+  // 0:3 takes the pass's steps 0-2, so the row's steps 1, 2, 3 sound on its steps 3, 4, 5.
+  const row = '0.4:3 . . .';
+  const at = (g) => seqStepAt(row, g / 4, true).step;
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 6].map(at), [0, 1, 1, 1, 2, 3, 0]);
+  assert.equal(seqTapPress(row, 1 / 4, { mono: true }).text, '0.4:3 0.4 . .');
+  assert.equal(seqTapPress(row, 4 / 4, { mono: true }).text, '0.4:3 . 0.4 .');
 });
 
 test('the editor reads seq(): nothing, a count or one row is the sequencer; patterns are the join', () => {
@@ -207,7 +220,7 @@ test('the editor reads seq(): nothing, a count or one row is the sequencer; patt
 });
 
 test('evaluated, a seq() row is live: the editor\'s new text plays without an evaluation, and lights its tokens', () => {
-  const { sigs, widgets } = evalLines('seq("0 . 0.5*2 .")', 0);
+  const { sigs, widgets } = evalLines('seq("0 . 0.5*2 .", { mono: false })', 0);
   const at = widgets.inputs[0].at;
   assert.equal(widgets.inputs[0].kind, 'seq');
   assert.deepEqual(played(sigs[0], 4), [[0, 0, 1], [0.5, 2, 3], [0.5, 3, 4]]);
@@ -231,67 +244,126 @@ test('steps() has no euclid options any more: pulses and rotate are said once an
   }
 });
 
-test('{ octaves }: the heights reach over that many octaves of the scale; two unless said', () => {
+test('{ root } and { span }: the heights start on root and reach span steps of the scale above it', () => {
   const notes = (sig) => sig.stepsForCycle(0).filter((e) => e.value != null).map((e) => e.value);
   setGlobalScale(null);
-  assert.deepEqual(notes(seq('0 . 1 .')), [36, 60]);
-  assert.deepEqual(notes(seq('0 . 1 .', { octaves: 1 })), [36, 48]);
-  assert.deepEqual(notes(seq('0 . 1 .', { octaves: 4 })), [36, 84]);
-  // .scale() picks again over the same reach.
-  assert.deepEqual(notes(seq('0 0.5 1', { octaves: 1 }).scale('c eb g bb')), [36, 43, 48]);
-  // Evaluated: read from the call, kept whole and in range, and said when it is not.
+  // Unwritten: root 60, two octaves of the scale (C minor: 14 steps).
+  assert.deepEqual(notes(seq('0 . 1 .')), [60, 84]);
+  assert.deepEqual(core.seqReach('c minor'), { root: 60, degree: 0, span: 14 });
+  assert.deepEqual(notes(seq('0 . 1 .', { root: 48 })), [48, 72]);
+  assert.deepEqual(notes(seq('0 . 1 .', { span: 7 })), [60, 72]);
+  assert.deepEqual(notes(seq('0 . 1 .', { root: 'c2' })), [48, 72]);
+  // A root not in the scale is the scale's next note up: C# in C minor plays D.
+  assert.deepEqual(notes(seq('0 . 1 .', { root: 37, span: 1 })), [38, 39]);
+  // span counts the steps of the scale in force: semitones, a mode's seven an octave, a tuning's
+  // own steps, each note of a list.
+  assert.deepEqual(notes(seq('0 0.5 1', { span: 12 }).scale('chromatic')), [60, 66, 72]);
+  assert.deepEqual(notes(seq('0 0.5 1').scale('chromatic')), [60, 72, 84]);
+  assert.deepEqual(notes(seq('0 0.5 1').scale('c minor')), [60, 72, 84]);
+  assert.deepEqual(notes(seq('0 0.25 1', { root: 48, span: 7 }).scale('a minor')), [48, 52, 60]);
+  assert.deepEqual(notes(seq('0 1', { span: 31 }).scale('31edo')), [60, 72]);
+  assert.deepEqual(notes(seq('0 0.5 1', { span: 4 }).scale('c eb g bb')), [60, 67, 72]);
+  // A scale name's own root says only which notes it has: seq's root says where the heights start.
+  assert.deepEqual(notes(seq('0 0.5 1', { root: 48, span: 2 }).scale('d major')), [49, 50, 52]);
+  // Evaluated: read from the call, kept in range; octaves is gone, said once; a pattern is said.
   const said = [];
   setPatternWarn((line) => said.push(line));
   try {
-    const { sigs, widgets } = evalLines('seq("0 . 1 .", { octaves: 3 })\nseq("0 . 1 .", { octaves: 9 })\nseq("0 . 1 .")', 0);
-    assert.deepEqual(widgets.inputs.map((x) => x.opts), [{ octaves: 3 }, { octaves: 4 }, {}]);
-    assert.deepEqual(sigs.map(notes), [[36, 72], [36, 84], [36, 60]]);
-    assert.ok(said.some((l) => /seq\(\{ octaves \}\) is a whole number from 1 to 4 - got 9, using 4/.test(l)), said.join('\n'));
+    const { sigs, widgets } = evalLines('seq("0 . 1 .", { root: 48, span: 12 })\nseq("0 . 1 .", { root: 200 })\nseq("0 . 1 .", { octaves: 3 })\nseq("0 . 1 .", { octaves: 1 })\nseq("0 . 1 .", { span: "<3 5>" })\nseq("0 . 1 .")', 0);
+    assert.deepEqual(widgets.inputs.map((x) => JSON.parse(JSON.stringify(x.opts))), [{ root: 48, span: 12 }, { root: 127 }, {}, {}, { spanLive: true }, {}]);
+    assert.deepEqual(sigs[0].stepsForCycle(0).map((e) => e.value), [48, 68]); // twelve steps of C minor: an octave and five
+    assert.ok(said.some((l) => /seq\(\{ root \}\) is a MIDI note from 0 to 127 - got 200, using 127/.test(l)), said.join('\n'));
+    assert.equal(said.filter((l) => /seq\(\{ octaves \}\) is gone - \{ span \}/.test(l)).length, 1, said.join('\n'));
+    assert.ok(!said.some((l) => /seq\(\{ span \}\)/.test(l)), said.join('\n'));
   } finally {
     setPatternWarn(null);
   }
-  // acid() is as it was.
+  // acid() is as it was: two octaves of the song scale from its root in octave 1.
   assert.deepEqual(notes(core.acid('0 . 1 .')), [36, 60]);
+  assert.deepEqual(notes(core.acid('0 1').scale('a minor')), [45, 69]);
+  assert.equal(core.midiNoteName(48), 'C2');
+  assert.equal(core.midiNoteName(63), 'Eb3');
 });
 
-test('{ mono: true }: a hit cuts off whatever is still ringing', () => {
-  // Poly: the hold rings on under the hits after it. Mono: each one cuts it off.
-  assert.deepEqual(played(seq('0.5:4 . 0.25 .'), 4), [[0.5, 0, 4], [0.25, 2, 3]]);
-  assert.deepEqual(played(seq('0.5:4 . 0.25 .', { mono: true }), 4), [[0.5, 0, 2], [0.25, 2, 3]]);
-  // Round the loop: the next pass's first note cuts off one ringing past the end.
-  assert.deepEqual(played(seq('0.1 . 0.5:4 .', { mono: true }), 4), [[0.1, 0, 1], [0.5, 2, 4]]);
-  // A strike of a repeated hit gives way to the hit written on its step.
-  assert.deepEqual(played(seq('0.5*3 0.9 . .', { mono: true }), 4), [[0.5, 0, 1], [0.9, 1, 2], [0.5, 2, 3]]);
-  const { widgets } = evalLines('seq("0 .", { mono: true })', 0);
-  assert.deepEqual(widgets.inputs[0].opts, { mono: true });
+test('{ root } and { span } take patterns and signals, read at each note\'s onset', () => {
+  const notes = (sig, cycle = 0) => sig.stepsForCycle(cycle).filter((e) => e.value != null).map((e) => e.value);
+  setGlobalScale(null);
+  // A pattern of roots: 36 one cycle, 41 (F, in C minor) the next.
+  const p = seq('0 . 1 .', { root: '<36 41>' });
+  assert.deepEqual([notes(p, 0), notes(p, 1), notes(p, 2)], [[36, 60], [41, 65], [36, 60]]);
+  // A pattern of note names reads them as notes.
+  assert.deepEqual(notes(seq('0 . . .', { root: '<c2 f2>' }), 1), [53]);
+  // A signal span, read where each note begins: sine from 4 to 14 over the cycle.
+  const s = seq('1 1 1 1', { span: core.sine().range(4, 14), mono: false });
+  const spans = [0, 0.25, 0.5, 0.75].map((x) => Math.round(core.sine().range(4, 14).sample(x / 0.5, 0.5, x)));
+  const want = spans.map((n) => core.seqReach('c minor', { span: n })).map((r) => core.degreeToMidi(r.degree + r.span, 'c minor'));
+  assert.deepEqual(notes(s), want);
+  assert.notEqual(new Set(notes(s)).size, 1, 'the top moves with the signal');
+  // Evaluated: a knob() root is read wherever the knob is set now, and moved without an evaluation.
+  const { sigs, widgets } = evalLines('seq("0 . 1 .", { root: knob(48, 0, 127, 1) })', 0);
+  const knob = widgets.inputs.find((x) => x.kind === 'knob');
+  const row = widgets.inputs.find((x) => x.kind === 'seq');
+  assert.deepEqual(JSON.parse(JSON.stringify(row.opts)), { rootLive: true, rootFrom: knob.at });
+  assert.deepEqual(notes(sigs[0]), [48, 72]);
+  assert.ok(core.setWidgetValue('a', knob.at, 41));
+  assert.deepEqual(notes(sigs[0]), [41, 65]);
+  // ...and the host answers what a driven option reads now, for the head to show.
+  const { widgets: w2 } = evalLines('seq("0 . 1 .", { root: "<36 41>" })', 0);
+  assert.equal(core.widgetOption('a', w2.inputs[0].at, 'root', 1.5), 41);
 });
 
-test('the editor writes the options and the .scale() after the call', () => {
-  const { callArgs, optionWrite, trailingScale, trailingScaleEdit } = core;
+test('mono, the default: each hit takes up its length and pushes the steps after it later', () => {
+  const { seqTimeline, seqPlayStep } = core;
+  // Poly ({ mono: false }): the hold rings on under the hit after it. Mono: the hit after it comes
+  // when it ends - unwritten, or { mono: true }.
+  assert.deepEqual(played(seq('0.5:3 . 0.25 .', POLY), 4), [[0.5, 0, 3], [0.25, 2, 3]]);
+  assert.deepEqual([0, 1, 2].map((c) => played(seq('0.5:3 . 0.25 .'), 4, c)), [0, 1, 2].map((c) => played(seq('0.5:3 . 0.25 .', { mono: true }), 4, c)));
+  const t = seqTimeline('0.5:3 . 0.25 .', true);
+  assert.equal(t.span, 6);
+  assert.deepEqual(t.place, [0, 0, 0, 1, 2, 3]);
+  // A step is still a quarter of the cycle, so a pass of six drifts across it: nothing is left out.
+  const m = seq('0.5:3 . 0.25 .', { mono: true });
+  assert.equal(m.sameEveryCycle, false);
+  assert.deepEqual(played(m, 4, 0), [[0.5, 0, 3]]);
+  assert.deepEqual(played(m, 4, 1), [[0.25, 0, 1], [0.5, 2, 5]]);
+  assert.deepEqual(played(m, 4, 2), [[0.5, 0, 1], [0.25, 2, 3]]);
+  // A repeated hit takes its steps too, struck on each.
+  assert.equal(played(seq('0.5*3 0.9 . .', { mono: true }), 4, 0).length, 4);
+  assert.deepEqual(seqTimeline('0.5*3 0.9 . .', true).notes.map((n) => [n.index, n.length, n.at]), [[0, 1, 0], [1, 1, 0], [2, 1, 0], [3, 1, 1]]);
+  // The example: 16 steps, a pass of 16 + 3 + 2 + 2 = 23, the row's steps in the order they sound.
+  const row = '0 . 0:4 . 0 0 0 0:3 . . . 0:3 . . . .';
+  const ex = seqTimeline(row, true);
+  assert.equal(ex.span, 23);
+  assert.deepEqual(ex.notes.map((n) => [n.index, n.length, n.at]), [[0, 1, 0], [2, 4, 2], [7, 1, 4], [8, 1, 5], [9, 1, 6], [10, 3, 7], [16, 3, 11]]);
+  const steps = Array.from({ length: 23 }, (_, g) => seqPlayStep(row, g / 16, true));
+  assert.deepEqual(steps, [0, 1, 2, 2, 2, 2, 3, 4, 5, 6, 7, 7, 7, 8, 9, 10, 11, 11, 11, 12, 13, 14, 15]);
+  assert.equal(seqPlayStep(row, 23 / 16, true), 0, 'the next pass begins 23 steps in');
+  // The loop only, pushed inside itself; and as written, the playhead is the loop's own steps.
+  assert.deepEqual(seqTimeline('0.9 | 0:2 . | 0.1', true).place, [1, 1, 2]);
+  assert.deepEqual([0, 1, 2, 3].map((g) => seqPlayStep('0.9 | 0:2 . | 0.1', g / 4)), [1, 2, 1, 2]);
+  const { widgets } = evalLines('seq("0 .", { mono: false })\nseq("0 .", { mono: true })\nseq("0 .")', 0);
+  assert.deepEqual(widgets.inputs.map((x) => x.opts), [{ mono: false }, { mono: true }, {}]);
+});
+
+test('the editor writes the options, and reads the .scale() after the call', () => {
+  const { callArgs, optionWrite, trailingScale } = core;
   const apply = (code, e) => (e ? code.slice(0, e.from) + e.text + code.slice(e.to) : code);
   const opt = (code, key, value) => apply(code, optionWrite('seq', callArgs(code, 3), key, value));
-  assert.equal(opt('seq("0 .")', 'octaves', 3), 'seq("0 .", { octaves: 3 })');
-  assert.equal(opt('seq("0 .", { octaves: 3 })', 'octaves', 1), 'seq("0 .", { octaves: 1 })');
-  assert.equal(opt('seq("0 .", { octaves: 3 })', 'octaves', null), 'seq("0 .")');
-  assert.equal(opt('seq("0 .", { octaves: 3 })', 'mono', true), 'seq("0 .", { octaves: 3, mono: true })');
-  assert.equal(opt('seq("0 .", { octaves: 3, mono: true })', 'mono', null), 'seq("0 .", { octaves: 3 })');
-  assert.equal(opt('seq("0 .", { mono: true })', 'mono', null), 'seq("0 .")');
-  const sc = (code, text) => apply(code, trailingScaleEdit(code, callArgs(code, 3).close, text));
-  assert.equal(sc('seq("0 .").synth("Analog")', 'A minor'), 'seq("0 .").scale("A minor").synth("Analog")');
-  assert.equal(sc('seq("0 .").scale("c minor").synth("Analog")', 'Cm9'), 'seq("0 .").scale("Cm9").synth("Analog")');
-  assert.equal(sc('seq("0 .")\n  .scale("c minor")', 'd minor'), 'seq("0 .")\n  .scale("d minor")');
-  assert.equal(sc('seq("0 .").scale("c minor").synth("Analog")', null), 'seq("0 .").synth("Analog")');
-  assert.equal(trailingScale('seq("0 .").synth("x")', 8), null);
+  assert.equal(opt('seq("0 .")', 'root', 48), 'seq("0 .", { root: 48 })');
+  assert.equal(opt('seq("0 .", { root: 48 })', 'span', 12), 'seq("0 .", { root: 48, span: 12 })');
+  assert.equal(opt('seq("0 .", { root: 48, span: 12 })', 'root', 50), 'seq("0 .", { root: 50, span: 12 })');
+  assert.equal(opt('seq("0 .", { root: 48, span: 12 })', 'root', null), 'seq("0 .", { span: 12 })');
+  assert.equal(opt('seq("0 .", { span: 12 })', 'span', null), 'seq("0 .")');
+  assert.equal(opt('seq("0 .")', 'mono', false), 'seq("0 .", { mono: false })');
+  assert.equal(opt('seq("0 .", { root: 48, mono: false })', 'mono', null), 'seq("0 .", { root: 48 })');
+  assert.equal(opt('seq("0 .", { mono: false })', 'mono', null), 'seq("0 .")');
+  const code = 'seq("0 .")\n  .scale("c minor").synth("x")';
+  assert.equal(trailingScale(code, 9).arg.text, '"c minor"');
+  assert.equal(trailingScale('seq("0 .").synth("x")', 9), null);
 });
 
-test('the picker\'s notes: degrees left in written as notes from the root up; a root moved', () => {
-  const { scaleNotesText, transposePitchSet } = core;
-  assert.equal(scaleNotesText('A minor', [0, 2, 4], 1), 'a1 c2 e2');
-  assert.equal(scaleNotesText('c3 minor', [0, 2, 4, 6]), 'c3 eb3 g3 bb3');
-  assert.equal(transposePitchSet('Cm9', 2), 'Dm9');
-  assert.equal(transposePitchSet('c eb g bb', 9, 1), 'a1 c2 e2 g2');
-  assert.equal(transposePitchSet('A minor', 2), null);
-  // Written so, the notes play as the degrees did: the root stays the root.
+test('{ span: 0 }: every hit plays the root, so .s() plays a sample at its own pitch from root 60', () => {
   const notes = (sig) => sig.stepsForCycle(0).filter((e) => e.value != null).map((e) => e.value);
-  assert.deepEqual(notes(seq('0 0.5 1', { octaves: 1 }).scale('a1 c2 e2')), [45, 52, 57]);
+  assert.deepEqual(notes(seq('0 0.5 1', { root: 60, span: 0 })), [60, 60, 60]);
+  assert.deepEqual(seq('0 . 0.5 . 1 . . .', { root: 60, span: 0 }).s('bd').stepsForCycle(0).map((e) => e.cfg.note), [60, 60, 60]);
 });

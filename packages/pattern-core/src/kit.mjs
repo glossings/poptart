@@ -253,3 +253,239 @@ export function kitRowsText(names, rows, indent = '  ') {
   const lines = names.map((n, i) => `${indent}${n}: "${rows[i] ?? ''}"`);
   return `{\n${lines.join(',\n')}\n}`;
 }
+
+// The kits that come built in: eight sounds each, a name and the settings written beside it, in
+// row order, and the kit-wide options some of them set. A built-in is loaded as a kept kit preset
+// is (the web app's Kit window): row i takes sound i's name and settings and keeps its cells, and
+// the kit's pitch, decay, spread and drift are written, or taken out where it has none. Each keeps
+// to the slots' parts - a low sound first, a backbeat second, a short bright one third - so a
+// groove still sits on it, and no level is left at a bare type's own, which is meant for one sound
+// alone.
+const kitPreset = (rows, options = {}) => Object.freeze({
+  sounds: Object.freeze(Object.entries(rows).map(([name, settings]) => Object.freeze({ name, settings: Object.freeze({ ...settings }) }))),
+  options: Object.freeze({ ...options }),
+});
+
+/** The built-in kits by name, each `{ sounds: [{ name, settings }], options }` (widget-calls' kitSoundsOf shape). */
+export const KIT_PRESETS = Object.freeze({
+  // short and dry, every sound clipped, nothing moving
+  tight: kitPreset({
+    thud: { pitch: -14, decay: 0.2, level: 0.55 },
+    rim: { decay: 0.02, level: 0.4 },
+    tick: { decay: 0.01, level: 0.3 },
+    clave: { pitch: 36, decay: 0.03, level: 0.25 },
+    tock: { decay: 0.07, level: 0.4 },
+    block: { decay: 0.07, level: 0.3 },
+    snap: { decay: 0.05, noiselength: 0.04, level: 0.4 },
+    hiss: { noiselength: 0.02, level: 0.25 },
+  }, { spread: 0, drift: 0 }),
+  // crisp and quick: a clicky low, a high snap, a bright short hat
+  snappy: kitPreset({
+    thud: { pitch: -10, decay: 0.18, click: 0.7, level: 0.55 },
+    snap: { pitch: 4, decay: 0.06, noisetone: 5500, noiselength: 0.08, level: 0.45 },
+    tick: { pitch: 30, decay: 0.01, noisetone: 12000, level: 0.3 },
+    rim: { pitch: 18, decay: 0.015, level: 0.35 },
+    clap: { noisetone: 2400, noiselength: 0.05, stutter: 0.25, level: 0.4 },
+    tom: { pitch: 2, decay: 0.1, drop: 6, level: 0.4 },
+    hiss: { noisetone: 11000, noiselength: 0.04, level: 0.25 },
+    clave: { pitch: 42, decay: 0.03, level: 0.25 },
+  }, { decay: 0.7, spread: 0.1 }),
+  // a pitch-dropping boom, a full snare, zaps and a ringing clap
+  electro: kitPreset({
+    boom: { pitch: -16, decay: 0.6, drop: 12, level: 0.55 },
+    snap: { pitch: -7, material: 0.8, decay: 0.2, noise: 0.5, noisetone: 7000, noiselength: 0.19, level: 0.45 },
+    tick: { noisetone: 11000, level: 0.3 },
+    zip: { pitch: 16, drop: 24, level: 0.35 },
+    clap: { noisetone: 1600, noisetail: 0.4, stutter: 0.7, level: 0.4 },
+    tom: { pitch: -6, decay: 0.25, drop: 8, level: 0.4 },
+    hiss: { noisetone: 9000, noiselength: 0.15, level: 0.25 },
+    ping: { pitch: 24, decay: 0.08, level: 0.3 },
+  }),
+  // a long driven boom, a clap and a snare with big tails, an open hat
+  huge: kitPreset({
+    boom: { pitch: -19, decay: 0.9, drop: 8, click: 0.4, drive: 0.3, level: 0.6 },
+    clap: { noisetone: 1300, noisetail: 0.7, stutter: 0.7, level: 0.5 },
+    hiss: { noisetone: 7000, noiselength: 0.25, noisetail: 0.4, level: 0.25 },
+    snap: { pitch: -2, material: 0.8, decay: 0.2, noisetone: 6000, noiselength: 0.1, noisetail: 0.8, level: 0.4 },
+    tom: { pitch: -12, decay: 0.5, drop: 6, level: 0.45 },
+    tick: { level: 0.3 },
+    ping: { pitch: 12, decay: 0.5, level: 0.25 },
+    bell: { level: 0.3 },
+  }, { decay: 1.3 }),
+  // a long sub boom under a stuttered clap and needle-thin ticks
+  subby: kitPreset({
+    boom: { pitch: -24, decay: 2, drop: 4, cutoff: 120, level: 0.65 },
+    clap: { noisetone: 1100, noisetail: 0.3, stutter: 0.6, level: 0.45 },
+    tick: { pitch: 34, decay: 0.01, level: 0.3 },
+    hiss: { noisetone: 8000, noiselength: 0.2, level: 0.25 },
+    rim: { pitch: 6, decay: 0.04, level: 0.35 },
+    tom: { pitch: -14, decay: 0.6, drop: 10, level: 0.45 },
+    snap: { pitch: 2, noisetone: 5000, level: 0.35 },
+    ping: { pitch: 19, decay: 0.2, level: 0.25 },
+  }),
+  // a rounded short boom, a low rim, soft congas, slow drift
+  deep: kitPreset({
+    boom: { pitch: -17, decay: 0.6, drop: 3, cutoff: 200, level: 0.6 },
+    rim: { pitch: 2, decay: 0.04, noisetone: 1800, level: 0.35 },
+    hiss: { noisetone: 7000, noiselength: 0.05, level: 0.3 },
+    conga: { pitch: -6, decay: 0.4, level: 0.4 },
+    clap: { noisetone: 1000, noisetail: 0.5, level: 0.4 },
+    bongo: { pitch: 2, decay: 0.12, level: 0.35 },
+    tock: { pitch: -2, level: 0.35 },
+    ping: { pitch: 15, decay: 0.25, level: 0.25 },
+  }, { drift: 0.3 }),
+  // everything long and a little low, the snare trailing off
+  dub: kitPreset({
+    boom: { pitch: -22, decay: 1.2, level: 0.6 },
+    rim: { pitch: 5, decay: 0.06, level: 0.4 },
+    hiss: { noisetone: 6000, noiselength: 0.12, level: 0.25 },
+    tom: { pitch: -16, decay: 0.7, level: 0.5 },
+    conga: { pitch: -10, decay: 0.8, level: 0.45 },
+    clave: { pitch: 30, decay: 0.08, level: 0.25 },
+    snap: { pitch: -8, noisetone: 1800, noiselength: 0.2, noisetail: 0.5, level: 0.35 },
+    ping: { pitch: 7, decay: 0.4, level: 0.3 },
+  }, { pitch: -3, decay: 1.5 }),
+  // a long driven low with a second rumbling one under it
+  rumble: kitPreset({
+    boom: { pitch: -24, decay: 1.6, cutoff: 200, drive: 0.5, level: 0.55 },
+    rim: { pitch: 8, level: 0.4 },
+    tick: { decay: 0.02, noisetone: 7000, level: 0.3 },
+    thud: { pitch: -20, decay: 0.9, cutoff: 300, drive: 0.6, level: 0.45 },
+    clap: { noisetone: 1000, noisetail: 0.5, level: 0.4 },
+    hiss: { noiselength: 0.08, level: 0.25 },
+    tock: { pitch: 0, level: 0.35 },
+    zip: { pitch: 0, cutoff: 600, level: 0.3 },
+  }, { decay: 1.2 }),
+  // struck metal: ringing, FM-bent and driven
+  metal: kitPreset({
+    boom: { pitch: -20, fm: 0.3, fmratio: 0.5, drive: 0.7, level: 0.45 },
+    snap: { ring: 1, material: 0.5, noisetone: 2200, drive: 0.6, level: 0.4 },
+    tick: { pitch: 34, material: 0.5, ring: 1, fm: 0.6, fmratio: 3.3, level: 0.3 },
+    bell: { decay: 0.6, ring: 1, fm: 0.7, fmratio: 1.41, level: 0.35 },
+    zip: { drive: 0.6, level: 0.35 },
+    block: { material: 0.5, ring: 0.9, fm: 0.5, fmratio: 2.2, level: 0.3 },
+    tock: { drive: 0.8, level: 0.35 },
+    hiss: { noisetone: 5000, noiselength: 0.3, drive: 0.5, level: 0.25 },
+  }),
+  // every sound pushed hard into the saturator
+  crunch: kitPreset({
+    thud: { pitch: -15, decay: 0.4, drive: 0.9, level: 0.35 },
+    snap: { noisetone: 2500, noiselength: 0.15, drive: 0.9, level: 0.35 },
+    hiss: { noisetone: 6000, noiselength: 0.05, drive: 0.8, level: 0.3 },
+    tom: { pitch: -8, drive: 0.9, level: 0.35 },
+    tock: { pitch: -3, cutoff: 1200, drive: 1, level: 0.3 },
+    clap: { noisetone: 1500, drive: 0.8, level: 0.35 },
+    zip: { pitch: 4, drive: 0.9, level: 0.3 },
+    block: { pitch: 22, drive: 0.7, level: 0.3 },
+  }),
+  // tiny clicks and blips, high and scattered
+  glitch: kitPreset({
+    thud: { pitch: -10, decay: 0.08, drop: 12, level: 0.5 },
+    snap: { decay: 0.03, noiselength: 0.02, stutter: 1, level: 0.4 },
+    tick: { pitch: 40, decay: 0.01, level: 0.3 },
+    zip: { pitch: 30, decay: 0.03, drop: 24, level: 0.3 },
+    hiss: { noisetone: 14000, noiselength: 0.01, level: 0.3 },
+    clave: { pitch: 46, decay: 0.015, level: 0.25 },
+    ping: { pitch: 36, decay: 0.02, fm: 0.8, fmratio: 7, level: 0.25 },
+    block: { pitch: 34, decay: 0.03, level: 0.3 },
+  }, { spread: 0.5 }),
+  // pitch dives and FM zaps, nothing acoustic
+  laser: kitPreset({
+    boom: { pitch: -14, drop: 24, decay: 0.5, level: 0.5 },
+    zip: { level: 0.4 },
+    tick: { pitch: 42, drop: 24, fm: 0.8, fmratio: 6.5, level: 0.25 },
+    ping: { pitch: 30, drop: 24, decay: 0.15, fm: 0.5, fmratio: 1.5, level: 0.3 },
+    tom: { pitch: 0, drop: 24, decay: 0.2, fm: 0.6, fmratio: 0.5, level: 0.35 },
+    tock: { pitch: 10, filtersweep: 72, resonance: 0.9, decay: 0.2, level: 0.3 },
+    bell: { drop: 12, fm: 0.9, fmratio: 7, decay: 0.3, level: 0.25 },
+    clave: { pitch: 20, drop: 24, fm: 0.4, fmratio: 2, decay: 0.1, level: 0.3 },
+  }),
+  // small and high, plastic and tinny
+  toy: kitPreset({
+    thud: { pitch: -4, decay: 0.12, level: 0.5 },
+    snap: { pitch: 8, decay: 0.04, noisetone: 6000, level: 0.35 },
+    clave: { pitch: 44, decay: 0.03, level: 0.25 },
+    ping: { pitch: 31, decay: 0.1, level: 0.3 },
+    block: { pitch: 36, decay: 0.08, level: 0.3 },
+    bongo: { pitch: 16, decay: 0.08, level: 0.35 },
+    zip: { pitch: 24, decay: 0.05, drop: 10, level: 0.3 },
+    bell: { pitch: 31, decay: 0.15, level: 0.25 },
+  }, { pitch: 5 }),
+  // muffled and gritty, wandering in pitch and time
+  dusty: kitPreset({
+    doum: { pitch: -12, decay: 0.5, cutoff: 900, drive: 0.3, level: 0.5 },
+    snap: { pitch: -5, noisetone: 2000, cutoff: 3000, drive: 0.4, level: 0.45 },
+    hiss: { noisetone: 5000, noiselength: 0.05, cutoff: 7000, level: 0.7 },
+    conga: { cutoff: 1200, drive: 0.4, level: 0.4 },
+    block: { pitch: 20, cutoff: 2500, level: 0.5 },
+    clap: { noisetone: 900, cutoff: 2500, level: 0.4 },
+    tom: { cutoff: 800, drive: 0.5, level: 0.4 },
+    tock: { drive: 0.5, level: 0.35 },
+  }, { spread: 0.4, drift: 0.6 }),
+  // soft and round: no stick, everything lowpassed
+  felt: kitPreset({
+    doum: { pitch: -14, decay: 0.45, click: 0, cutoff: 500, level: 0.6 },
+    snap: { pitch: -6, click: 0, noisetone: 1500, cutoff: 2500, level: 0.8 },
+    hiss: { click: 0, noisetone: 3500, noiselength: 0.06, cutoff: 4500, level: 0.7 },
+    tom: { pitch: -9, click: 0, cutoff: 600, level: 0.5 },
+    conga: { click: 0, cutoff: 900, level: 0.45 },
+    ping: { pitch: 12, click: 0, decay: 0.3, level: 0.3 },
+    block: { pitch: 17, click: 0, cutoff: 1500, level: 0.7 },
+    clap: { noisetone: 800, cutoff: 1500, level: 0.7 },
+  }, { spread: 0.1, drift: 0.3 }),
+  // mostly noise: breathy lows, washes and sizzles
+  airy: kitPreset({
+    thud: { pitch: -12, noise: 0.5, noisetone: 300, noiselength: 0.2, level: 0.65 },
+    clap: { noisetone: 2600, noisetail: 0.6, stutter: 0.2, level: 0.4 },
+    hiss: { noisetone: 12000, noiselength: 0.05, level: 0.35 },
+    snap: { noise: 1, noisetone: 900, noiselength: 0.3, level: 0.35 },
+    rim: { noise: 1, noisetone: 4000, noiselength: 0.1, level: 0.35 },
+    tick: { noise: 1, noisetone: 4500, noiselength: 0.4, noisetail: 0.3, level: 0.2 },
+    tock: { noise: 0.9, noisetone: 1500, noiselength: 0.08, level: 0.35 },
+    clave: { noise: 1, noisetone: 14000, noiselength: 0.15, level: 0.25 },
+  }),
+  // wooden bars and skins: a log drum, claves, blocks, congas
+  wood: kitPreset({
+    doum: { pitch: -12, decay: 0.5, level: 0.55 },
+    rim: { pitch: 12, material: 1, edge: 0.45, ring: 0.5, decay: 0.1, level: 0.4 },
+    clave: { pitch: 35, decay: 0.07, level: 0.3 },
+    block: { pitch: 24, level: 0.35 },
+    conga: { level: 0.45 },
+    bongo: { level: 0.4 },
+    tock: { cutoff: 1500, level: 0.35 },
+    tom: { pitch: -4, material: 0.9, decay: 0.25, level: 0.4 },
+  }),
+  // hand drums: congas, bongos, a hand clap and a shaker, loose
+  hand: kitPreset({
+    conga: { pitch: -12, decay: 0.6, level: 0.55 },
+    clap: { noisetone: 1200, stutter: 0.5, noisetail: 0.1, level: 0.45 },
+    hiss: { noisetone: 6500, noiselength: 0.08, level: 0.35 },
+    bongo: { pitch: 6, decay: 0.2, level: 0.4 },
+    doum: { pitch: -6, decay: 0.4, level: 0.45 },
+    tom: { pitch: -2, material: 0.95, edge: 0.4, ring: 0.4, decay: 0.3, level: 0.4 },
+    snap: { pitch: 6, material: 0.9, edge: 0.4, noisetone: 2500, level: 0.35 },
+    block: { pitch: 30, level: 0.3 },
+  }, { spread: 0.5, drift: 0.3 }),
+  // pitched skins and bars on one key, ringing
+  tuned: kitPreset({
+    doum: { pitch: -12, decay: 0.9, level: 0.5 },
+    block: { pitch: 19, ring: 0.6, decay: 0.3, level: 0.35 },
+    clave: { pitch: 31, decay: 0.08, level: 0.25 },
+    ping: { pitch: 24, decay: 0.6, level: 0.3 },
+    bell: { pitch: 28, decay: 0.7, fm: 0.2, level: 0.3 },
+    tom: { pitch: -5, material: 0.85, ring: 0.8, decay: 0.8, level: 0.4 },
+    bongo: { pitch: 7, ring: 0.8, decay: 0.35, level: 0.35 },
+    conga: { pitch: 0, ring: 0.5, decay: 0.6, level: 0.4 },
+  }),
+  // inharmonic bells and gongs
+  chime: kitPreset({
+    doum: { pitch: -12, ring: 0.6, fm: 0.3, fmratio: 2.71, decay: 0.8, level: 0.45 },
+    block: { pitch: 22, material: 0.5, ring: 0.9, fm: 0.3, fmratio: 3.5, level: 0.3 },
+    clave: { pitch: 40, ring: 1, material: 0.5, fm: 0.4, fmratio: 4.2, decay: 0.15, level: 0.2 },
+    bell: { level: 0.3 },
+    ping: { pitch: 26, fm: 0.5, fmratio: 2.4, decay: 0.5, level: 0.25 },
+    tom: { pitch: 2, material: 0.5, ring: 1, fm: 0.4, fmratio: 1.41, decay: 0.9, level: 0.3 },
+    bongo: { pitch: 12, material: 0.5, ring: 1, fm: 0.3, fmratio: 2.76, decay: 0.6, level: 0.3 },
+    zip: { pitch: 19, drop: 0, fm: 0.6, fmratio: 3.14, decay: 0.4, cutoff: 6000, level: 0.25 },
+  }),
+});

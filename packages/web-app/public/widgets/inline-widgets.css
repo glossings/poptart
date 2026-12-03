@@ -351,6 +351,18 @@ body.iw-learn .iw-fold.iw-learning .iw-bars {
   pointer-events: none;
   z-index: 1;
 }
+/* The step playing now, over the ruler and its loop bar: a quiet wash of the text color, moved
+   from step to step while the deck plays, so where the cycle is shows with or without hits. */
+.iw-acid-playhead {
+  position: absolute;
+  top: 0;
+  height: 14px;
+  box-sizing: border-box;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--text) 30%, transparent);
+  pointer-events: none;
+  z-index: 2;
+}
 /* Steps outside the loop are kept, and drawn faint. */
 .iw-acid-notes .iw-cell.out,
 .iw-acid-row .iw-cell.out {
@@ -385,45 +397,7 @@ body.iw-learn .iw-fold.iw-learning .iw-bars {
   cursor: ns-resize;
   overflow: hidden;
 }
-/* The second line of the head: the scale picker's root and mode, the octaves slider and mono; the
-   scale's degrees under it, sharing the widget's width so a scale of more steps moves nothing. */
-.CodeMirror-widget .iw-seq .scale-pick {
-  display: flex;
-  gap: 4px;
-  flex: 2 1 0;
-  min-width: 0;
-}
-.CodeMirror-widget .iw-seq select {
-  padding: 1px 30px 1px 6px;
-  background-position: right 10px center;
-  font-size: 11px;
-  line-height: 14px;
-  border-radius: 4px;
-}
-.CodeMirror-widget .iw-seq .scale-root {
-  flex: none;
-  width: 64px;
-}
-.CodeMirror-widget .iw-seq .scale-mode {
-  flex: 1 1 0;
-  min-width: 0;
-}
-.iw-seq-degrees {
-  display: flex;
-  gap: 2px;
-  min-width: 100%;
-}
-.CodeMirror-widget .iw-seq-degrees .scale-degree {
-  flex: 1 1 0;
-  min-width: 0;
-  padding: 0;
-  font-size: 9px;
-  line-height: 12px;
-  font-family: var(--mono);
-  color: var(--text-dim);
-  overflow: hidden;
-}
-.CodeMirror-widget .iw-seq-degrees .scale-degree.on,
+/* The second line of the head: the root and span sliders, and mono, lit while it is on. */
 .CodeMirror-widget .iw-seq-mono.on {
   color: var(--accent);
   border-color: var(--accent);

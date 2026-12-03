@@ -568,42 +568,12 @@ export function midiToDegree(midi, scaleName) {
   return best;
 }
 
-// A MIDI note as a note name with its octave (c3 = 60), flats for the black keys but F#.
-const midiName = (midi) => {
-  const m = Math.round(midi);
-  return `${PITCH_NAMES[((m % 12) + 12) % 12]}${Math.floor(m / 12) - 2}`;
-};
-
-// `scaleName` with its root in `octave` when it names none of its own; as written otherwise.
-const placedAt = (scaleName, octave) => (octave == null || scaleParts(scaleName).octave != null ? String(scaleName).trim() : scaleAtOctave(scaleName, octave));
-
 /**
- * Some degrees of a scale written out as notes, a list `.scale()` reads (see pitchSetOf): each
- * degree's note with its octave, from the root up, so the root stays the lowest. A scale that names
- * no octave is placed with its root in `octave` (none: octave 3, as a scale name is read).
- * `scaleNotesText("A minor", [0, 2, 4], 1)` -> "a1 c2 e2".
+ * A MIDI note as its name with its octave, the way this package names notes (c3 = 60): "C2",
+ * "Eb3", "F#1" - flats for the black keys but F#.
  */
-export function scaleNotesText(scaleName, degrees, octave = null) {
-  const placed = placedAt(scaleName, octave);
-  const size = parseScaleName(placed).intervals.length;
-  const picked = [...new Set(degrees.map((d) => Math.round(d)).filter((d) => d >= 0 && d < size))].sort((a, b) => a - b);
-  return picked.map((d) => midiName(degreeToMidi(d, placed))).join(' ');
-}
-
-/**
- * A chord name or a list of notes with its root moved to pitch class `pc` (0 is C), the rest moved
- * with it: a chord keeps its name ("Cm9" -> "Dm9"), notes are written out with their octaves, the
- * root in the octave it was in - placed in `octave` first when the text names none. Null for a
- * text that is neither (a scale name's root is its first word, see scaleParts).
- */
-export function transposePitchSet(text, pc, octave = null) {
-  const set = pitchSetOf(text);
-  if (!set) return null;
-  const t = String(text).trim();
-  const chord = /^([a-gA-G])([#b]*)(.*)$/.exec(t);
-  if (chord && !/\s/.test(t)) return `${PITCH_NAMES[((Math.round(pc) % 12) + 12) % 12].replace(/^./, (c) => c.toUpperCase())}${chord[3]}`;
-  const placed = pitchSetOf(placedAt(t, octave)) ?? set;
-  const root = Math.round(placed.rootMidi);
-  const to = root - (((root % 12) + 12) % 12) + (((Math.round(pc) % 12) + 12) % 12);
-  return placed.intervals.map((iv) => midiName(to + iv)).join(' ');
+export function midiNoteName(midi) {
+  const m = Math.round(Number(midi));
+  const name = PITCH_NAMES[((m % 12) + 12) % 12];
+  return `${name[0].toUpperCase()}${name.slice(1)}${Math.floor(m / 12) - 2}`;
 }

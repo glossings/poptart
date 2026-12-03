@@ -1,9 +1,9 @@
 // A scale picker: a root and a mode side by side, and a cell for each degree of the scale in force.
 //
 // Drawn by a device window's control that takes a scale (client.js's deviceScaleWidget, the
-// Resonator's Scale and its Degrees) and by seq()'s head (inline-widgets.mjs). The picker only
-// draws and reports: each caller says what the scale in force is, and does the writing - into a
-// `.param()` for a device, into the `.scale()` after the call for seq().
+// Resonator's Scale and its Degrees). The picker only draws and reports: its caller says what the
+// scale in force is, and does the writing - into a `.param()`. seq()'s head reads what a scale
+// written as a pattern looks like from here (SCALE_PATTERNED).
 //
 // `notes` is pattern-core's notes.mjs (or anything with its modeNames, scaleParts and noteToMidi).
 

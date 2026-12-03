@@ -5411,13 +5411,17 @@ document.addEventListener('scroll', () => {
  *
  * A Kit a kit() plays is the exception: its sounds are the call's, so its presets are too (see the
  * Kit window's presets). Choosing one rewrites the kit() call's sounds, a name that matches nothing
- * saves the sounds under it, and "none" puts them back to what their names give.
+ * saves the sounds under it, and "none" puts them back to what their names give. The kits that
+ * come built in are listed after the kept ones (kitPresetRows).
  */
 function devicePresetPicker(trackLabel, slot, panel) {
   const { ed: host, label } = deckTrackParts(trackLabel);
-  const shipped = new Set(panel.presets ?? []);
   const NONE = '(none)';
   const kitSounds = panel.id === KIT_PRESET_SCOPE && slot === 0 && !!kitCallFor(trackLabel);
+  const shipped = new Set(panel.presets ?? []);
+  // A built-in kit is one by that name that no kept preset shadows.
+  const kitBuiltInNow = (id) => kitSounds && !!kitBuiltIn(id)
+    && !presetDefs.findDef(host.getValue(), id, KIT_PRESET_SCOPE) && !presetDefs.inLibrary(id, KIT_PRESET_SCOPE);
   const make = (tag, cls, text) => {
     const el = document.createElement(tag);
     if (cls) el.className = cls;
@@ -5456,15 +5460,23 @@ function devicePresetPicker(trackLabel, slot, panel) {
   const reg = {
     label: 'preset',
     libraryNote: presetDefs.libraryNote,
-    allIds: () => [
-      { id: NONE, scope: scope(), note: '', own: false, none: true },
-      ...presets(() => presetDefs.allIds(scope(), host.getValue()))
-        .map((r) => (!r.own && shipped.has(r.id) ? { ...r, note: 'built-in' } : r)),
-    ],
-    pinState: (id, sc) => (id === NONE || shipped.has(id) ? 'none' : presets(() => presetDefs.pinState(id, sc))),
+    allIds: () => {
+      const rows = presets(() => presetDefs.allIds(scope(), host.getValue()))
+        .map((r) => (!r.own && shipped.has(r.id) ? { ...r, note: 'built-in' } : r));
+      return [{ id: NONE, scope: scope(), note: '', own: false, none: true }, ...(kitSounds ? kitPresetRows(rows, scope()) : rows)];
+    },
+    pinState: (id, sc) => (id === NONE || shipped.has(id) || kitBuiltInNow(id) ? 'none' : presets(() => presetDefs.pinState(id, sc))),
     pin: (id, sc) => presets(() => presetDefs.pin(id, sc)),
     unpin: (id, sc) => presets(() => presetDefs.unpin(id, sc)),
-    duplicate: (id, sc) => (id === NONE ? null : presets(() => presetDefs.duplicate(id, sc))),
+    duplicate: (id, sc) => {
+      if (id === NONE) return null;
+      if (kitBuiltInNow(id)) {
+        duplicateKitBuiltIn(trackLabel, id);
+        showNow();
+        return null;
+      }
+      return presets(() => presetDefs.duplicate(id, sc));
+    },
     remove: (id, sc) => presets(() => presetDefs.remove(id, sc)),
     rename: () => {},
   };
@@ -5511,10 +5523,8 @@ function devicePresetPicker(trackLabel, slot, panel) {
   // the last to the first; from none, the first (or the last, going back).
   const step = (dir) => {
     if (now().driven) return;
-    const ids = [...new Set(reg.allIds().filter((r) => !r.none).map((r) => r.id))];
-    if (!ids.length) return;
-    const at = ids.indexOf(now().name ?? '');
-    choose(ids[at < 0 ? (dir > 0 ? 0 : ids.length - 1) : (at + dir + ids.length) % ids.length]);
+    const to = presetStepId(reg.allIds(), now().name, dir);
+    if (to != null) choose(to);
   };
   prev.addEventListener('click', () => step(-1));
   next.addEventListener('click', () => step(1));
@@ -5555,11 +5565,23 @@ function devicePresetPicker(trackLabel, slot, panel) {
       btn.disabled = prev.disabled = next.disabled = true;
     } else {
       name.value = on ?? NONE;
-      name.title = on ? `${on}${shipped.has(on) ? ' - built in' : ''}` : 'no preset';
+      name.title = on ? `${on}${shipped.has(on) || kitBuiltInNow(on) ? ' - built in' : ''}` : 'no preset';
     }
   }
   showNow();
   return { el: wrap };
+}
+
+/**
+ * The preset a picker's ‹ or › goes to from `on` (null for none): the one either side of it in the
+ * list's order (`rows`, the picker's own, "(none)" left out), round from the last to the first;
+ * from none, or one not listed, the first (or the last, going back). Null for an empty list.
+ */
+function presetStepId(rows, on, dir) {
+  const ids = [...new Set(rows.filter((r) => !r.none).map((r) => r.id))];
+  if (!ids.length) return null;
+  const at = ids.indexOf(on ?? '');
+  return ids[at < 0 ? (dir > 0 ? 0 : ids.length - 1) : (at + dir + ids.length) % ids.length];
 }
 
 function deviceShapePicker(trackLabel, slot, widget, showValue) {
@@ -8992,9 +9014,40 @@ function kitWindowParts(trackLabel, slot, sectionEl, widgetsEl) {
 // keeps its own cells, and the kit-wide options are set, or taken out where the preset has none.
 // "(none)" in the picker puts the sounds back to what their names give: every row written plain
 // and those four options taken out. Each is one undo step, and heard.
+//
+// The kits that come built in are pattern-core's KIT_PRESETS, the same on both builds. They are
+// listed after the kept ones, marked built in, and load by the same rule; a kept preset of the
+// same name, the buffer's or the library's, wins over one.
 // ---------------------------------------------------------------------------------------------
 
 const KIT_PRESET_SCOPE = 'Kit';
+
+/** The built-in kit `id` - `{ sounds, options }` as a kept preset holds them - or null. */
+function kitBuiltIn(id) {
+  const all = inlineWidgetsMod?.calls?.KIT_PRESETS ?? {};
+  return Object.hasOwn(all, id) ? all[id] : null;
+}
+
+/** A preset picker's rows with the built-in kits after them, each one no row already names. */
+function kitPresetRows(rows, scope) {
+  const listed = new Set(rows.map((r) => r.id));
+  const builtIns = Object.keys(inlineWidgetsMod?.calls?.KIT_PRESETS ?? {}).filter((id) => !listed.has(id));
+  return [...rows, ...builtIns.map((id) => ({ id, scope, note: 'built-in', own: false }))];
+}
+
+/** Copies built-in kit `id` into a track's buffer as a kept preset, under the next free name. */
+function duplicateKitBuiltIn(trackLabel, id) {
+  const kit = kitCallFor(trackLabel);
+  const builtIn = kitBuiltIn(id);
+  if (!kit || !builtIn) return false;
+  const stem = id.replace(/\d+$/, '') || id;
+  const to = freshDefId(stem, (name) => !!kitBuiltIn(name) || !!presetDefs.findDef(kit.code, name, KIT_PRESET_SCOPE) || presetDefs.inLibrary(name, KIT_PRESET_SCOPE), 'preset');
+  const edit = presetDefs.defsEdit(kit.code, [to], () => `${JSON.stringify(KIT_PRESET_SCOPE)}, ${JSON.stringify(kitPresetState(builtIn))}`);
+  applyBufferEdits([edit], 'kitpreset', kit.ed);
+  refoldAll(kit.ed);
+  logLine(`${trackLabel}: preset "${to}" is a copy of the built-in kit "${id}"`, 'ok');
+  return true;
+}
 // The preset each track's kit was last put on from the library, which the buffer has no copy of to
 // compare with: shown as the one on while the kit still sounds as it did.
 const kitPresetLoaded = new Map();
@@ -9038,7 +9091,12 @@ function kitPresetNow(trackLabel) {
     if (def.scope === KIT_PRESET_SCOPE && sounds(kitPresetOf(presetDefParts(kit.code, def).state))) return def.id;
   }
   const last = kitPresetLoaded.get(trackLabel);
-  return last && sounds(last.kit) ? last.id : null;
+  if (last && sounds(last.kit)) return last.id;
+  // A built-in one, unless a kept preset goes by its name.
+  for (const [id, p] of Object.entries(calls.KIT_PRESETS ?? {})) {
+    if (sounds(p) && !presetDefs.findDef(kit.code, id, KIT_PRESET_SCOPE) && !presetDefs.inLibrary(id, KIT_PRESET_SCOPE)) return id;
+  }
+  return null;
 }
 
 /** Gives a track's kit() the sounds `sounds` describes, as one undo step, and has it heard. */
@@ -9070,19 +9128,20 @@ function restoreKitDefaults(trackLabel) {
     `${trackLabel}: kit sounds back to their defaults`);
 }
 
-/** Puts a track's kit on preset `id`: the buffer's definition, or the library's. */
+/** Puts a track's kit on preset `id`: the buffer's definition, the library's, or a built-in kit. */
 async function loadKitPreset(trackLabel, id) {
   const { ed } = deckTrackParts(trackLabel);
   if (!ed) return false;
   const code = ed.getValue();
   const def = presetDefs.findDef(code, id, KIT_PRESET_SCOPE);
+  const builtIn = def || presetDefs.inLibrary(id, KIT_PRESET_SCOPE) ? null : kitBuiltIn(id);
   let state = def ? presetDefParts(code, def).state : null;
-  if (!def) {
+  if (!def && !builtIn) {
     const src = await presetDefs.librarySource(id, KIT_PRESET_SCOPE);
     if (!src) return false;
     state = idLiteralValue(splitFirstArg(src.body)[1].trim()) ?? '';
   }
-  const kit = kitPresetOf(state);
+  const kit = builtIn ?? kitPresetOf(state);
   if (!kit) {
     logLine(`preset "${id}" holds no kit sounds`, true);
     return false;
@@ -43267,6 +43326,7 @@ function openEditorMenu(ed, e) {
         kit: "each row's hits somewhere else",
         shiftreg: 'as many hits as now, somewhere else',
         acid: 'a new line',
+        seq: 'new heights for the hits, the rhythm kept',
       }[widgetHit.kind];
       items.unshift(['randomize', () => { fold.randomize(); ed.focus(); }, what]);
     }

@@ -9,20 +9,35 @@
 // The heights are notes the way acid()'s are (see signal.mjs's acidLine). The row is what the music
 // reads; the widget's euclid and its tap button only rewrite it.
 //
-// Kept dependency-free like acid.mjs, but for mini's euclid layout: the editor draws and writes the
-// row with this same code.
+// Kept dependency-free like acid.mjs, but for mini's euclid layout and notes.mjs's reading of
+// scales: the editor draws and writes the row with this same code.
 
 import { euclidHits } from './mini.mjs';
 import { acidLoop } from './acid.mjs';
+import { degreeToMidi, midiToDegree, scaleSize } from './notes.mjs';
 
 /** How many steps seq() with no row has. */
 export const SEQ_DEFAULT_STEPS = 16;
 
-/** `{ octaves }`: how many octaves of the scale the heights reach over, 0 to 1 - whole ones. */
-export const SEQ_OCTAVES = Object.freeze({ min: 1, max: 4, default: 2 });
+/** Where a row's heights start when its call says no `{ root }`: C3 (60), where a sample plays at its own pitch. */
+export const SEQ_ROOT = 60;
 
-/** The octave a scale that names none has its root in: acid()'s register (signal.mjs's ACID_ROOT_OCTAVE). */
-export const SEQ_ROOT_OCTAVE = 1;
+/**
+ * The note a row's height 0 plays, and how many steps of `scaleName` its height 1 is above it:
+ * `{ root, degree, span }` - `root` the note it starts on and `degree` that note's degree of the
+ * scale. `root` is a MIDI note; one not in the scale is the scale's next note up (a scale name's
+ * own root only says which notes it has). `span` counts steps of the scale - semitones of
+ * "chromatic", seven an octave of a mode, a tuning's own steps, each note of a list of notes - and
+ * is two octaves of it when not given. What signal.mjs's seqLine plays, and the head shows.
+ */
+export function seqReach(scaleName, { root = null, span = null } = {}) {
+  const r = root !== null && Number.isFinite(Number(root)) ? Number(root) : SEQ_ROOT;
+  let degree = midiToDegree(r, scaleName);
+  while (degreeToMidi(degree, scaleName) < r - 1e-6) degree++;
+  while (degreeToMidi(degree - 1, scaleName) >= r - 1e-6) degree--;
+  const reach = span !== null && Number.isFinite(Number(span)) ? Math.max(0, Math.round(Number(span))) : 2 * scaleSize(scaleName);
+  return { root: degreeToMidi(degree, scaleName), degree, span: reach };
+}
 
 const TOKEN = /^(\d*\.?\d+)(?:([:*])(\d+))?$/;
 
@@ -80,25 +95,57 @@ export function seqNotes(steps) {
 }
 
 /**
- * The notes a loop of `span` steps plays as one voice (`{ mono: true }`): a note sounds until the
- * next one begins, round the loop - the next pass's first note cuts off one still ringing at the
- * loop's end. Where two begin together, the hit written on that step wins over a strike of an
- * earlier one struck again, and of two strikes the later-written hit's. `notes` are seqNotes'.
+ * How a row plays a pass of its loop (the whole row when it has none), step by step: `{ total,
+ * from, to, span, place, starts, notes }`. A step is 1/`total` (the whole row's count) of a cycle
+ * either way, and a pass is `span` of them, over and over from cycle 0.
+ *
+ * Mono - seq()'s own way, unless its call says `{ mono: false }` - plays one note at a time by
+ * pushing: a hit takes up as many steps as it is long - a held note sounding through them, a
+ * repeated one struck on each - and everything after it comes that much later, so a pass is the
+ * rests plus each hit's length and the line drifts across the cycle when that is not the row's
+ * count. Nothing is left out. Poly is the row on its grid: a pass is the loop's own steps, each hit
+ * on its step, a long one ringing over the steps after it.
+ *
+ * `place[k]` is the row step sounding `k` steps into a pass, and `starts[k]` whether that step of
+ * the pass is where it begins; `notes` are the pass's notes, `{ index, length, value, at }` with
+ * `index` the step of the pass each begins on and `at` its hit's step, counted from the loop's first.
  */
-export function seqMonoNotes(notes, span) {
-  const n = Math.max(1, span);
-  const mod = (x) => ((x % n) + n) % n;
-  const won = new Map(); // place in the loop -> the note that sounds there
-  for (const nt of notes) {
-    const was = won.get(mod(nt.index));
-    const own = (x) => x.at === x.index;
-    if (!was || (own(nt) && !own(was)) || (own(nt) === own(was) && nt.at > was.at)) won.set(mod(nt.index), nt);
+export function seqTimeline(text, mono = false) {
+  const steps = parseSeqRow(text);
+  const { from, to } = acidLoop(text);
+  const total = steps.length || 1;
+  const place = [];
+  const starts = [];
+  const notes = [];
+  if (!mono) {
+    for (let i = from; i < to; i++) {
+      place.push(i);
+      starts.push(true);
+    }
+    notes.push(...seqNotes(steps.slice(from, to)));
+  } else {
+    for (let i = from; i < to; i++) {
+      const s = steps[i];
+      const at = place.length;
+      const len = s.kind === 'on' ? s.length : 1;
+      for (let k = 0; k < len; k++) {
+        place.push(i);
+        starts.push(k === 0);
+      }
+      if (s.kind !== 'on') continue;
+      if (s.repeat) for (let k = 0; k < len; k++) notes.push({ index: at + k, length: 1, value: s.value, at: i - from });
+      else notes.push({ index: at, length: len, value: s.value, at: i - from });
+    }
   }
-  const places = [...won.keys()];
-  return [...won.values()].sort((a, b) => a.index - b.index).map((nt) => {
-    const next = Math.min(...places.map((p) => mod(p - nt.index) || n));
-    return { ...nt, length: Math.min(nt.length, next) };
-  });
+  return { total, from, to, span: place.length || 1, place, starts, notes };
+}
+
+/** The row step sounding at cycle position `pos`, as seqTimeline lays the row out: what the loop ruler's playhead marks. */
+export function seqPlayStep(text, pos, mono = false) {
+  const t = seqTimeline(text, mono);
+  if (!t.place.length) return null;
+  const g = Math.floor(Number(pos) * t.total + 1e-9);
+  return t.place[((g % t.span) + t.span) % t.span];
 }
 
 // `edits` ({ from, to, text }, in order, not overlapping) applied to `src`.
@@ -191,6 +238,24 @@ export function rotateSeqLoop(text, by) {
   return applyEdits(src, edits);
 }
 
+/**
+ * The row with a new height for every hit in its loop (the whole row when it has none), thrown at
+ * random from 0 to 1: each hit's length and repeat, the steps that are off, the steps outside the
+ * loop and the marks stay as written. `random` is the generator, for tests.
+ */
+export function randomSeqHeights(text, random = Math.random) {
+  const src = String(text ?? '');
+  const steps = parseSeqRow(src);
+  const { from, to } = acidLoop(src);
+  const edits = [];
+  for (let i = from; i < to; i++) {
+    const s = steps[i];
+    if (s?.kind !== 'on') continue;
+    edits.push({ from: s.from, to: s.to, text: seqToken({ ...s, value: random() }) });
+  }
+  return applyEdits(src, edits);
+}
+
 /** The hits in the loop (the whole row when it has none): what the euclid's pulses read as. */
 export function seqLoopHits(text) {
   const steps = parseSeqRow(text);
@@ -243,65 +308,42 @@ export function seqDensityRow(text, amount) {
 // ---------------------------------------------------------------------------- the tap button
 
 /**
- * The step of the row a press at cycle position `pos` lands on, quantized to the nearest step: the
- * row's steps are each 1/(their count) of a cycle, and only the loop's play, over and over from
- * cycle 0 (see acid.mjs's acidLoop), so a press is always on a step of the loop. `{ step, at }`:
+ * The step of the row a press at cycle position `pos` lands on, quantized to the nearest step of
+ * the row as it plays (see seqTimeline), so a press is always on a step of the loop. In mono, a
+ * press that lands while a held note still sounds is on the row step after that note. `{ step, at }`:
  * the step's index in the row, and the place on the grid it is (in steps from cycle 0).
  */
-export function seqStepAt(text, pos) {
-  const total = parseSeqRow(text).length;
-  const { from, to } = acidLoop(text);
-  const span = to - from || 1;
-  const at = Math.round(Number(pos) * total);
-  return { step: from + (((at % span) + span) % span), at };
+export function seqStepAt(text, pos, mono = false) {
+  const t = seqTimeline(text, mono);
+  const at = Math.round(Number(pos) * t.total);
+  const k = ((at % t.span) + t.span) % t.span;
+  const step = t.starts[k] ? t.place[k] : (t.place[k] + 1 < t.to ? t.place[k] + 1 : t.from);
+  return { step, at };
 }
 
 /**
- * A press of the tap button at cycle position `pos`. `take` is what the button holds between
- * presses (null at first): a press after the button has been still for a whole pass of the loop -
- * or the first, or one from before the clock went back - starts a new take, which turns every hit
- * in the loop off; each press then writes a hit of one step where it lands. Its height is the one
- * that step had before the take, or seqHeightFor's. `{ text, take, step }`.
+ * A press of the tap button at cycle position `pos`: a hit of one step where it lands (see
+ * seqStepAt), over whatever that step held - every other step is left as it was. Its height is the
+ * one the step has, else the one `kept` has for it (`{ [index]: height }` of steps turned off),
+ * else seqHeightFor's. `{ text, step, held }`: `held` is what seqTapRelease reads.
  */
-export function seqTapPress(text, pos, take = null) {
+export function seqTapPress(text, pos, { mono = false, kept = null } = {}) {
   const src = String(text ?? '');
+  const { step } = seqStepAt(src, pos, mono);
   const steps = parseSeqRow(src);
-  const total = steps.length || 1;
-  const { from, to } = acidLoop(src);
-  const span = to - from || 1;
-  const p = Number(pos);
-  const idle = !take || !Number.isFinite(take.last) || p < take.last || (p - take.last) * total >= span;
-  let row = src;
-  let heights = take?.heights ?? {};
-  if (idle) {
-    heights = {};
-    const edits = [];
-    for (let i = from; i < to; i++) {
-      if (steps[i].kind !== 'on') continue;
-      heights[i] = steps[i].value;
-      edits.push({ from: steps[i].from, to: steps[i].to, text: '.' });
-    }
-    row = applyEdits(src, edits);
-  }
-  const { step, at } = seqStepAt(row, p);
-  const now = parseSeqRow(row);
-  const value = now[step].kind === 'on' ? now[step].value : seqHeightFor(now, step, heights);
-  row = setSeqStep(row, step, { value, length: 1, repeat: false });
-  return { text: row, take: { heights, last: p, held: { step, at, pos: p } }, step };
+  const value = steps[step]?.kind === 'on' ? steps[step].value : seqHeightFor(steps, step, kept);
+  return { text: setSeqStep(src, step, { value, length: 1, repeat: false }), step, held: { step, pos: Number(pos) } };
 }
 
 /**
- * The tap button let go at cycle position `pos`: the hit its press wrote is as long as the press
- * was held, in whole steps (at least one). `{ text, take }`.
+ * The tap button let go at cycle position `pos`: the hit its press wrote (`held`, seqTapPress's)
+ * is as long as the press was held, in whole steps (at least one).
  */
-export function seqTapRelease(text, pos, take) {
+export function seqTapRelease(text, pos, held) {
   const src = String(text ?? '');
-  const held = take?.held;
-  const p = Number(pos);
-  if (!held) return { text: src, take };
+  if (!held) return src;
   const total = parseSeqRow(src).length || 1;
-  const length = Math.max(1, Math.round((p - held.pos) * total));
+  const length = Math.max(1, Math.round((Number(pos) - held.pos) * total));
   const s = parseSeqRow(src)[held.step];
-  const next = s?.kind === 'on' ? setSeqStep(src, held.step, { length, repeat: false }) : src;
-  return { text: next, take: { heights: take.heights, last: Math.max(p, take.last ?? p), held: null } };
+  return s?.kind === 'on' ? setSeqStep(src, held.step, { length, repeat: false }) : src;
 }
