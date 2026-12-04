@@ -4,7 +4,10 @@
 // there for a reason given in that file: the auto gain is applied INSIDE the curve so a change of
 // curve does not step the level, a change of curve fades over ten milliseconds rather than
 // cutting over mid-wave, and the DC blocker runs always and has its output faded in only for the
-// curves that need one.
+// curves that need one. Feedback closes a loop round the curve inside the oversampler: the curve's
+// output, before the auto gain, comes back through a gentle lowpass, scaled by the knob and by how
+// steep the curve can be so the loop's gain stays under one, and is added to the next input with
+// the bias. At 0 the loop is not there at all, so the device is the device without it.
 //
 // A curve somebody DREW arrives as a table through the host's /shape command (pd_shape below),
 // sampled by the engine exactly as the browser's engine samples one before posting it.
@@ -40,9 +43,24 @@ struct Channel {
   OnePole tone;
   double scratch[kBlock] = { 0 };
   double dry[kBlock] = { 0 };
+  // What the Feedback loop brings back round: the curve's output through the loop's DC blocker and
+  // lowpass, the blocker at the rate the curve runs at.
+  double fed = 0;
+  DcBlocker loopDc;
+  double loopRate = 0;
 
-  void init(double sr) { dc.init(sr); tone.init(sr); over.reset(); dc.reset(); tone.reset(); }
-  void reset() { over.reset(); dc.reset(); tone.reset(); }
+  void init(double sr) {
+    dc.init(sr); tone.init(sr); over.reset(); dc.reset(); tone.reset(); fed = 0;
+    loopRate = sr; loopDc.init(sr, kLoopDcHz); loopDc.reset();
+  }
+  void reset() { over.reset(); dc.reset(); tone.reset(); fed = 0; loopDc.reset(); }
+  /** The loop's DC blocker at the rate the curve runs at, which the oversampling sets. */
+  void loopAt(double rate) {
+    if (rate == loopRate) return;
+    loopRate = rate;
+    loopDc.init(rate, kLoopDcHz);
+    loopDc.reset();
+  }
 };
 
 struct Device : pd_own::Device<ids::kCount> {
@@ -61,6 +79,9 @@ struct Device : pd_own::Device<ids::kCount> {
   // How much of the DC blocker's output is in the signal, 0..1.
   double dcMix = 0;
   double comp = -1;
+  // Where the Feedback loop's scaling stands, ramped like the auto gain, or -1 with the loop closed.
+  double loopScale = -1;
+  double loopScaleEnd = -1;
   double lastTone = -1;
   /**
    * The drawn curves, by mode. Each slot keeps the curve before its latest too, because a redraw
@@ -97,6 +118,7 @@ struct Device : pd_own::Device<ids::kCount> {
     fading = false;
     dcMix = 0;
     comp = -1;
+    loopScale = -1;
     lastTone = -1;
     lastDrawn = 0;
     lastTable = nullptr;
@@ -161,7 +183,17 @@ struct Device : pd_own::Device<ids::kCount> {
     const double bias = p[ids::bias];
     const double character = ctl(ids::character, endIndex);
     const double driveEnd = driveMoving ? driveGain[endIndex] : driveStill;
-    const double compTo = autogain ? autoGainFor(mode, driveEnd, bias, character, table, tableLength) : 1.0;
+    // The loop is open for the block if the knob is off zero anywhere in it. Closed, none of the
+    // code that feeds it runs.
+    const bool feedbackMoving = isMoving(ids::feedback);
+    auto feedbackAt = [&](int i) { return clamp(ctl(ids::feedback, i), -1.0, 1.0); };
+    const bool feeding = feedbackMoving || feedbackAt(0) != 0;
+    const double feedbackEnd = feedbackAt(endIndex);
+    // The loop's lowpass at the rate the curve runs at.
+    const double loopA = loopCoefficient(sampleRate * factor);
+    const double compTo = !autogain ? 1.0
+        : feeding ? autoGainFor(mode, driveEnd, bias, character, table, tableLength, kAutoGainLevel, feedbackEnd)
+        : autoGainFor(mode, driveEnd, bias, character, table, tableLength);
     if (comp < 0) comp = compTo;
 
     // A different curve from last block's fades in rather than cutting over. Its gain is set
@@ -189,8 +221,11 @@ struct Device : pd_own::Device<ids::kCount> {
     // Only the curves that actually leave an offset get a DC blocker: it is a 20 Hz high-pass,
     // and on a curve that needs none it took a decibel off a 41 Hz bass and turned its phase.
     const int chebyN = chebyHarmonic(character);
-    const bool needsDc = shaperAsymmetric(mode) || bias != 0
-        || (mode == kCheby && chebyN % 2 == 0);
+    // And any curve with the loop open: through a lopsided curve the loop walks off center.
+    // A moving Bias keeps it in too: an lfo landing on exactly 0 at a block's start switched the
+    // blocker out for that block, a low bump ten milliseconds long.
+    const bool needsDc = shaperAsymmetric(mode) || bias != 0 || isMoving(ids::bias)
+        || (mode == kCheby && chebyN % 2 == 0) || feeding;
     const double dcFrom = dcMix;
     const double dcTo = needsDc ? 1.0 : 0.0;
     const double dcStep = dcTo == dcFrom ? 0.0 : (dcTo - dcFrom) / fadeLen;
@@ -230,6 +265,50 @@ struct Device : pd_own::Device<ids::kCount> {
       return was + (gained - was) * t;
     };
 
+    // The same with the loop: what the curve put out, before the gain, comes back through the
+    // loop's lowpass, scaled by the knob and by the steepest the curve gets this block - at both ends
+    // of it, and the outgoing curve's too through a change - so the loop's gain stays under one.
+    double loopFed = 0;
+    DcBlocker* loopDc = nullptr;
+    const double driveStart = driveMoving ? driveGain[0] : driveStill;
+    const double characterStart = ctl(ids::character, 0);
+    double steepest = std::fmax(loopSlope(mode, driveStart, characterStart, table, tableLength),
+                                loopSlope(mode, driveEnd, character, table, tableLength));
+    if (blending) {
+      steepest = std::fmax(steepest, std::fmax(
+          loopSlope(outgoing, driveStart, fadeFollows ? characterStart : fadeCharacter, outgoingTable, outgoingTableLength),
+          loopSlope(outgoing, driveEnd, fadeFollows ? character : fadeCharacter, outgoingTable, outgoingTableLength)));
+    }
+    // Reached along a ramp from where the last block left it: down within the block, since a
+    // steeper curve is already fading in; up no faster than a fade, a block's share at a time.
+    const double scaleTo = kLoopMargin / steepest;
+    const double scaleFrom = loopScale < 0 ? scaleTo : loopScale;
+    const double scaleEnd = scaleTo <= scaleFrom ? scaleTo
+        : scaleFrom + (scaleTo - scaleFrom) * std::fmin(1.0, static_cast<double>(frames) / fadeLen);
+    const double scaleStep = (scaleEnd - scaleFrom) / (frames > 1 ? frames : 1);
+    loopScaleEnd = scaleEnd;
+    const bool straight = loopsStraight(mode);
+    const bool straightWas = blending && loopsStraight(outgoing);
+    auto fedCurve = [&](double v, int i) -> double {
+      const double feed = feedbackAt(i) * (scaleFrom + scaleStep * i) * loopFed;
+      const double driveNow = driveMoving ? driveGain[i] : driveStill;
+      const double biasNow = ctl(ids::bias, i);
+      const double y = shape(v, mode, driveNow, biasNow, ctl(ids::character, i), table, tableLength, feed);
+      const double back = straight ? clamp1(v * driveNow + biasNow + feed) : y;
+      const double gain = gainFrom + gainStep * i;
+      if (!blending) {
+        loopFed += loopA * (loopDc->next(back) - loopFed);
+        return y * gain;
+      }
+      const double t = std::fmin(1.0, static_cast<double>(done + i) / len);
+      const double characterNow = fadeFollows ? ctl(ids::character, i) : fadeCharacter;
+      const double yWas = shape(v, outgoing, driveNow, biasNow, characterNow, outgoingTable, outgoingTableLength, feed);
+      const double backWas = straightWas ? clamp1(v * driveNow + biasNow + feed) : yWas;
+      loopFed += loopA * (loopDc->next(backWas + (back - backWas) * t) - loopFed);
+      const double was = yWas * outgoingComp;
+      return was + (y * gain - was) * t;
+    };
+
     double loudest = 0;
     for (int ch = 0; ch < 2; ++ch) {
       const float* input = ch == 0 ? inL() : inR();
@@ -238,7 +317,18 @@ struct Device : pd_own::Device<ids::kCount> {
       Channel& c = channels[ch];
       for (int i = 0; i < frames; ++i) c.dry[i] = input[i];
       c.over.setFactor(factor);
-      c.over.process(c.dry, c.scratch, frames, curve);
+      // The loop's last sample is the channel's own: the curve is shared, its history is not.
+      c.loopAt(sampleRate * factor);
+      if (feeding) {
+        loopFed = c.fed;
+        loopDc = &c.loopDc;
+        c.over.process(c.dry, c.scratch, frames, fedCurve);
+        c.fed = loopFed;
+      } else {
+        c.fed = 0;
+        c.loopDc.reset();
+        c.over.process(c.dry, c.scratch, frames, curve);
+      }
 
       for (int i = 0; i < frames; ++i) {
         double wet = c.scratch[i];
@@ -257,6 +347,7 @@ struct Device : pd_own::Device<ids::kCount> {
     }
     // After both channels, so the pair are corrected by the same ramp and fade the same way.
     comp = compTo;
+    loopScale = feeding ? loopScaleEnd : -1;
     if (fadeLeft > 0) {
       fadeLeft = fadeLeft - frames;
       if (fadeLeft < 0) fadeLeft = 0;

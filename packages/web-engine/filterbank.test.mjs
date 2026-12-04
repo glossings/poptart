@@ -1,12 +1,14 @@
 // The filter bank under Filterbank and Resonator: the moving picture (scroll, ripple, random), the bands, the
 // lists a pattern lays over them, and what the Resonator is tuned to.
 
+import fs from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { ShapeField, filterWeight, listLevel, pitchHz } from './src/dsp/filterbank.mjs';
+import { SNAPSHOTS_PER_CELL, ShapeField, filterWeight, listLevel, pitchHz } from './src/dsp/filterbank.mjs';
 import { FILTERBANK, FilterbankProcessor } from './src/devices/filterbank.mjs';
-import { RESONATOR, ResonatorProcessor } from './src/devices/resonator.mjs';
+import { RESONATOR, ResonatorProcessor, resonatorSoftClip } from './src/devices/resonator.mjs';
+import { decodeWav } from './src/dsp/wavfile.mjs';
 import { spareListSlot } from './src/engine/web-audio-engine.mjs';
 import { parseScaleName } from '../pattern-core/src/notes.mjs';
 
@@ -110,9 +112,38 @@ test('scroll: Stereo at 1 mirrors the right side, and at 0 the two sides are one
   assert.deepEqual(same, arrivals(n, { mode: 0, scroll: 80 }, 0.25, shape, 0.5, 'lvL'));
 });
 
-test('scroll: a slow scroll keeps one snapshot per band, not a second of samples', () => {
-  const f = runField(16, { mode: 0, scroll: 0.5 }, 0.1, () => 0.3);
-  assert.ok(f.cells.cap <= 17, `the history is ${f.cells.cap} long`);
+test('scroll: the past takes the same memory at every speed, so many snapshots a band', () => {
+  const slow = runField(16, { mode: 0, scroll: 0.5 }, 0.1, () => 0.3);
+  const fast = runField(16, { mode: 0, scroll: 64 }, 0.1, () => 0.3);
+  assert.equal(slow.past.cap, fast.past.cap);
+  assert.equal(slow.past.cap, 16 * SNAPSHOTS_PER_CELL + 2);
+});
+
+/** How far, in dB, cell `k`'s level swings over the last `span` seconds of a run. */
+function cellSwing(n, settings, seconds, shape, k, span = 1) {
+  let lo = Infinity;
+  let hi = 0;
+  runField(n, settings, seconds, shape, (i, f) => {
+    if (i < (seconds - span) * SR) return;
+    lo = Math.min(lo, f.cells.lvL[k]);
+    hi = Math.max(hi, f.cells.lvL[k]);
+  });
+  return 20 * Math.log10(hi / lo);
+}
+
+test('scroll: an lfo on Shape moves every band by its whole swing, not folded down to the speed', () => {
+  // Shape between 0.1 and 1, 20 dB. At 8 bands a second a 4 Hz lfo was sampled twice a cycle, on
+  // the same two points, and the bands did not move at all.
+  for (const [hz, least] of [[0.25, 19.5], [1, 19.5], [4, 19.5], [12, 19], [20, 18]]) {
+    const lfo = (t) => 0.55 + 0.45 * Math.sin(2 * Math.PI * hz * t);
+    for (const k of [3, 10]) {
+      const swing = cellSwing(16, { mode: 0, scroll: 8 }, 3 + 1 / hz, lfo, k, Math.max(1, 1 / hz));
+      assert.ok(swing > least, `${hz} Hz lfo, band ${k}: ${swing.toFixed(1)} dB`);
+    }
+  }
+  // And at a slow speed too.
+  const slow = cellSwing(16, { mode: 0, scroll: 1 }, 18, (t) => 0.55 + 0.45 * Math.sin(2 * Math.PI * 4 * t), 10);
+  assert.ok(slow > 19.5, `4 Hz lfo at 1 band a second: ${slow.toFixed(1)} dB`);
 });
 
 // ---- ripple ------------------------------------------------------------------------------------
@@ -327,15 +358,18 @@ const scaleTable = (name) => {
 /** The pitches the Resonator's bands are on this block. */
 const bandPitches = (fx) => Array.from(fx.pitch.subarray(0, fx.cellCount));
 
-test('Resonator: a band on every note of the scale across the audible range', () => {
+/** The scale's pitches in the four octaves from C2 (MIDI 36 up to, not including, 84), shifted. */
+const inWindow = (classes, shift = 0) => {
+  const out = [];
+  for (let p = 36; p < 84; p++) if (classes.has(((p % 12) + 12) % 12)) out.push(p + shift);
+  return out;
+};
+
+test('Resonator: a band on every note of the scale in the four octaves from C2', () => {
   const { fx } = play(ResonatorProcessor, RESONATOR, { scale: 1 }, 0.01, { shapes: [{ param: 'scale', slot: 1, table: scaleTable('D dorian') }] });
   const pitches = bandPitches(fx);
   const dorian = new Set([2, 4, 5, 7, 9, 11, 0]);
-  for (const p of pitches) assert.ok(dorian.has(((p % 12) + 12) % 12), `${p} is not in D dorian`);
-  // Every note of the scale in range is there: 7 a period over the ten octaves of hearing.
-  const expected = [];
-  for (let p = -48; p < 200; p++) if (dorian.has(((p % 12) + 12) % 12) && pitchHz(p) >= 20 && pitchHz(p) < 20000) expected.push(p);
-  assert.deepEqual(pitches, expected);
+  assert.deepEqual(pitches, inWindow(dorian));
   for (let k = 1; k < pitches.length; k++) assert.ok(pitches[k] > pitches[k - 1]);
 });
 
@@ -343,9 +377,9 @@ test('Resonator: a microtonal scale is tuned exactly, off the 12-tone grid', () 
   const table = scaleTable('31edo');
   const { fx } = play(ResonatorProcessor, RESONATOR, { scale: 1 }, 0.01, { shapes: [{ param: 'scale', slot: 1, table }] });
   const pitches = bandPitches(fx);
-  // 31 steps to the octave: each band 12/31 of a semitone above the one under it.
+  // 31 steps to the octave: each band 12/31 of a semitone above the one under it, four octaves of them.
   for (let k = 1; k < pitches.length; k++) assert.ok(Math.abs(pitches[k] - pitches[k - 1] - 12 / 31) < 1e-4);
-  assert.ok(pitches.length > 300);
+  assert.equal(pitches.length, 124);
   // Shift moves every band, by a fraction of a semitone too.
   const shifted = bandPitches(play(ResonatorProcessor, RESONATOR, { scale: 1, shift: 0.25 }, 0.01, { shapes: [{ param: 'scale', slot: 1, table }] }).fx);
   const near = shifted.find((p) => p > 60);
@@ -357,21 +391,143 @@ test('Resonator: with no scale handed over it is on every semitone', () => {
   for (let k = 1; k < pitches.length; k++) assert.equal(pitches[k] - pitches[k - 1], 1);
 });
 
-test('Resonator: a band rings for about as long as Decay', () => {
-  // Struck by a click, a band's ring falls 60 dB over Decay.
-  const ring = (decay) => {
-    const { outL } = play(ResonatorProcessor, RESONATOR, { mix: 1, decay, scale: 1 }, decay * 1.5, {
-      input: (t) => (t < 1 / SR ? 1 : 0),
-      shapes: [{ param: 'scale', slot: 1, table: Float32Array.from([69, 1200, 0]) }],
-    });
-    const early = rms(outL, Math.round(0.01 * SR), Math.round(0.02 * SR));
-    const late = rms(outL, Math.round(decay * SR) - 480, Math.round(decay * SR) + 480);
-    return 20 * Math.log10(late / early);
-  };
-  for (const decay of [0.3, 1]) {
-    const db = ring(decay);
-    assert.ok(db < -50 && db > -70, `decay ${decay}: ${db.toFixed(1)} dB after Decay`);
+test('Resonator: as many bands as the scale has notes in four octaves, at any Shift', () => {
+  for (const [table, count] of [
+    [null, 48],
+    [scaleTable('C major'), 28],
+    [scaleTable('C minor pentatonic'), 20],
+    [Float32Array.from([60, 12, 0, 7]), 8],
+  ]) {
+    for (const shift of [-24, -7, 0, 0.5, 13, 24]) {
+      const shapes = table ? [{ param: 'scale', slot: 1, table }] : [];
+      const { fx } = play(ResonatorProcessor, RESONATOR, { scale: table ? 1 : 0, shift }, 0.01, { shapes });
+      assert.equal(fx.cellCount, count, `${count} bands at shift ${shift}`);
+      assert.equal(fx.bank.count, count);
+    }
   }
+});
+
+test('Resonator: Shift moves the window with the bands', () => {
+  for (const shift of [-20, -5, 12, 24]) {
+    const pitches = bandPitches(play(ResonatorProcessor, RESONATOR, { shift }, 0.01).fx);
+    assert.deepEqual(pitches, inWindow(new Set([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]), shift));
+  }
+  // -24 would reach under 20 Hz (MIDI 15.49), so the window is slid back up to start there: the
+  // same four octaves wide, from E0.
+  const low = bandPitches(play(ResonatorProcessor, RESONATOR, { shift: -24 }, 0.01).fx);
+  assert.equal(low[0], 16);
+  assert.equal(low.length, 48);
+  // +24 reaches C4 to the B under C8.
+  const top = bandPitches(play(ResonatorProcessor, RESONATOR, { shift: 24 }, 0.01).fx);
+  assert.equal(top[0], 60);
+  assert.equal(top[top.length - 1], 107);
+});
+
+/** Band `i`'s damping (1/Q), back out of a1 = 1 / (1 + g (g + k)). */
+const bandDampingOf = (fx, i) => {
+  const b = fx.bank.bands;
+  const g = b.a2[i] / b.a1[i];
+  return (1 / b.a1[i] - 1) / g - g;
+};
+
+test('Resonator: every band has the same Q, set by Decay, 1 at the shortest', () => {
+  for (const decay of [0.05, 0.4, 1, 4, 10]) {
+    const { fx } = play(ResonatorProcessor, RESONATOR, { decay, scale: 1 }, 0.01, { shapes: [{ param: 'scale', slot: 1, table: scaleTable('C major') }] });
+    const want = 1 + (Math.PI * pitchHz(60) * (decay - 0.05)) / Math.log(1000);
+    for (let i = 0; i < fx.bank.count; i++) {
+      const q = 1 / bandDampingOf(fx, i);
+      assert.ok(Math.abs(q - want) < 1e-6 * want, `decay ${decay}, band ${i}: Q ${q}, not ${want}`);
+    }
+  }
+});
+
+test('Resonator: middle C rings for about Decay, an octave under it twice as long, an octave over half', () => {
+  // Struck by a click, a one-note scale's band: how many seconds it takes to fall 60 dB.
+  const ringTime = (note, decay) => {
+    const guess = decay * Math.pow(2, (60 - note) / 12);
+    const { outL } = play(ResonatorProcessor, RESONATOR, { mix: 1, decay, scale: 1 }, guess * 0.7, {
+      input: (t) => (t < 1 / SR ? 1 : 0),
+      shapes: [{ param: 'scale', slot: 1, table: Float32Array.from([note, 1200, 0]) }],
+    });
+    const width = Math.round(0.02 * SR);
+    const t1 = 0.1 * guess;
+    const t2 = 0.6 * guess;
+    const a = rms(outL, Math.round(t1 * SR), Math.round(t1 * SR) + width);
+    const b = rms(outL, Math.round(t2 * SR), Math.round(t2 * SR) + width);
+    return 60 / ((20 * Math.log10(a / b)) / (t2 - t1));
+  };
+  for (const decay of [1, 4]) {
+    const mid = ringTime(60, decay);
+    assert.ok(Math.abs(mid - decay) < 0.06, `decay ${decay}: middle C rings ${mid.toFixed(3)} s`);
+    const low = ringTime(48, decay);
+    const high = ringTime(72, decay);
+    assert.ok(Math.abs(low / mid - 2) < 0.05, `decay ${decay}: an octave under rings ${(low / mid).toFixed(3)} times as long`);
+    assert.ok(Math.abs(high / mid - 0.5) < 0.02, `decay ${decay}: an octave over rings ${(high / mid).toFixed(3)} times as long`);
+  }
+});
+
+test('Resonator: at the shortest Decay the bands are a plain filter - a tone between them passes at about its level', () => {
+  for (const [table, note] of [[null, 60.5], [scaleTable('C minor pentatonic'), 61.5], [Float32Array.from([60, 12, 0, 7]), 63.5]]) {
+    const freq = pitchHz(note);
+    const tone = (t) => 0.25 * Math.sin(2 * Math.PI * freq * t);
+    const shapes = table ? [{ param: 'scale', slot: 1, table }] : [];
+    const { outL } = play(ResonatorProcessor, RESONATOR, { mix: 1, decay: 0.05, scale: table ? 1 : 0 }, 0.5, { input: tone, shapes });
+    const db = 20 * Math.log10(rms(outL, Math.round(0.25 * SR)) / (0.25 * Math.SQRT1_2));
+    assert.ok(Math.abs(db) < 4, `a tone at ${note} between ${table ? table.length - 2 : 12} bands an octave comes out at ${db.toFixed(1)} dB`);
+  }
+  // Longer, the same tone between two bands is rung down hard.
+  const freq = pitchHz(60.5);
+  const { outL } = play(ResonatorProcessor, RESONATOR, { mix: 1, decay: 2 }, 0.5, { input: (t) => 0.25 * Math.sin(2 * Math.PI * freq * t) });
+  assert.ok(20 * Math.log10(rms(outL, Math.round(0.25 * SR)) / (0.25 * Math.SQRT1_2)) < -10);
+});
+
+/** Pink noise (a sum of one-pole lows, after the well-known recipe), at about 0.1 rms. */
+const pinkNoise = () => {
+  let seed = 3;
+  const b = [0, 0, 0, 0, 0, 0, 0];
+  return () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    const w = (seed / 4294967296) * 2 - 1;
+    b[0] = 0.99886 * b[0] + w * 0.0555179;
+    b[1] = 0.99332 * b[1] + w * 0.0750759;
+    b[2] = 0.969 * b[2] + w * 0.153852;
+    b[3] = 0.8665 * b[3] + w * 0.3104856;
+    b[4] = 0.55 * b[4] + w * 0.5329522;
+    b[5] = -0.7616 * b[5] - w * 0.016898;
+    const o = b[0] + b[1] + b[2] + b[3] + b[4] + b[5] + b[6] + w * 0.5362;
+    b[6] = w * 0.115926;
+    return o * 0.11;
+  };
+};
+
+test('Resonator: as loud on any scale and at any Shift', () => {
+  for (const decay of [0.05, 0.5]) {
+    const levels = [];
+    for (const table of [null, scaleTable('C major'), scaleTable('C minor pentatonic'), Float32Array.from([60, 12, 0, 7])]) {
+      for (const shift of [-12, 0, 12]) {
+        const noise = pinkNoise();
+        const input = () => noise();
+        const shapes = table ? [{ param: 'scale', slot: 1, table }] : [];
+        const { outL } = play(ResonatorProcessor, RESONATOR, { mix: 1, decay, shift, scale: table ? 1 : 0 }, 3, { input, shapes });
+        levels.push(20 * Math.log10(rms(outL, SR)));
+      }
+    }
+    const spread = Math.max(...levels) - Math.min(...levels);
+    assert.ok(spread < 2.5, `decay ${decay}: levels ${levels.map((l) => l.toFixed(1)).join(' ')} spread ${spread.toFixed(1)} dB`);
+  }
+});
+
+test('Resonator: held notes keep their own pitches, outside the window too', () => {
+  const { fx } = play(ResonatorProcessor, RESONATOR, {}, 0.05, {
+    notes: [{ at: 0, note: 24, velocity: 1 }, { at: 0, note: 100, velocity: 1 }],
+  });
+  assert.equal(fx.bank.count, 2);
+  const b = fx.bank.bands;
+  assert.ok(Math.abs(b.hz[0] - pitchHz(24)) < 1e-6);
+  assert.ok(Math.abs(b.hz[1] - pitchHz(100)) < 1e-6);
+  // And the same Q as the scale's bands.
+  const q = 1 + (Math.PI * pitchHz(60) * (1 - 0.05)) / Math.log(1000);
+  for (const i of [0, 1]) assert.ok(Math.abs(1 / bandDampingOf(fx, i) - q) < 1e-6 * q);
 });
 
 /** A band's tuning on each side, in Hz, solved back from its coefficients. */
@@ -405,8 +561,8 @@ test('Resonator: Drift moves each band around its note, each side its own way, n
   assert.ok(moved > 0.3, `the furthest a band drifted was ${moved} semitones`);
   assert.ok(parted > 0.3, `the sides parted by ${parted} semitones at most`);
   // Off, both sides are on the note exactly.
-  const [l, r] = sideHz(still, 40);
-  assert.ok(Math.abs(l - pitchHz(still.pitch[40])) < 1e-6 && l === r);
+  const [l, r] = sideHz(still, 14);
+  assert.ok(Math.abs(l - pitchHz(still.pitch[14])) < 1e-6 && l === r);
 });
 
 test('Resonator: Drift wanders slowly - a band moves a few cents a block, not a step', () => {
@@ -421,7 +577,7 @@ test('Resonator: Drift wanders slowly - a band moves a few cents a block, not a 
   }
 });
 
-test('Resonator: Ring tilt rings the top longer and the bottom shorter, four times at the ends', () => {
+test('Resonator: Ring tilt rings the top of the window longer and the bottom shorter, four times at its ends', () => {
   const k = (ringtilt) => {
     const { fx } = play(ResonatorProcessor, RESONATOR, { ringtilt }, 0.01);
     const b = fx.bank.bands;
@@ -436,8 +592,14 @@ test('Resonator: Ring tilt rings the top longer and the bottom shorter, four tim
   // A longer ring is a smaller damping, in proportion.
   assert.ok(up.high < flat.high && up.low > flat.low);
   assert.ok(down.high > flat.high && down.low < flat.low);
-  const pos = (hz) => Math.log2(hz / 20) / Math.log2(1000);
+  // Along the window, C2 (MIDI 36) to C6 (84), about its middle: the lowest band is at its bottom
+  // and the highest a semitone under its top.
+  const pos = (hz) => (69 + 12 * Math.log2(hz / 440) - 36) / 48;
   const expect = (hz, tilt) => Math.pow(4, tilt * (2 * pos(hz) - 1));
+  assert.ok(Math.abs(expect(flat.hz[0], 1) - 0.25) < 1e-9);
+  assert.ok(expect(flat.hz[1], 1) > 3.7);
+  // And the middle, middle C, rings as Decay says.
+  assert.ok(Math.abs(flat.mid / up.mid - 1) < 1e-9);
   for (const [i, hz] of [[0, flat.hz[0]], [1, flat.hz[1]]]) {
     const key = i === 0 ? 'low' : 'high';
     assert.ok(Math.abs(flat[key] / up[key] - expect(hz, 1)) < 1e-6 * expect(hz, 1));
@@ -529,14 +691,20 @@ test('Resonator filter: at 20 kHz the low-pass weighs every band at exactly 1, a
   assert.ok(Math.abs(filterWeight(5000, 5000, 0, 0) - Math.SQRT1_2) < 1e-9);
 });
 
-test('Resonator filter: at its defaults the Resonator plays exactly as it did without the filter', () => {
-  const bypass = (fx) => { fx.weigh = () => {}; };
+test('Resonator filter: at its defaults the Resonator plays exactly as it does with every weight forced to 1', () => {
+  const bypass = (fx) => {
+    const weigh = fx.weigh.bind(fx);
+    fx.weigh = (params) => {
+      weigh(params);
+      fx.bank.bands.w.fill(1);
+      fx.bank.bands.wt.fill(1);
+    };
+  };
   const shapes = [{ param: 'scale', slot: 1, table: scaleTable('D dorian') }];
   const notes = [{ at: 0, note: 57, velocity: 0.9 }, { at: 0.1, note: 64.3, velocity: 0.6 }, { at: 0.2, note: 57, velocity: 0 }];
   for (const [params, opts] of [[{ scale: 1 }, { shapes }], [{ drift: 1, spread: 0.6, mode: 2, stereo: 1, mix: 1 }, {}], [{ mode: 1 }, { notes }]]) {
     const a = play(ResonatorProcessor, RESONATOR, params, 0.4, opts);
     const b = play(ResonatorProcessor, RESONATOR, params, 0.4, { ...opts, setup: bypass });
-    assert.equal(b.fx.bank.weighting, false);
     for (let i = 0; i < a.outL.length; i++) {
       assert.ok(Object.is(a.outL[i], b.outL[i]) && Object.is(a.outR[i], b.outR[i]), `sample ${i} differs`);
     }
@@ -574,7 +742,7 @@ test('Resonator filter: a band follows a new weight over a few milliseconds, not
   const seen = [];
   const fx = new ResonatorProcessor(SR);
   fx.loadShape('scale', 1, shapes[0].table);
-  const params = { ...defaults(RESONATOR), scale: 1, filtermode: 1 };
+  const params = { ...defaults(RESONATOR), scale: 1, shift: 24, filtermode: 1 };
   const block = (p) => fx.process([new Float32Array(128), new Float32Array(128)], [new Float32Array(128), new Float32Array(128)], 128, p, null);
   block(params);
   const band = Array.from(fx.bank.bands.hz.subarray(0, fx.bank.count)).findIndex((hz) => Math.abs(hz - 3520) < 1);
@@ -651,4 +819,404 @@ test('a saved state leaves out Levels and Scale, and a restore has the scheduler
   await engine.setPluginState('t', 1, { device: 'Resonator', params: { levels: 5, scale: 4, decay: 2 } });
   assert.ok(!pointed.includes('levels') && !pointed.includes('scale'), 'a restore never moves them');
   assert.notEqual(engine.listParams('t', 1)[0].epoch, before, 'and the scheduler is told to send them again');
+});
+
+// ---- the Resonator's motion: sustain and choke, step, Even, the window, the output ------------
+
+/** A drum loop from the kit pack: kick and snare on the beats, a closed hat on the off-beats. */
+function drumLoop(seconds, bpm = 120) {
+  const load = (name) => decodeWav(fs.readFileSync(new URL(`./public/packs/pt_kit/${name}.wav`, import.meta.url))).channels[0];
+  const kick = load('kick');
+  const snare = load('snare');
+  const hat = load('hat');
+  const n = Math.round(seconds * SR);
+  const x = new Float32Array(n);
+  const hits = [];
+  const put = (smp, t, g) => {
+    const at = Math.round(t * SR);
+    hits.push(at);
+    for (let i = 0; i < smp.length && at + i < n; i++) x[at + i] += smp[i] * g;
+  };
+  const beat = 60 / bpm;
+  for (let b = 0; b * beat < seconds; b++) {
+    put(b % 2 === 0 ? kick : snare, b * beat, b % 2 === 0 ? 0.9 : 0.7);
+    put(hat, (b + 0.5) * beat, 0.35);
+  }
+  return { x, hits: hits.sort((a, b) => a - b) };
+}
+
+/**
+ * The Resonator over a recorded input, block by block, with what each band puts out on the left
+ * (after Even and, in choke, its output level) and the level the window's picture shows for it.
+ */
+function playBands(params, x, { record = true, shape = null } = {}) {
+  const fx = new ResonatorProcessor(SR);
+  const p = { ...defaults(RESONATOR), ...params };
+  const n = x.length;
+  const outL = new Float32Array(n);
+  const outR = new Float32Array(n);
+  const out = [];
+  const pic = [];
+  if (record) {
+    const bank = fx.bank;
+    const run = bank.run.bind(bank);
+    let prev = new Float64Array(0);
+    let sample = 0;
+    bank.run = (field, xl, xr, o) => {
+      const b = bank.bands;
+      if (prev.length < bank.count) { const q = new Float64Array(bank.count); q.set(prev); prev = q; }
+      run(field, xl, xr, o);
+      while (out.length < bank.count) { out.push(new Float32Array(n)); pic.push(new Float32Array(n)); }
+      for (let i = 0; i < bank.count; i++) {
+        // The state after a step is 2·v1 - before, so v1 is the mean of the two.
+        let y = ((b.ic1L[i] + prev[i]) / 2) * b.gL[i];
+        if (bank.even > 0) y *= b.gnL[i];
+        if (bank.choke) y *= b.oL[i];
+        out[i][sample] = y;
+        pic[i][sample] = bank.choke ? b.oL[i] * b.feed[i] : field.levelAt(field.cells.lvL, b.x[i]) * b.amp[i] * b.feed[i] * b.w[i];
+        prev[i] = b.ic1L[i];
+      }
+      sample += 1;
+    };
+  }
+  for (let at = 0; at < n; at += 128) {
+    const c = Math.min(128, n - at);
+    const l = x.subarray(at, at + c);
+    const ol = new Float32Array(c);
+    const or = new Float32Array(c);
+    const block = { ...p };
+    if (shape) block.shape = Float32Array.from({ length: c }, (_, i) => shape((at + i) / SR));
+    fx.process([l, l], [ol, or], c, block, null, at / SR);
+    outL.set(ol, at);
+    outR.set(or, at);
+  }
+  return { fx, outL, outR, out, pic };
+}
+
+const dB = (v) => 20 * Math.log10(Math.max(1e-12, v));
+
+/** A signal's level in dB, in windows `win` seconds long every `hop`, over [from, to). */
+function envelope(x, win, hop, from, to) {
+  const w = Math.round(win * SR);
+  const h = Math.round(hop * SR);
+  const e = [];
+  for (let s = from; s + w <= to; s += h) e.push(dB(rms(x, s, s + w)));
+  return e;
+}
+
+/** How many bands carry half of all the bands' energy over [from, to). */
+function bandsForHalf(out, from, to) {
+  const e = out.map((o) => rms(o, from, to) ** 2).sort((a, b) => b - a);
+  const total = e.reduce((a, b) => a + b, 0);
+  let acc = 0;
+  for (let k = 0; k < e.length; k++) {
+    acc += e[k];
+    if (acc >= total / 2) return k + 1;
+  }
+  return e.length;
+}
+
+test('Resonator: in choke the bands are heard moving as the picture shows them, at any Decay; sustain smears it', () => {
+  // A tone on middle C's band, Shape on a 1 Hz lfo from 0.1 to 1 scrolled up the bank.
+  const band = 24;
+  const hz = pitchHz(60);
+  for (const decay of [4, 9]) {
+    const settle = decay * 2 + 1;
+    const n = Math.round((settle + 3) * SR);
+    const x = Float32Array.from({ length: n }, (_, i) => 0.25 * Math.sin((2 * Math.PI * hz * i) / SR));
+    const lfo = (t) => 0.55 + 0.45 * Math.sin(2 * Math.PI * t);
+    const swing = (filtermode) => {
+      const { out, pic } = playBands({ mix: 1, decay, filtermode }, x, { shape: lfo });
+      const from = Math.round(settle * SR);
+      const env = envelope(out[band], 0.01, 0.005, from, n);
+      let lo = Infinity;
+      let hi = 0;
+      for (let i = from; i < n; i++) { lo = Math.min(lo, pic[band][i]); hi = Math.max(hi, pic[band][i]); }
+      return { heard: Math.max(...env) - Math.min(...env), picture: dB(hi) - dB(lo) };
+    };
+    const choke = swing(1);
+    assert.ok(choke.picture > 19, `choke at Decay ${decay}: the picture swings ${choke.picture.toFixed(1)} dB`);
+    assert.ok(Math.abs(choke.heard - choke.picture) < 1, `choke at Decay ${decay}: ${choke.heard.toFixed(1)} dB heard, ${choke.picture.toFixed(1)} dB in the picture`);
+    const sustain = swing(0);
+    assert.ok(sustain.heard < sustain.picture - 10, `sustain at Decay ${decay}: ${sustain.heard.toFixed(1)} dB heard`);
+  }
+});
+
+test('Resonator: choke moves Levels, Tilt and the filter to the bands\' outputs, over a few milliseconds', () => {
+  const { fx } = play(ResonatorProcessor, RESONATOR, { filtermode: 1, tilt: 12, cutoff: 1000 }, 0.1);
+  const b = fx.bank.bands;
+  for (let i = 0; i < fx.bank.count; i++) {
+    // What feeds a scale's band is 1; what it puts out is everything that sets its level.
+    assert.equal(b.feed[i], 1);
+    assert.ok(Math.abs(b.oL[i] - b.amp[i] * b.wt[i]) < 1e-6 * Math.max(1, b.oL[i]));
+  }
+  // A step in Shape reaches a band's output over CHOKE_TIME (5 ms), not at once.
+  const seen = [];
+  const pfx = new ResonatorProcessor(SR);
+  // On random lines held still (Depth 0), every band is at Shape's level at once.
+  const params = { ...defaults(RESONATOR), filtermode: 1, mode: 2, depth: 0 };
+  const block = (p) => pfx.process([new Float32Array(128), new Float32Array(128)], [new Float32Array(128), new Float32Array(128)], 128, p, null);
+  block(params);
+  block({ ...params, shape: 0 });
+  seen.push(pfx.bank.bands.oL[10]);
+  for (let k = 0; k < 9; k++) block({ ...params, shape: 0 });
+  seen.push(pfx.bank.bands.oL[10]);
+  assert.ok(seen[0] > 0.4 && seen[0] < 0.75, `a block in: ${seen[0]}`);
+  assert.ok(seen[1] < 0.01, `ten blocks in: ${seen[1]}`);
+});
+
+test('Resonator: the picture shows what feeds the bands in sustain and what they put out in choke', () => {
+  const lfo = (t) => 0.5 + 0.5 * Math.sin(2 * Math.PI * 3 * t);
+  for (const filtermode of [0, 1]) {
+    const x = new Float32Array(Math.round(0.5 * SR));
+    const { fx } = playBands({ filtermode, mode: 2, rate: 8, cutoff: 3000 }, x, { record: false, shape: lfo });
+    const { level } = fx.report().bands;
+    const b = fx.bank.bands;
+    for (let i = 0; i < fx.bank.count; i++) {
+      const want = filtermode === 1
+        ? ((b.oL[i] + b.oR[i]) / 2) * b.feed[i]
+        : ((fx.field.levelAt(fx.field.cells.lvL, b.x[i]) + fx.field.levelAt(fx.field.cells.lvR, b.x[i])) / 2) * b.amp[i] * b.w[i];
+      assert.ok(Math.abs(level[i] - want) < 1e-12);
+    }
+  }
+});
+
+test('step: each band holds a level until its next tick, mostly low and now and then near the top', () => {
+  const n = 48;
+  const rate = 4;
+  const seconds = 30;
+  const f = new ShapeField();
+  f.ensure(n);
+  f.setup(n, SR, 3, 0, 0, 0, 0, 0);
+  let changes = 0;
+  let samplesWithChange = 0;
+  let high = 0;
+  let ticks = 0;
+  const last = new Float64Array(n).fill(-1);
+  for (let i = 0; i < seconds * SR; i++) {
+    f.tick(1, rate, 1);
+    let changed = 0;
+    for (let k = 0; k < n; k++) {
+      const v = f.cells.lvL[k];
+      if (v !== last[k]) {
+        if (last[k] >= 0) { changed += 1; ticks += 1; if (v > 0.5) high += 1; }
+        last[k] = v;
+      }
+    }
+    changes += changed;
+    if (changed > 0) samplesWithChange += 1;
+  }
+  // Rate ticks a second on every band, held between: never a slide.
+  assert.ok(Math.abs(changes / (n * seconds) - rate) < 0.1, `${changes / (n * seconds)} changes a band a second`);
+  // Staggered: the ticks land one or two at a time, not all on one sample.
+  assert.ok(changes / samplesWithChange < 1.2, `${(changes / samplesWithChange).toFixed(2)} bands a tick`);
+  // One jump in 2n past half way: about Rate/2 a second across the bank.
+  const perSecond = high / seconds;
+  assert.ok(perSecond > 1.2 && perSecond < 3.2, `${perSecond.toFixed(2)} jumps past half a second`);
+  // And the same levels every time.
+  const g = new ShapeField();
+  g.ensure(n);
+  g.setup(n, SR, 3, 0, 0, 0, 0, 0);
+  for (let i = 0; i < seconds * SR; i++) g.tick(1, rate, 1);
+  assert.deepEqual(Array.from(g.cells.lvL.subarray(0, n)), Array.from(f.cells.lvL.subarray(0, n)));
+});
+
+test('Resonator: step in choke plinks single bands between the hits of a loop', () => {
+  const { x, hits } = drumLoop(14);
+  const from = 4 * SR;
+  const to = x.length;
+  for (const decay of [3, 6]) {
+    const { out, outL } = playBands({ mode: 3, decay, stereo: 1, spread: 0.5, mix: 1, filtermode: 1 }, x);
+    const hop = 0.005 * SR;
+    const whole = envelope(outL, 0.01, 0.005, from, to);
+    const nearHit = (j) => { const t = from + j * hop; return hits.some((h) => t >= h - 0.005 * SR && t < h + 0.06 * SR); };
+    // A plink: a band's level rising 12 dB within 30 ms, off the hits, to within 12 dB of everything.
+    let plinks = 0;
+    for (const o of out) {
+      const env = envelope(o, 0.01, 0.005, from, to);
+      let lastAt = -100;
+      for (let j = 6; j < env.length; j++) {
+        if (j - lastAt > 40 && env[j] - Math.min(env[j - 6], env[j - 5], env[j - 4]) >= 12 && !nearHit(j)) {
+          let pk = env[j];
+          let at = j;
+          for (let q = j; q < Math.min(env.length, j + 8); q++) if (env[q] > pk) { pk = env[q]; at = q; }
+          if (pk - whole[at] > -12) { plinks += 1; lastAt = j; }
+        }
+      }
+    }
+    const perSecond = plinks / ((to - from) / SR);
+    assert.ok(perSecond > 2 && perSecond < 9, `Decay ${decay}: ${perSecond.toFixed(1)} plinks a second`);
+  }
+});
+
+test('Resonator: Even at 0 leaves the bands exactly as they are', () => {
+  const noEven = (fx) => { fx.bank.evenOut = () => {}; };
+  const notes = [{ at: 0, note: 57, velocity: 0.9 }, { at: 0.1, note: 64.3, velocity: 0.6 }, { at: 0.2, note: 57, velocity: 0 }];
+  for (const [params, opts] of [[{ decay: 3 }, {}], [{ filtermode: 1, mode: 2, stereo: 1, mix: 1 }, {}], [{ mode: 1 }, { notes }]]) {
+    const a = play(ResonatorProcessor, RESONATOR, { ...params, even: 0 }, 0.4, opts);
+    const b = play(ResonatorProcessor, RESONATOR, params, 0.4, { ...opts, setup: noEven });
+    assert.equal(b.fx.bank.even, 0);
+    for (let i = 0; i < a.outL.length; i++) {
+      assert.ok(Object.is(a.outL[i], b.outL[i]) && Object.is(a.outR[i], b.outR[i]), `sample ${i} differs`);
+    }
+  }
+});
+
+test('Resonator: Even rings a chord across the scale from a loop at long Decay, at any tempo, keeping the level', () => {
+  for (const bpm of [120, 117]) {
+    const { x } = drumLoop(16, bpm);
+    const from = 8 * SR;
+    const level = {};
+    const half = {};
+    for (const even of [0, 0.5, 1]) {
+      const { out, outL } = playBands({ decay: 10, even, mix: 1 }, x);
+      half[even] = bandsForHalf(out, from, x.length);
+      level[even] = dB(rms(outL, from, x.length));
+    }
+    // The tempo picks two or a few bands; Even 1 shares it out over many.
+    assert.ok(half[0] <= 6, `${bpm} bpm, Even 0: ${half[0]} bands carry half`);
+    assert.ok(half[1] >= 18, `${bpm} bpm, Even 1: ${half[1]} bands carry half`);
+    assert.ok(half[0.5] > half[0] && half[0.5] < half[1]);
+    assert.ok(Math.abs(level[1] - level[0]) < 1.5, `${bpm} bpm: ${(level[1] - level[0]).toFixed(1)} dB louder at Even 1`);
+    assert.ok(Math.abs(level[0.5] - level[0]) < 3, `${bpm} bpm: ${(level[0.5] - level[0]).toFixed(1)} dB louder at Even 0.5`);
+  }
+});
+
+test('Resonator: Even comes before Tilt, so Tilt still slopes an evened bank', () => {
+  const { x } = drumLoop(10);
+  const from = 5 * SR;
+  for (const filtermode of [0, 1]) {
+    const slope = (tilt) => {
+      const { out } = playBands({ decay: 3, even: 1, tilt, mix: 1, filtermode }, x);
+      const e = out.map((o) => dB(rms(o, from, x.length)));
+      // The bottom four bands against the top four.
+      const mean = (a) => a.reduce((s, v) => s + v, 0) / a.length;
+      return mean(e.slice(-4)) - mean(e.slice(0, 4));
+    };
+    const change = slope(24) - slope(-24);
+    assert.ok(change > 36, `${filtermode ? 'choke' : 'sustain'}: Tilt ±24 moves the top against the bottom by ${change.toFixed(1)} dB`);
+  }
+});
+
+test('Resonator: Tilt slopes across the window - its full turn, top band against bottom, at any Shift', () => {
+  for (const shift of [0, 12, -9]) {
+    const { fx } = play(ResonatorProcessor, RESONATOR, { tilt: 24, shift }, 0.01);
+    const b = fx.bank.bands;
+    const n = fx.bank.count;
+    // From the window's bottom to a semitone under its top: 47/48 of 24 dB.
+    assert.ok(Math.abs(dB(b.amp[n - 1] / b.amp[0]) - (24 * 47) / 48) < 1e-9);
+    // And level about the middle: middle C plus Shift is at 0 dB.
+    const mid = Array.from(b.hz.subarray(0, n)).findIndex((hz) => Math.abs(hz - pitchHz(60 + shift)) < 1e-6);
+    assert.ok(Math.abs(b.amp[mid] - 1) < 1e-12);
+  }
+});
+
+test('Resonator: Octaves sets how many octaves of the scale there are bands on', () => {
+  const count = (params, shapes = []) => play(ResonatorProcessor, RESONATOR, params, 0.01, { shapes }).fx.cellCount;
+  const penta = [{ param: 'scale', slot: 1, table: scaleTable('C minor pentatonic') }];
+  for (const [octaves, chromatic, pentatonic] of [[1, 12, 5], [2, 24, 10], [4, 48, 20], [6, 72, 30]]) {
+    assert.equal(count({ octaves }), chromatic, `${octaves} octaves, chromatic`);
+    assert.equal(count({ octaves, scale: 1 }, penta), pentatonic, `${octaves} octaves, pentatonic`);
+  }
+  // One octave about middle C: F#3 up to F#4.
+  assert.deepEqual(bandPitches(play(ResonatorProcessor, RESONATOR, { octaves: 1 }, 0.01).fx)[0], 54);
+  // At the top, the whole audible range: every semitone from 20 Hz to 20 kHz, about 120 bands.
+  const { fx } = play(ResonatorProcessor, RESONATOR, { octaves: 10 }, 0.01);
+  const hz = Array.from(fx.bank.bands.hz.subarray(0, fx.bank.count));
+  assert.equal(hz.length, 120);
+  assert.ok(hz[0] >= 20 && hz[0] < 21.3, `lowest ${hz[0]} Hz`);
+  assert.ok(hz[hz.length - 1] <= 20000 && hz[hz.length - 1] > 18800, `highest ${hz[hz.length - 1]} Hz`);
+  // Shift cannot push the window out of the audible range: it slides back inside.
+  for (const shift of [-24, 24]) {
+    const at = play(ResonatorProcessor, RESONATOR, { octaves: 8, shift }, 0.01).fx;
+    const h = Array.from(at.bank.bands.hz.subarray(0, at.bank.count));
+    assert.equal(h.length, 96);
+    assert.ok(h[0] >= 20 && h[h.length - 1] <= 20000);
+  }
+});
+
+test('Resonator: Octaves 4 is the window it always was, C2 to C6 moved by Shift', () => {
+  for (const shift of [0, 7, -12]) {
+    const four = play(ResonatorProcessor, RESONATOR, { octaves: 4, shift, tilt: 9, ringtilt: 0.6 }, 0.05);
+    assert.deepEqual(bandPitches(four.fx), inWindow(new Set([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]), shift));
+    // The lift is the four octaves' own: ln(1000) over four octaves, exactly.
+    const b = four.fx.bank.bands;
+    const lift = Math.log(1000) / ((48 * Math.LN2) / 12);
+    const dln = Math.LN2 / 12;
+    const pos = 0;
+    const q = 1 + (Math.PI * pitchHz(60) * (1 - 0.05)) / Math.log(1000);
+    const damping = 1 / (q * Math.pow(4, 0.6 * (2 * pos - 1)));
+    const share = lift * dln * Math.min(1, (2 * dln) / (Math.PI * damping));
+    assert.equal(b.gL[0], Math.sqrt((2 / Math.PI) * share * damping) * Math.SQRT2 * Math.cos(Math.PI / 4));
+    assert.equal(b.amp[0], Math.pow(10, (9 * (pos - 0.5)) / 20));
+  }
+});
+
+test('Resonator: as loud at any Octaves, on pink noise', () => {
+  const level = {};
+  for (const octaves of [1, 2.5, 4, 7, 10]) {
+    const noise = pinkNoise();
+    const { outL } = play(ResonatorProcessor, RESONATOR, { octaves, mix: 1, decay: 1 }, 3, { input: () => noise() });
+    level[octaves] = dB(rms(outL, SR, 3 * SR));
+  }
+  for (const octaves of [1, 2.5, 7, 10]) {
+    assert.ok(Math.abs(level[octaves] - level[4]) < 2.5, `${octaves} octaves: ${(level[octaves] - level[4]).toFixed(1)} dB against 4`);
+  }
+});
+
+test('Resonator: what the bands put out is soft-clipped - untouched low down, never past full scale', () => {
+  for (const v of [0, 0.1, -0.3, 0.5, 0.7, -0.7]) assert.equal(resonatorSoftClip(v), v);
+  let last = 0;
+  for (let v = 0.7; v < 20; v += 0.01) {
+    const y = resonatorSoftClip(v);
+    assert.ok(y <= 1 && y >= last);
+    assert.equal(resonatorSoftClip(-v), -y);
+    last = y;
+  }
+  // Smooth at the knee: its slope is 1 there.
+  assert.ok(Math.abs((resonatorSoftClip(0.7 + 1e-6) - 0.7) / 1e-6 - 1) < 1e-3);
+  // A loud loop at the longest Decay, every band struck, stays under full scale.
+  const { x } = drumLoop(8);
+  const loud = x.map((v) => v * 4);
+  const { outL, outR } = playBands({ decay: 10, mix: 1, even: 1 }, loud, { record: false });
+  for (let i = 0; i < outL.length; i++) assert.ok(Math.abs(outL[i]) <= 1 && Math.abs(outR[i]) <= 1);
+});
+
+test('Resonator: every preset stays under full scale on a drum loop, and near the dry level at its Mix', () => {
+  const { x } = drumLoop(12);
+  const from = 4 * SR;
+  const dry = dB(rms(x, from, x.length));
+  for (const [name, preset] of [['defaults', {}], ...Object.entries(RESONATOR.presets)]) {
+    const { outL, outR } = playBands(preset, x, { record: false });
+    let peak = 0;
+    for (let i = 0; i < outL.length; i++) peak = Math.max(peak, Math.abs(outL[i]), Math.abs(outR[i]));
+    assert.ok(peak <= 1, `${name}: peaks at ${dB(peak).toFixed(1)} dBFS`);
+    const off = dB(rms(outL, from, x.length)) - dry;
+    assert.ok(Math.abs(off) < 4.5, `${name}: ${off.toFixed(1)} dB against dry`);
+  }
+});
+
+test('Resonator: as loud at every Even, on a loop and on pink noise, at any Decay', () => {
+  // 12 dB down, so the output's soft clip stays out of it: at short Decays an evened loop is far
+  // peakier than one left alone (its onsets line up across many bands), and at full level the
+  // clip would take the top off its hits - which is the clip's doing, not Even's.
+  const { x } = drumLoop(12);
+  const loop = x.map((v) => v * 0.25);
+  const noise = pinkNoise();
+  const pink = Float32Array.from({ length: 12 * SR }, () => noise());
+  for (const [what, input] of [['drum loop', loop], ['pink noise', pink]]) {
+    for (const decay of [1, 4, 10]) {
+      for (const filtermode of [0, 1]) {
+        const level = (even) => {
+          const { outL } = playBands({ decay, even, mix: 1, filtermode }, input, { record: false });
+          return dB(rms(outL, 6 * SR, input.length));
+        };
+        const none = level(0);
+        for (const even of [0.25, 0.5, 0.75, 1]) {
+          const off = level(even) - none;
+          assert.ok(Math.abs(off) < 0.5, `${what}, Decay ${decay}, ${filtermode ? 'choke' : 'sustain'}: Even ${even} is ${off.toFixed(2)} dB off Even 0`);
+        }
+      }
+    }
+  }
 });

@@ -76,7 +76,7 @@ function sidebandsDb(x, carrier = CARRIER) {
  * Renders a device with one control swept from `from` to `to`, and answers with the block-rate
  * artifact in each output channel.
  */
-function sweep(Processor, descriptor, sweptId, from, to, fixed = {}, { blocks = BLOCKS } = {}) {
+function sweep(Processor, descriptor, sweptId, from, to, fixed = {}, { blocks = BLOCKS, stepped = false } = {}) {
   const fx = new Processor(SR, BLOCK);
   const param = findParam(descriptor, sweptId);
   const values = { ...defaultValues(descriptor), ...fixed };
@@ -102,7 +102,10 @@ function sweep(Processor, descriptor, sweptId, from, to, fixed = {}, { blocks = 
       [input, input],
       [left.subarray(b * BLOCK, (b + 1) * BLOCK), right.subarray(b * BLOCK, (b + 1) * BLOCK)],
       BLOCK,
-      { ...values, [sweptId]: swept },
+      // Stepped: the same sweep handed over once a block, what a device that tuned at the
+      // block rate would hear - the yardstick for a control whose artifacts the reference tone
+      // does not predict.
+      { ...values, [sweptId]: stepped ? swept.subarray(0, 1) : swept },
     );
   }
   // The opening blocks are the device settling from silence, which is a real transient.
@@ -165,11 +168,63 @@ test('sweeping a filter cutoff is smooth, in BOTH channels', () => {
   // right channel then used whatever the last sample of that loop had left behind - one tuning
   // for its whole block. Smooth on the left, a staircase on the right, which is why it was heard
   // on a stereo track and not on a mono one.
-  for (const mode of ['lowpass', 'lowpass 24', 'ladder', 'bandpass', 'formant']) {
+  for (const mode of ['lowpass', 'lowpass 24', 'ladder', 'bandpass', 'formant', 'notches']) {
     const m = FILTER.params.find((p) => p.id === 'mode').options.indexOf(mode);
     assertSmooth(`filter cutoff (${mode})`, FilterProcessor, FILTER, 'cutoff', 300, 6000, { mode: m, resonance: 0.5 });
   }
   assertSmooth('filter resonance', FilterProcessor, FILTER, 'resonance', 0, 0.95, { cutoff: 700 });
+});
+
+test('moving the vowel of the formant mode is smooth, on both axes', () => {
+  // Morph and Open blend four vowels per sample, as Cutoff tunes the peaks per sample: a vowel
+  // that changed once a block would buzz under a talking sweep. A moving vowel is not a gain on
+  // the tone, so the reference tone's yardstick does not apply - each sweep is held against the
+  // same sweep handed over once a block instead. Cutoff is set so the peaks cross the test tone;
+  // a sweep that never touched it would pass stepped or not.
+  const formant = FILTER.params.find((p) => p.id === 'mode').options.indexOf('formant');
+  const cases = [
+    ['morph', { mode: formant, cutoff: 20, resonance: 0.3, open: 0 }],
+    ['morph', { mode: formant, cutoff: 20, resonance: 0.6, open: 0 }],
+    ['open', { mode: formant, cutoff: 100, resonance: 0.3, morph: 0 }],
+    ['open', { mode: formant, cutoff: 100, resonance: 0.6, morph: 0, drive: 6 }],
+  ];
+  for (const [id, fixed] of cases) {
+    const smooth = sweep(FilterProcessor, FILTER, id, 0, 1, fixed);
+    const stepped = sweep(FilterProcessor, FILTER, id, 0, 1, fixed, { stepped: true });
+    for (const channel of ['left', 'right']) {
+      assert.ok(
+        smooth[channel] < stepped[channel] - 8,
+        `formant ${id} ${JSON.stringify(fixed)} (${channel}): ${smooth[channel].toFixed(1)} dB of block-rate sidebands, `
+        + `against ${stepped[channel].toFixed(1)} for the same sweep stepped - it is stepping`,
+      );
+    }
+  }
+});
+
+test('moving the notch bank is smooth on Morph and Resonance, driven or not', () => {
+  // Morph respaces six notches per sample and Resonance re-widens and re-deepens them; either
+  // stepping once a block would buzz under a sweep. Held against the same sweep stepped, as the
+  // vowel is. The cutoff puts notches across the test tone at every spacing. Driven at three, not
+  // harder: past that a loud tone fills its notch, so moving the notch barely touches it and even
+  // the stepped sweep stops showing - a test that could not fail.
+  const notches = FILTER.params.find((p) => p.id === 'mode').options.indexOf('notches');
+  const cases = [
+    ['morph', 0, 1, { mode: notches, cutoff: 60, resonance: 0.6 }],
+    ['morph', 0, 1, { mode: notches, cutoff: 60, resonance: 0.6, drive: 3 }],
+    ['resonance', 0, 1, { mode: notches, cutoff: 150, morph: 0.4 }],
+    ['resonance', 0, 1, { mode: notches, cutoff: 150, morph: 0.4, drive: 3 }],
+  ];
+  for (const [id, from, to, fixed] of cases) {
+    const smooth = sweep(FilterProcessor, FILTER, id, from, to, fixed);
+    const stepped = sweep(FilterProcessor, FILTER, id, from, to, fixed, { stepped: true });
+    for (const channel of ['left', 'right']) {
+      assert.ok(
+        smooth[channel] < stepped[channel] - 8,
+        `notches ${id} ${JSON.stringify(fixed)} (${channel}): ${smooth[channel].toFixed(1)} dB of block-rate sidebands, `
+        + `against ${stepped[channel].toFixed(1)} for the same sweep stepped - it is stepping`,
+      );
+    }
+  }
 });
 
 test('sweeping an equalizer band is smooth', () => {

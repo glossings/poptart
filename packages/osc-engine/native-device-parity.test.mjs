@@ -413,7 +413,13 @@ const LONG_RUN = { Grit: BLOCK * 96, Character: BLOCK * 240, VocalShift: BLOCK *
 // with these controls changed.
 const PINNED = {
   // A dense cloud repitched: the grains cancel, and what is heard is lifted back.
-  GrainEcho: [{ time: 0.02, size: 300, density: 97, spray: 0, feedback: 0.78, pitch: 0.5 }],
+  // And Random Size: dense and sparse, at the top of its reach, fed back and repitched.
+  GrainEcho: [
+    { time: 0.02, size: 300, density: 97, spray: 0, feedback: 0.78, pitch: 0.5 },
+    { time: 0.05, size: 200, density: 40, randomsize: 1, random: 7, feedback: 0.6 },
+    { time: 0.1, size: 30, density: 8, randomsize: 0.5, pitch: -5, spray: 0.8 },
+    { time: 0.03, size: 500, density: 20, randomsize: 0.8, pitch: 12, random: 12, feedback: 0.7, spread: 1, mix: 1 },
+  ],
   // The two presets character() ships (pattern-core's character.mjs), then each stage on its own.
   Character: [
     { drive: 0.1, tone: 18000, wow: 0.015, flutter: 0.01, hiss: -88 },
@@ -441,13 +447,21 @@ const PINNED = {
   ],
   // Dry, a blend over a shift, and a blend over a shift and a formant move.
   VocalShift: [{ mix: 0 }, { mix: 0.5, pitch: 7 }, { mix: 0.3, pitch: -5, formant: 3 }],
-  // Every circuit model at the ends of its controls: singing and driven hard low down, wide open
-  // and nearly singing, and shut at the bottom with a morph all the way over.
-  Filter: DRIVEN_MODES.flatMap((name) => [
-    { mode: FILTER_MODES.indexOf(name), cutoff: 300, resonance: 1, drive: 8, morph: 0.7 },
-    { mode: FILTER_MODES.indexOf(name), cutoff: 18000, resonance: 0.95, drive: 1, morph: 0.25 },
-    { mode: FILTER_MODES.indexOf(name), cutoff: 20, resonance: 0, drive: 4, morph: 1 },
-  ]),
+  // Every circuit model and the vowel at the ends of its controls: singing and driven hard low
+  // down, wide open and nearly singing, and shut at the bottom with a morph all the way over; and
+  // the vowel at the corners of its plane.
+  Filter: [
+    ...DRIVEN_MODES.flatMap((name) => [
+      { mode: FILTER_MODES.indexOf(name), cutoff: 300, resonance: 1, drive: 8, morph: 0.7, open: 0.9 },
+      { mode: FILTER_MODES.indexOf(name), cutoff: 18000, resonance: 0.95, drive: 1, morph: 0.25, open: 0.1 },
+      { mode: FILTER_MODES.indexOf(name), cutoff: 20, resonance: 0, drive: 4, morph: 1, open: 0 },
+    ]),
+    ...[[0, 0], [1, 0], [0, 1], [1, 1], [0.5, 0.5]].map(([morph, open]) => ({ mode: FILTER_MODES.indexOf('formant'), cutoff: 2000, resonance: 0.8, drive: 3, morph, open })),
+    // The notch bank static: every spacing, wide and narrow, clean and grabbing, and at the top
+    // where its notches fade out.
+    ...[0, 0.5, 1].flatMap((morph) => [0, 1].flatMap((resonance) => [1, 6].map((drive) => ({ mode: FILTER_MODES.indexOf('notches'), cutoff: 110, resonance, drive, morph })))),
+    { mode: FILTER_MODES.indexOf('notches'), cutoff: 9000, resonance: 0.9, drive: 2, morph: 1 },
+  ],
   // Always-glide, with a glide long enough to still be moving when the chords change.
   Wavetable: [{ 'glide': 0.05, 'glide.mode': 1 }, { 'glide': 0.05, 'glide.mode': 0 }],
   // Every color, filtered and narrowed so the tone and width paths run too, and the digital
@@ -465,7 +479,16 @@ const PINNED = {
     { color: 9, character: 1, pitch: -12 },
   ],
   // A body high enough that its upper modes are band-limited away.
-  Drum: [{ pitch: 48, material: 0.5, drop: 12 }, { click: 1, clickhp: 2000, clicklp: 3000 }],
+  // Then the FM: every Algorithm with both operators, snapped and not, with feedback and noise on
+  // operator 1, the pair's tone, a deep Drop on its own time, and a high note fading the links.
+  Drum: [
+    { pitch: 48, material: 0.5, drop: 12 }, { click: 1, clickhp: 2000, clicklp: 3000 },
+    { fm: 0.7, fmratio: 2.3, fm2: 0.5, fm2ratio: 3.7, algorithm: 0, fmfeedback: 0.6, fmdecay: 0.4, material: 0.3 },
+    { fm: 0.5, fmratio: 1.41, fmsnap: 0, fm2: 0.6, fm2ratio: 2.76, algorithm: 1, fmdecay: 0.8, ring: 1 },
+    { fm: 0.4, fmratio: 2, fm2: 0.8, fm2ratio: 1.48, fmsnap: 0, algorithm: 2, fmdecay: 1.5, decay: 0.1 },
+    { fm: 0.8, fmratio: 4.7, fmsnap: 0, fmnoise: 0.7, fmfeedback: 1, drop: 40, droptime: 0.2, fmdecay: 0.3 },
+    { pitch: 36, fm: 1, fmratio: 7, fm2: 1, fm2ratio: 8, algorithm: 0, fmnoise: 0.4, fmdecay: 2 },
+  ],
   // A catch on every 1/32 that happens half the time, or never: which beats fire is the hash's
   // say, and both engines have to draw the same ones.
   Stutter: [
@@ -531,6 +554,10 @@ const PINNED = {
     ...[0, 1, 2, 3].map((shape) => ({ 'osc1.shape': shape, 'osc2.shape': 3 - shape, 'osc1.width': 0.2, 'osc2.width': 0.9, sync: 1, 'osc2.semi': 7, sub: 0.5, noise: 0.2 })),
     ...ANALOG_FILTER_TYPES.map((_, type) => ({ 'filter.type': type, resonance: 1, drive: 8, cutoff: 300, envamount: 60, morph: 0.7 })),
     ...ANALOG_FILTER_TYPES.map((_, type) => ({ 'filter.type': type, resonance: 0.5, morph: 0.4, cutoff: 2000 })),
+    // The vowel at the corners of its plane, under the filter envelope.
+    ...[[0, 0], [1, 0], [0, 1], [1, 1]].map(([morph, open]) => ({ 'filter.type': ANALOG_FILTER_TYPES.indexOf('formant'), resonance: 0.85, drive: 4, morph, open })),
+    // The notch bank at three spacings, under the filter envelope, clean and driven.
+    ...[[0, 1], [0.5, 5], [1, 1]].map(([morph, drive]) => ({ 'filter.type': ANALOG_FILTER_TYPES.indexOf('notches'), resonance: 0.8, drive, morph, cutoff: 200 })),
     { keytrack: 1, envamount: -96, velocity: 1, cutoff: 20000 },
     { keytrack: 0, envamount: 96, velocity: 0, cutoff: 20, 'fenv.attack': 0.01, 'fenv.decay': 0.02 },
     { voices: 1, glide: 0.03, drift: 1 },
@@ -568,6 +595,11 @@ const PINNED = {
     { attack: 0.005, wash: 1, shimmer: 1, size: 0, feedback: 0 },
     { attack: 0.005, wash: 0.7, shimmer: 0.5, size: 1, width: 1, feedback: 0 },
     ...ANALOG_FILTER_TYPES.map((_, type) => ({ attack: 0.005, 'filter.type': type, resonance: 1, drive: 8, cutoff: 600 })),
+    // Morph on a two-pole circuit, and the vowel at the corners of its plane.
+    { attack: 0.005, 'filter.type': ANALOG_FILTER_TYPES.indexOf('sallen'), resonance: 0.7, morph: 0.8 },
+    ...[[0, 0], [1, 0], [0, 1], [1, 1]].map(([morph, open]) => ({ attack: 0.005, 'filter.type': ANALOG_FILTER_TYPES.indexOf('formant'), resonance: 0.85, drive: 4, cutoff: 2000, morph, open })),
+    // The notch bank at three spacings, clean and driven.
+    ...[[0, 1], [0.5, 5], [1, 1]].map(([morph, drive]) => ({ attack: 0.005, 'filter.type': ANALOG_FILTER_TYPES.indexOf('notches'), resonance: 0.8, drive, morph, cutoff: 200 })),
     { attack: 0.005, release: 0.01, voices: 2, level: 1 },
   ],
   // The ends of every part: the most sweep on the longest pulse, all-noise click, the most drive,
@@ -1214,6 +1246,8 @@ const PATCHED = [
   { id: 'Crossover', param: 'frequency' },
   { id: 'Distort', param: 'drive' },
   { id: 'Distort', param: 'character' },
+  { id: 'Distort', param: 'bias' },
+  { id: 'Distort', param: 'feedback', pin: { drive: 12 } },
   // Every Grit control a signal moves per sample, each with the stage it feeds turned up.
   { id: 'Grit', param: 'noise', pin: { noise: 1, noisetype: 1 } },
   { id: 'Grit', param: 'smear', pin: { smearwidth: 40 } },
@@ -1234,6 +1268,8 @@ const PATCHED = [
   { id: 'Drum', param: 'level' },
   { id: 'Analog', param: 'cutoff' },
   { id: 'Analog', param: 'mix' },
+  { id: 'Analog', param: 'morph', pin: { 'filter.type': 13, resonance: 0.8, cutoff: 3000 } },
+  { id: 'Analog', param: 'open', pin: { 'filter.type': 13, resonance: 0.8, cutoff: 3000 } },
   { id: 'Spring', param: 'drive' },
   { id: 'Spring', param: 'shake' },
   { id: 'Pluck', param: 'level' },
@@ -1244,6 +1280,8 @@ const PATCHED = [
   { id: 'Drone', param: 'cutoff', pin: { attack: 0.005 } },
   { id: 'Drone', param: 'level', pin: { attack: 0.005 } },
   { id: 'Drone', param: 'shape', pin: { attack: 0.005 } },
+  { id: 'Drone', param: 'morph', pin: { attack: 0.005, 'filter.type': 13, resonance: 0.8 } },
+  { id: 'Drone', param: 'open', pin: { attack: 0.005, 'filter.type': 13, resonance: 0.8 } },
 ];
 
 for (const { id, param, pin = {} } of PATCHED) {
@@ -1333,6 +1371,49 @@ for (const name of DRIVEN_MODES) {
     const browser = runBrowserSwept(device, { values, input, frames, notes: [], channels: 2, sweptId: 'cutoff', swept });
     const { rmsA } = compare('Filter', `${name} with its cutoff swept at audio rate`, native, browser);
     assert.ok(rmsA > 1e-3, `Filter ${name}: nothing came out`);
+  });
+}
+
+// The notch bank with its spacing and its width moved at audio rate, clean and driven - the
+// ripping sound: six notches, the depths, the fade, the makeup and the grab recomputed per sample
+// on both engines. (Its cutoff swept is in the driven-modes loop above.)
+for (const id of ['morph', 'resonance']) {
+  for (const drive of [1, 6]) {
+    test(`Filter's notches follows its ${id} swept at audio rate the same on both engines, at drive ${drive}`, { skip: compiler ? false : 'no clang++' }, () => {
+      const binary = buildHarness(devices);
+      const { device } = devices.find((d) => d.id === 'Filter');
+      const frames = BLOCK * 24;
+      const index = device.params.findIndex((p) => p.id === id);
+      const swept = sweptValues(device.params[index], frames);
+      const file = writeFile(path.join(WORK, `Filter-notches-${id}-${drive}-swept.f32`), swept);
+      const pin = { mode: FILTER_MODES.indexOf('notches'), cutoff: 120, resonance: 0.85, drive, morph: 0.5 };
+      const values = device.params.map((p) => (p.id in pin ? pin[p.id] : p.default));
+      const input = testSignal(frames, 2);
+      const native = runNative(binary, { id: 'Filter', values, input, frames, moving: [{ param: index, file }] });
+      const browser = runBrowserSwept(device, { values, input, frames, notes: [], channels: 2, sweptId: id, swept });
+      const { rmsA } = compare('Filter', `notches with its ${id} swept at audio rate, drive ${drive}`, native, browser);
+      assert.ok(rmsA > 1e-3, `Filter notches ${id}: nothing came out`);
+    });
+  }
+}
+
+// The vowel moved at audio rate along both of its axes, ringing and driven: the bilinear blend,
+// the trim and the saturation limits recomputed per sample on both engines.
+for (const id of ['morph', 'open']) {
+  test(`Filter's formant follows its ${id} swept at audio rate the same on both engines`, { skip: compiler ? false : 'no clang++' }, () => {
+    const binary = buildHarness(devices);
+    const { device } = devices.find((d) => d.id === 'Filter');
+    const frames = BLOCK * 24;
+    const index = device.params.findIndex((p) => p.id === id);
+    const swept = sweptValues(device.params[index], frames);
+    const file = writeFile(path.join(WORK, `Filter-formant-${id}-swept.f32`), swept);
+    const pin = { mode: FILTER_MODES.indexOf('formant'), cutoff: 900, resonance: 0.9, drive: 5, morph: 0.3, open: 0.6 };
+    const values = device.params.map((p) => (p.id in pin ? pin[p.id] : p.default));
+    const input = testSignal(frames, 2);
+    const native = runNative(binary, { id: 'Filter', values, input, frames, moving: [{ param: index, file }] });
+    const browser = runBrowserSwept(device, { values, input, frames, notes: [], channels: 2, sweptId: id, swept });
+    const { rmsA } = compare('Filter', `formant with its ${id} swept at audio rate`, native, browser);
+    assert.ok(rmsA > 1e-3, `Filter formant ${id}: nothing came out`);
   });
 }
 
@@ -1537,11 +1618,14 @@ test('Drum strikes each hit with its controls where it lands, the same on both e
     .map((frame, k) => ({ frame, note: 45 + 3 * k, velocity: 0.6 + 0.05 * k }));
   const input = new Float32Array(frames * 2);
   let loudest = 0;
-  for (const param of ['material', 'pitch', 'noisetone', 'decay', 'stutter', 'edge', 'ring', 'noisetail', 'drive', 'noiselength', 'fm', 'fmratio', 'cutoff', 'resonance', 'filtersweep', 'filterdecay']) {
+  // With both operators up (and a Drop to time), so every FM control is heard where it is swept.
+  const fmOn = { noise: 0.3, fm: 0.5, fm2: 0.4, fmfeedback: 0.3, fmnoise: 0.3, drop: 12 };
+  for (const param of ['material', 'pitch', 'noisetone', 'decay', 'stutter', 'edge', 'ring', 'noisetail', 'drive', 'noiselength', 'fm', 'fmratio', 'cutoff', 'resonance', 'filtersweep', 'filterdecay',
+    'droptime', 'fmdecay', 'fmsnap', 'fmfeedback', 'fmnoise', 'fm2', 'fm2ratio', 'algorithm']) {
     const index = device.params.findIndex((p) => p.id === param);
     const swept = sweptValues(device.params[index], frames, 40);
     const file = writeFile(path.join(WORK, `Drum-latch-${param}.f32`), swept);
-    const values = defaultValues(device).map((v, i) => (device.params[i].id === 'noise' ? 0.3 : v));
+    const values = defaultValues(device).map((v, i) => (device.params[i].id in fmOn ? fmOn[device.params[i].id] : v));
     const native = runNative(binary, { id: 'Drum', values, input, frames, notes, samples: [], keyed: null, moving: [{ param: index, file }], outs: 2 });
     const browser = runBrowserSwept(device, { values, input, frames, notes, channels: 2, sweptId: param, swept });
     const { rmsA } = compare('Drum', `with ${param} patched, struck at every hit`, native, browser);
@@ -2022,6 +2106,63 @@ test('a drawn Distort curve shapes the same on both engines', { skip: compiler ?
   }
 });
 
+// Distort's Feedback loop, closed round every curve at both ends of the knob and at every rate the
+// curve runs at, over a run that ends in silence. The loop's gain is under one, so a difference in
+// the last place dies away round it rather than growing: every curve is compared sample for sample,
+// tail and all.
+test("Distort's Feedback loop sounds the same on both engines at every curve", { skip: compiler ? false : 'no clang++' }, () => {
+  const binary = buildHarness(devices);
+  const { device } = devices.find((d) => d.id === 'Distort');
+  const modes = device.params.find((p) => p.id === 'mode').options;
+  const frames = BLOCK * 24;
+  const input = testSignal(frames);
+  for (const [mode, name] of modes.entries()) {
+    for (const feedback of [-1, 1]) {
+      for (const oversample of [0, 2]) {
+        const pin = { mode, feedback, oversample, drive: 18, bias: 0.1 };
+        const values = device.params.map((p) => (p.id in pin ? pin[p.id] : p.default));
+        const what = `${name} at Feedback ${feedback}, oversample ${oversample}`;
+        const native = runNative(binary, { id: 'Distort', values, input, frames });
+        const browser = runBrowser(device, { values, input, frames, channels: 2 });
+        compare('Distort', what, native, browser);
+        let energy = 0;
+        for (const v of native) energy += v * v;
+        assert.ok(Math.sqrt(energy / native.length) > 1e-3, `Distort ${what}: nothing came out`);
+      }
+    }
+  }
+});
+
+// Distort changing curve while it plays, with the Feedback loop open and closed: once on a block's
+// edge and once half way through a block - which, the mode being read once a block, both engines
+// take at the next edge - through steep curves into flat ones and back, so the fade, the auto gain
+// ramp and the loop's scaling and state all move at once.
+test('Distort changes curve the same on both engines, with the loop open and closed', { skip: compiler ? false : 'no clang++' }, () => {
+  const binary = buildHarness(devices);
+  const { device } = devices.find((d) => d.id === 'Distort');
+  const modes = device.params.find((p) => p.id === 'mode').options;
+  const modeIndex = device.params.findIndex((p) => p.id === 'mode');
+  const frames = BLOCK * 24;
+  const input = testSignal(frames);
+  const runs = [['harmonics', 'fold', 'cheby'], ['sine', 'hard', 'wrap'], ['chaos', 'stairs', 'soft'], ['bitflip', 'tube', 'westcoast'], ['diode', 'rectify', 'asym']];
+  for (const names of runs) {
+    const [a, b, c] = names.map((name) => modes.indexOf(name));
+    const swept = Float32Array.from({ length: frames }, (_, i) => (i < BLOCK * 8 ? a : i < BLOCK * 15 + 64 ? b : c));
+    const file = writeFile(path.join(WORK, 'Distort-modes.f32'), swept);
+    for (const feedback of [-1, 0, 1]) {
+      for (const oversample of [0, 2]) {
+        const pin = { feedback, oversample, drive: 12, autogain: 1 };
+        const values = device.params.map((p) => (p.id in pin ? pin[p.id] : p.default));
+        const what = `${names.join(' to ')} at Feedback ${feedback}, oversample ${oversample}`;
+        const native = runNative(binary, { id: 'Distort', values, input, frames, samples: [], keyed: null, moving: [{ param: modeIndex, file }], outs: 2 });
+        const browser = runBrowserSwept(device, { values, input, frames, channels: 2, sweptId: 'mode', swept });
+        const { rmsA } = compare('Distort', what, native, browser);
+        assert.ok(rmsA > 1e-3, `Distort ${what}: nothing came out`);
+      }
+    }
+  }
+});
+
 test('the Kick plays a drawn pitch curve the same on both engines', { skip: compiler ? false : 'no clang++' }, () => {
   const binary = buildHarness(devices);
   const { device } = devices.find((d) => d.id === 'Kick');
@@ -2401,6 +2542,11 @@ const BANK_RUNS = [
   { what: 'on random lines', set: { mode: 2, rate: 37, depth: 0.8 } },
   { what: 'on random lines, the sides part way apart', set: { mode: 2, rate: 23, depth: 1, stereo: 0.6, bands: 23 } },
   { what: 'on random lines a sixteenth apart', set: { mode: 2, sync: 4, depth: 0.5, stereo: 1 } },
+  { what: 'scrolling slowly, Shape quicker than the scroll', set: { mode: 0, scroll: 3 } },
+  { what: 'scrolling at a speed that lands on a sample exactly', set: { mode: 0, scroll: 40, stereo: 1 } },
+  { what: 'stepping', set: { mode: 3, rate: 23, depth: 0.9 } },
+  { what: 'stepping, the sides part way apart', set: { mode: 3, rate: 11, depth: 1, stereo: 0.6, bands: 23 } },
+  { what: 'stepping a sixteenth apart', set: { mode: 3, sync: 4, depth: 0.7, stereo: 1 } },
 ];
 
 for (const id of ['Filterbank', 'Resonator']) {
@@ -2455,6 +2601,13 @@ test('Resonator tunes to a scale, and to one off the 12-tone grid, the same on b
     ['D dorian', { drift: 1, spread: 0.4, decay: 2 }],
     ['31edo major', { drift: 0.6, ringtilt: 0.8, mode: 2, depth: 0.9, stereo: 0.5 }],
     ['D dorian', { ringtilt: -1, tilt: 6 }],
+    // Every density of scale, the window shifted to both ends, Decay at both ends.
+    ['C chromatic', { decay: 0.05 }],
+    ['C chromatic', { shift: 24, decay: 10 }],
+    ['C minor pentatonic', { shift: -24, decay: 0.05, ringtilt: 1 }],
+    ['C minor pentatonic', { shift: 7, decay: 10, drift: 0.8, spread: 0.6 }],
+    ['C5', { decay: 0.05, shift: 12 }],
+    ['C5', { decay: 10, shift: -7, ringtilt: -1 }],
   ]) {
     const table = scaleTable(name);
     const file = writeFile(path.join(WORK, 'Resonator-scale.f32'), table);
@@ -2463,6 +2616,68 @@ test('Resonator tunes to a scale, and to one off the 12-tone grid, the same on b
     const theirs = runBrowserBank(device, { values: settings, input, frames, shapes: [{ param: 'scale', slot: 1, table }] });
     const { rmsA } = compare('Resonator', `in ${name} at ${JSON.stringify(set)}`, mine, theirs);
     assert.ok(rmsA > 1e-3, `Resonator in ${name}: nothing came out`);
+  }
+});
+
+test('GrainEcho snaps its grains to a scale, and to one off the 12-tone grid, the same on both engines', { skip: compiler ? false : 'no clang++' }, () => {
+  const binary = buildHarness(devices);
+  const { device } = devices.find((d) => d.id === 'GrainEcho');
+  const frames = BLOCK * 600;
+  const scale = device.params.findIndex((p) => p.id === 'scale');
+  const input = testSignal(frames, 2, 17);
+  for (const [name, set] of [
+    ['c minor', { time: 0.05, random: 12, feedback: 0.6 }],
+    ['e minor pentatonic', { time: 0.03, pitch: -5, random: 7, size: 150, randomsize: 0.7, feedback: 0.5 }],
+    ['31edo major', { time: 0.04, pitch: 3, random: 12, density: 60, feedback: 0.7, spread: 1, mix: 1 }],
+    ['702. 1200.', { time: 0.02, random: 12, size: 300, randomsize: 1, spray: 0.8 }],
+  ]) {
+    const table = scaleTable(name);
+    const file = writeFile(path.join(WORK, 'GrainEcho-scale.f32'), table);
+    const settings = device.params.map((p) => (p.id === 'scale' ? 1 : p.id in set ? set[p.id] : p.default));
+    const mine = runNative(binary, { id: 'GrainEcho', values: settings, input, frames, shapes: [{ param: scale, slot: 1, file }] });
+    const theirs = runBrowserBank(device, { values: settings, input, frames, shapes: [{ param: 'scale', slot: 1, table }] });
+    const { rmsA } = compare('GrainEcho', `in ${name} at ${JSON.stringify(set)}`, mine, theirs);
+    assert.ok(rmsA > 1e-3, `GrainEcho in ${name}: nothing came out`);
+    // And the scale is heard: the same run with none is a different sound.
+    const free = runBrowserBank(device, { values: device.params.map((p) => (p.id in set ? set[p.id] : p.default)), input, frames });
+    let differs = 0;
+    for (let i = 0; i < free.length; i++) differs = Math.max(differs, Math.abs(free[i] - theirs[i]));
+    assert.ok(differs > 1e-3, `GrainEcho: ${name} changed nothing`);
+  }
+});
+
+test('GrainEcho follows the pitch of what it reads the same on both engines', { skip: compiler ? false : 'no clang++' }, () => {
+  const binary = buildHarness(devices);
+  const { device } = devices.find((d) => d.id === 'GrainEcho');
+  const frames = BLOCK * 900;
+  const scale = device.params.findIndex((p) => p.id === 'scale');
+  // A pitched line - D, then F#, then A, each a fifth of a second - fed back, so later passes are
+  // tracked from what the grains wrote; and the mixed test signal, where some of it has no pitch.
+  const line = new Float32Array(frames * 2);
+  for (let i = 0; i < frames * 0.5; i++) {
+    const note = [74, 66, 69][Math.floor(i / (0.2 * SAMPLE_RATE)) % 3];
+    const v = Math.fround(0.4 * Math.sin(2 * Math.PI * 440 * Math.pow(2, (note - 69) / 12) * i / SAMPLE_RATE));
+    line[i * 2] = v;
+    line[i * 2 + 1] = v;
+  }
+  for (const [name, input, set] of [
+    ['c minor', line, { time: 0.3, size: 100, density: 10, pitch: 3, spray: 0, feedback: 0.7, mix: 1 }],
+    ['c minor pentatonic', line, { time: 0.2, size: 200, density: 40, random: 12, randomsize: 0.6, feedback: 0.7, spread: 1 }],
+    ['31edo major', line, { time: 0.25, pitch: 7, random: 5, feedback: 0.6, mix: 1 }],
+    ['d dorian', testSignal(frames, 2, 19), { time: 0.05, random: 12, feedback: 0.6, density: 60 }],
+  ]) {
+    const table = scaleTable(name);
+    const file = writeFile(path.join(WORK, 'GrainEcho-follow.f32'), table);
+    const settings = device.params.map((p) => (p.id === 'scale' ? 1 : p.id === 'followpitch' ? 1 : p.id in set ? set[p.id] : p.default));
+    const mine = runNative(binary, { id: 'GrainEcho', values: settings, input, frames, shapes: [{ param: scale, slot: 1, file }] });
+    const theirs = runBrowserBank(device, { values: settings, input, frames, shapes: [{ param: 'scale', slot: 1, table }] });
+    const { rmsA } = compare('GrainEcho', `following pitch in ${name} at ${JSON.stringify(set)}`, mine, theirs);
+    assert.ok(rmsA > 1e-3, `GrainEcho following pitch in ${name}: nothing came out`);
+    // And it follows: the same run snapping only the interval is a different sound.
+    const intervals = runBrowserBank(device, { values: settings.map((v, i) => (device.params[i].id === 'followpitch' ? 0 : v)), input, frames, shapes: [{ param: 'scale', slot: 1, table }] });
+    let differs = 0;
+    for (let i = 0; i < intervals.length; i++) differs = Math.max(differs, Math.abs(intervals[i] - theirs[i]));
+    assert.ok(differs > 1e-3, `GrainEcho: following pitch in ${name} changed nothing`);
   }
 });
 
@@ -2480,7 +2695,8 @@ test('Resonator follows held notes the same on both engines, ringing out what is
     { frame: BLOCK * 40, note: 64, velocity: 0 },
   ];
   for (const set of [{}, { spread: 0.7, shift: -5, tilt: 6, decay: 3 }, { mode: 1, stereo: 0.5 },
-    { drift: 1, ringtilt: 0.7, decay: 3 }, { mode: 2, rate: 11, depth: 1, stereo: 1, drift: 0.5, ringtilt: -0.5 }]) {
+    { drift: 1, ringtilt: 0.7, decay: 3 }, { mode: 2, rate: 11, depth: 1, stereo: 1, drift: 0.5, ringtilt: -0.5 },
+    { decay: 0.05, shift: 24 }, { decay: 10, shift: -24, ringtilt: 1 }]) {
     const settings = device.params.map((p) => (p.id in set ? set[p.id] : p.default));
     const mine = runNative(binary, { id: 'Resonator', values: settings, input, frames, notes });
     const theirs = runBrowserBank(device, { values: settings, input, frames, notes });
@@ -2529,6 +2745,58 @@ test('Resonator weighs its bands by its filter the same on both engines, the cut
   }
 });
 
+test('Resonator moves its bands the same on both engines in choke, with Even, Tilt across the window and any Octaves', { skip: compiler ? false : 'no clang++' }, () => {
+  const binary = buildHarness(devices);
+  const { device } = devices.find((d) => d.id === 'Resonator');
+  const frames = BLOCK * 160;
+  const shapeIndex = device.params.findIndex((p) => p.id === 'shape');
+  const values = movingShape(frames);
+  const file = writeFile(path.join(WORK, 'Resonator-motion-shape.f32'), values);
+  const input = testSignal(frames, 2, 23);
+  for (const set of [
+    { filtermode: 1, mode: 0, scroll: 8 },
+    { filtermode: 1, mode: 3, decay: 3, stereo: 1, rate: 17 },
+    { filtermode: 1, mode: 2, rate: 9, depth: 1, cutoff: 1500, resonance: 0.4 },
+    { even: 0.5, decay: 4 },
+    { even: 1, decay: 6, filtermode: 1, tilt: -12 },
+    { even: 1, mode: 3, rate: 13, decay: 2, spread: 0.7, drift: 1 },
+    { tilt: 24, ringtilt: -1 },
+    { tilt: -24, ringtilt: 1, shift: -7 },
+    { octaves: 1, shift: 5 },
+    { octaves: 4, shift: -24, tilt: 12 },
+    { octaves: 10, shift: 12, decay: 0.5, even: 0.7 },
+    { octaves: 6.5, shift: -3, filtermode: 1 },
+  ]) {
+    const settings = device.params.map((p) => (p.id in set ? set[p.id] : p.default));
+    const mine = runNative(binary, { id: 'Resonator', values: settings, input, frames, moving: [{ param: shapeIndex, file }] });
+    const theirs = runBrowserBank(device, { values: settings, input, frames, moving: { id: 'shape', values } });
+    const { rmsA } = compare('Resonator', `at ${JSON.stringify(set)} with Shape moving`, mine, theirs);
+    assert.ok(rmsA > 1e-3, `Resonator at ${JSON.stringify(set)}: nothing came out`);
+  }
+  // On held notes, in choke and with Even, one let go to ring out.
+  const notes = [
+    { frame: 0, note: 57, velocity: 0.9 },
+    { frame: BLOCK * 3 + 17, note: 76, velocity: 0.7 },
+    { frame: BLOCK * 30 + 5, note: 57, velocity: 0 },
+    { frame: BLOCK * 50 + 90, note: 100, velocity: 1 },
+  ];
+  for (const set of [{ decay: 3, filtermode: 1, even: 1 }, { decay: 2, even: 0.5, tilt: 18, octaves: 2 }]) {
+    const settings = device.params.map((p) => (p.id in set ? set[p.id] : p.default));
+    const mine = runNative(binary, { id: 'Resonator', values: settings, input, frames, notes });
+    const theirs = runBrowserBank(device, { values: settings, input, frames, notes });
+    const { rmsA } = compare('Resonator', `on held notes at ${JSON.stringify(set)}`, mine, theirs);
+    assert.ok(rmsA > 1e-3, 'Resonator on held notes: nothing came out');
+  }
+  // Octaves moved mid-run, from 1 to the whole range and back: the room for it is made up front.
+  const octavesIndex = device.params.findIndex((p) => p.id === 'octaves');
+  const settings = device.params.map((p) => (p.id === 'octaves' ? 1 : p.default));
+  const changes = [{ frame: BLOCK * 40, id: 'octaves', value: 10 }, { frame: BLOCK * 100, id: 'octaves', value: 3 }];
+  const extra = changes.flatMap((c) => ['-P', `${c.frame}:${octavesIndex}:${c.value}`]);
+  const mine = runNative(binary, { id: 'Resonator', values: settings, input, frames, extra });
+  const theirs = runBrowserBank(device, { values: settings, input, frames, changes });
+  compare('Resonator', 'with Octaves moved from 1 to 10 and back to 3', mine, theirs);
+});
+
 // ---- the desktop makes room before it is needed -------------------------------------------------
 //
 // A device on the server grows its arrays in a work round that can take many blocks. The browser
@@ -2563,13 +2831,17 @@ test('Kit plays a Sounds list, with Spread and Drift, the same on both engines',
   const whole = [];
   for (let s = 0; s < 8; s++) {
     whole.push(-20 + 7 * s, s / 7, (s % 3) / 2, 0.05 + 0.1 * s, s % 2 ? 0.5 : 0, s, 0.3, s % 4 ? 0.2 : 0.9, 800 + 900 * s, 0.03 + 0.02 * s,
-      s === 3 ? 0.5 : 0, s === 3 ? 0.8 : 0, s === 5 ? 0.6 : 0, 1 + s / 2, s === 0 ? 300 : 20000, s === 0 ? 0.7 : 0, s === 0 ? 36 : 0, 0.1, s === 6 ? 0.5 : 0, 0.5 + s / 16);
+      s === 3 ? 0.5 : 0, s === 3 ? 0.8 : 0, s === 5 || s === 7 ? 0.6 : 0, 1 + s / 2, s === 0 ? 300 : 20000, s === 0 ? 0.7 : 0, s === 0 ? 36 : 0, 0.1, s === 6 ? 0.5 : 0,
+      // Drop Time, FM Decay, FM Snap, FM Feedback, FM Noise, FM 2, FM 2 Ratio, Algorithm.
+      0.01 + 0.03 * s, 0.05 + 0.1 * s, s % 2, s === 7 ? 0.5 : 0, s === 5 ? 0.4 : 0, s >= 5 ? 0.5 : 0, 1.5 + s / 3, s % 3,
+      0.5 + s / 16);
   }
   // Out of range: held at the ends on both engines.
   whole[1 * KIT_FIELDS.length + 0] = 200;
   whole[2 * KIT_FIELDS.length + 3] = -5;
   whole[4 * KIT_FIELDS.length + 8] = 1e6;
-  const lists = [['a whole kit', triples(whole)], ['a short list', triples([3, 0.6, 0.2, 0.3, 0, 2, 0.5, 0.3, 3000, 0.05, 0, 0, 0, 1, 20000, 0, 0, 0.2, 0, 1, -9, 0.9])]];
+  assert.equal(whole.length, 8 * KIT_FIELDS.length);
+  const lists = [['a whole kit', triples(whole)], ['a short list', triples([3, 0.6, 0.2, 0.3, 0, 2, 0.5, 0.3, 3000, 0.05, 0, 0, 0, 1, 20000, 0, 0, 0.2, 0, 0.03, 0.2, 1, 0, 0, 0, 1, 0, 1, -9, 0.9])]];
   const sounds = device.params.findIndex((p) => p.id === 'sounds');
   const at = (pin) => device.params.map((p) => (p.id in pin ? pin[p.id] : p.default));
   for (const [what, table] of lists) {
@@ -2642,35 +2914,38 @@ for (const id of ['Filterbank', 'Resonator']) {
     const file = writeFile(path.join(WORK, `${id}-report-shape.f32`), values);
     const levels = device.params.findIndex((p) => p.id === 'levels');
     const lv = writeFile(path.join(WORK, `${id}-report-levels.f32`), levelsTable);
-    // The Resonator's filter on too, so the levels reported are weighted.
-    const set = { levels: 1, mode: 1, tilt: 9, cutoff: 2500, resonance: 0.5, slope: 0.2 };
-    const settings = device.params.map((p) => (p.id in set ? set[p.id] : p.default));
-    const input = testSignal(frames, 2, 8);
-    const reportFile = path.join(WORK, `${id}-report.f32`);
-    runNative(binary, { id, values: settings, input, frames, moving: [{ param: shapeIndex, file }], shapes: [{ param: levels, slot: 1, file: lv }], report: reportFile });
-    const bytes = fs.readFileSync(reportFile);
-    const raw = Array.from({ length: bytes.length / 4 }, (_, i) => bytes.readFloatLE(i * 4));
-    const mine = readReport(id, raw);
-    let theirs = null;
-    const fx = new PROCESSORS[id](SAMPLE_RATE);
-    fx.loadShape('levels', 1, levelsTable);
-    const params = {};
-    device.params.forEach((p, i) => { params[p.id] = Math.fround(settings[i]); });
-    const inputs = [new Float32Array(BLOCK), new Float32Array(BLOCK)];
-    const out = new Float32Array(frames * 2);
-    for (let at = 0; at < frames; at += BLOCK) {
-      params.shape = values.subarray(at, at + BLOCK);
-      for (let i = 0; i < BLOCK; i++) { inputs[0][i] = input[(at + i) * 2]; inputs[1][i] = input[(at + i) * 2 + 1]; }
-      processBlock(fx, device, inputs, BLOCK, params, null, at, out);
+    // The Resonator's filter on too, so the levels reported are weighted; and (the second run) in
+    // choke, where what is reported is the level each band's output is at.
+    for (const choke of id === 'Resonator' ? [0, 1] : [0]) {
+      const set = { levels: 1, mode: 1, tilt: 9, cutoff: 2500, resonance: 0.5, slope: 0.2, filtermode: choke };
+      const settings = device.params.map((p) => (p.id in set ? set[p.id] : p.default));
+      const input = testSignal(frames, 2, 8);
+      const reportFile = path.join(WORK, `${id}-report.f32`);
+      runNative(binary, { id, values: settings, input, frames, moving: [{ param: shapeIndex, file }], shapes: [{ param: levels, slot: 1, file: lv }], report: reportFile });
+      const bytes = fs.readFileSync(reportFile);
+      const raw = Array.from({ length: bytes.length / 4 }, (_, i) => bytes.readFloatLE(i * 4));
+      const mine = readReport(id, raw);
+      let theirs = null;
+      const fx = new PROCESSORS[id](SAMPLE_RATE);
+      fx.loadShape('levels', 1, levelsTable);
+      const params = {};
+      device.params.forEach((p, i) => { params[p.id] = Math.fround(settings[i]); });
+      const inputs = [new Float32Array(BLOCK), new Float32Array(BLOCK)];
+      const out = new Float32Array(frames * 2);
+      for (let at = 0; at < frames; at += BLOCK) {
+        params.shape = values.subarray(at, at + BLOCK);
+        for (let i = 0; i < BLOCK; i++) { inputs[0][i] = input[(at + i) * 2]; inputs[1][i] = input[(at + i) * 2 + 1]; }
+        processBlock(fx, device, inputs, BLOCK, params, null, at, out);
+      }
+      theirs = fx.report();
+      assert.ok(mine?.bands, `${id}: the compiled device reported nothing`);
+      assert.equal(mine.bands.hz.length, theirs.bands.hz.length);
+      for (let k = 0; k < theirs.bands.hz.length; k++) {
+        assert.ok(Math.abs(mine.bands.hz[k] - Math.fround(theirs.bands.hz[k])) <= Math.abs(theirs.bands.hz[k]) * 1e-6);
+        assert.ok(Math.abs(mine.bands.level[k] - theirs.bands.level[k]) < 1e-4, `${id} band ${k}: ${mine.bands.level[k]} against ${theirs.bands.level[k]}`);
+      }
+      assert.ok(theirs.bands.level.some((v) => v > 0.05), `${id}: every band reported silent`);
     }
-    theirs = fx.report();
-    assert.ok(mine?.bands, `${id}: the compiled device reported nothing`);
-    assert.equal(mine.bands.hz.length, theirs.bands.hz.length);
-    for (let k = 0; k < theirs.bands.hz.length; k++) {
-      assert.ok(Math.abs(mine.bands.hz[k] - Math.fround(theirs.bands.hz[k])) <= Math.abs(theirs.bands.hz[k]) * 1e-6);
-      assert.ok(Math.abs(mine.bands.level[k] - theirs.bands.level[k]) < 1e-4, `${id} band ${k}: ${mine.bands.level[k]} against ${theirs.bands.level[k]}`);
-    }
-    assert.ok(theirs.bands.level.some((v) => v > 0.05), `${id}: every band reported silent`);
   });
 }
 

@@ -9,7 +9,9 @@
 // rings; Level is read per sample through the device's own `level(i)`.
 //
 // CHARACTER is own/dsp/character.h, applied as drum.mjs says: spread alone, per voice, on the
-// body's modes together and on Decay. A moving bend retunes the body per sample, as drum.mjs's does.
+// body's modes together and on Decay and Drop Time. A moving bend retunes the body per sample, as
+// drum.mjs's does. The two FM operators, FM Snap, FM Feedback, FM Noise and the Algorithm are
+// drum.mjs's, the same arithmetic in the same order.
 #pragma once
 
 #include <cmath>
@@ -31,13 +33,20 @@ constexpr double kMembraneLevels[kModes] = { 1, 0.25, 0.18, 0.14, 0.1, 0.08 };
 constexpr double kGapSec = 0.015;
 constexpr int kBursts = 3;
 constexpr double kBurstSec = 0.02;
-constexpr double kDropShare = 0.12;
 constexpr double kEdgePower = 4;
 constexpr double kTailLevel = 0.3;
 constexpr double kTailLength = 8;
 constexpr double kDriveGain = 12;
 constexpr double kDriveBlend = 4;
 constexpr double kFmDepth = 6;
+constexpr int kFmSnaps = 10;
+constexpr double kFmSnap[kFmSnaps] = { 0.25, 0.5, 1, 2, 3, 4, 5, 6, 7, 8 };
+constexpr double kFbDepth = 4.5;
+const double kFmNoiseGain = std::sqrt(1.5);
+constexpr int kAlgSeries = 0;
+constexpr int kAlgParallel = 1;
+constexpr int kAlgPair = 2;
+constexpr unsigned int kFmNoiseSeed = 0x5bd1e995u;
 constexpr double kResMakeup = 0.5;
 constexpr double kCutoffTop = 20000;
 constexpr double kLadderK = 3.99;
@@ -71,6 +80,7 @@ struct DrumHit {
   double noise = 0.1, noisetone = 3000, noiselength = 0.15, noisetail = 0, stutter = 0;
   double fm = 0, fmratio = 1, cutoff = kCutoffTop, resonance = 0, filtersweep = 0, filterdecay = 0.2;
   double drive = 0;
+  double droptime = 0.05, fmdecay = 0.2, fmsnap = 1, fmfeedback = 0, fmnoise = 0, fm2 = 0, fm2ratio = 1, algorithm = 0;
 };
 
 /** The body's modes at a Material and an Edge (drum.mjs's drumModes). Returns the loudness gain. */
@@ -119,6 +129,30 @@ inline double drive(double x, double amount) {
   return (1 - w) * x + (w * driveShape(g * x)) / driveShape(g);
 }
 
+/** A ratio held by FM Snap (drum.mjs's drumSnap): each boundary the geometric mean of its neighbors, by squares. */
+inline double drumSnap(double ratio) {
+  const double r2 = ratio * ratio;
+  int i = 0;
+  while (i < kFmSnaps - 1 && r2 >= kFmSnap[i] * kFmSnap[i + 1]) ++i;
+  return kFmSnap[i];
+}
+
+/** A value held to a float's precision, through a volatile so -ffast-math keeps the rounding. */
+inline double held(double x) {
+  volatile float v = static_cast<float>(x);
+  return v;
+}
+
+/** How much of a link's FM is left when its sidebands reach `reach` of the rate (drum.mjs's fmFade). */
+inline double fmFade(double reach) {
+  return reach <= kFmFull ? 1.0 : (reach >= kFmNone ? 0.0 : (kFmNone - reach) / (kFmNone - kFmFull));
+}
+
+/** How much of a sine at `inc` cycles a sample is left (drum.mjs's blFade). */
+inline double blFade(double inc) {
+  return inc < kBlFull ? 1.0 : (inc >= kBlNone ? 0.0 : (kBlNone - inc) / (kBlNone - kBlFull));
+}
+
 /** xorshift32 on an unsigned int: the browser's sequence exactly. */
 struct DrumNoise {
   unsigned int state = 1;
@@ -143,6 +177,8 @@ struct Voice {
   double burstAt[kBursts] = { 0 };
   DrumNoise rng;
   Svf filter;
+  DrumNoise fmRng;
+  Svf fmFilter;
   Ladder ladder;
   double note = -1;
   double velocity = 1;
@@ -164,6 +200,9 @@ struct Voice {
   double slowLevel = 0, slowG = 0, driveAmount = 0, slow = 0;
   double topRatio = 0;
   double fm = 0, fmRatio = 1, cutoff = kCutoffTop, resonance = 0, sweep = 0, sweepG = 0, sweepEnv = 0, fmPhase = 0;
+  double fm2 = 0, fm2Ratio = 1, feedback = 0, fmNoise = 0, fmG = 0, fmEnv = 0, fmPhase2 = 0, fb1 = 0, fb2 = 0;
+  double noiseInc = -1, noiseGainV = 0;
+  int algorithm = kAlgSeries;
   double gain = 1;
   bool filtered = false;
   const Character* character = nullptr;
@@ -176,6 +215,7 @@ struct Voice {
     cv.bind(ch, slot);
     detune = 0;
     filter.init(sr);
+    fmFilter.init(sr);
     ladder.init(sr);
     note = -1; velocity = 1; age = 0; active = false;
     reset();
@@ -198,7 +238,14 @@ struct Voice {
     clp = 0;
     sweepEnv = 0;
     fmPhase = 0;
+    fmPhase2 = 0;
+    fmEnv = 0;
+    fb1 = 0;
+    fb2 = 0;
+    noiseInc = -1;
+    noiseGainV = 0;
     filter.reset();
+    fmFilter.reset();
     ladder.reset();
   }
 
@@ -223,7 +270,7 @@ struct Voice {
     const double d = decay * sr;
     const double tilt = 1 - std::fmin(1.0, std::fmax(0.0, h.ring));
     for (int k = 0; k < kModes; ++k) gains[k] = std::exp((-kLn1000 * std::pow(ratios[k], tilt)) / d);
-    dropG = std::exp(-1 / (kDropShare * decay * sr));
+    dropG = std::exp(-1 / (std::fmax(kMinSec, h.droptime) * es * sr));
     pitch = h.pitch;
     drop = h.drop;
     clickLevel = h.click;
@@ -259,7 +306,17 @@ struct Voice {
     slowG = std::exp(-kLn1000 / (kTailLength * snap * sr));
     driveAmount = std::fmin(1.0, std::fmax(0.0, h.drive));
     fm = kFmDepth * std::fmin(1.0, std::fmax(0.0, h.fm));
-    fmRatio = h.fmratio;
+    const bool snapped = h.fmsnap >= 0.5;
+    fmRatio = snapped ? drumSnap(h.fmratio) : h.fmratio;
+    fm2 = std::fmin(1.0, std::fmax(0.0, h.fm2));
+    fm2Ratio = snapped ? drumSnap(h.fm2ratio) : h.fm2ratio;
+    feedback = kFbDepth * std::fmin(1.0, std::fmax(0.0, h.fmfeedback));
+    fmNoise = std::fmin(1.0, std::fmax(0.0, h.fmnoise));
+    const double alg = jsRound(h.algorithm);
+    algorithm = alg >= kAlgPair ? kAlgPair : (alg >= kAlgParallel ? kAlgParallel : kAlgSeries);
+    fmG = std::exp(-kLn1000 / (std::fmax(kMinSec, h.fmdecay) * sr));
+    fmEnv = 1;
+    fmRng.seed(seed ^ kFmNoiseSeed);
     cutoff = h.cutoff;
     resonance = h.resonance;
     sweep = h.filtersweep;
@@ -299,19 +356,61 @@ struct Voice {
       dropEnv *= dropG;
       const double f = (hz * (semis > 1e-6 ? std::pow(2.0, semis / 12) : 1.0)) / sr;
       double bend = 0;
-      if (fm > 0) {
-        const double index = fm * sweepEnv;
-        const double reach = f * (topRatio + (index + 1) * fmRatio);
-        const double fade = reach <= kFmFull ? 1.0 : (reach >= kFmNone ? 0.0 : (kFmNone - reach) / (kFmNone - kFmFull));
-        bend = index * fade * std::sin(kTwoPi * fmPhase);
-        fmPhase += f * fmRatio;
-        if (fmPhase >= 1) fmPhase -= std::floor(fmPhase);
+      double pair = 0;
+      if (fm > 0 || fm2 > 0) {
+        const double e = fmEnv;
+        const int alg = algorithm;
+        const double r1 = fmRatio;
+        const double r2 = fm2Ratio;
+        const double i2 = kFmDepth * fm2 * e;
+        const double top1 = alg == kAlgSeries && fm2 > 0 ? r1 + (i2 + 1) * r2 : r1;
+        // With feedback on, the operators step by increments held to a float (drum.mjs).
+        const double inc1 = feedback > 0 ? held(f * r1) : f * r1;
+        const double inc2 = feedback > 0 ? held(f * r2) : f * r2;
+        double o1 = 0;
+        double index = 0;
+        if (fm > 0) {
+          index = fm * e;
+          double arg = kTwoPi * fmPhase;
+          if (feedback > 0) arg += feedback * 0.5 * (fb1 + fb2);
+          if (alg == kAlgSeries && fm2 > 0) {
+            arg += i2 * fmFade(f * top1) * std::sin(kTwoPi * fmPhase2);
+          }
+          o1 = std::sin(arg);
+          // Kept to a float's precision (drum.mjs).
+          fb2 = fb1;
+          fb1 = held(o1);
+          if (fmNoise > 0) {
+            const double inc = f * r1;
+            if (inc != noiseInc) {
+              noiseInc = inc;
+              fmFilter.setCutoff(inc * sr, kNoiseRes);
+              noiseGainV = noiseGain(inc * sr, sr) * kFmNoiseGain;
+            }
+            const double nz = fmFilter.next(fmRng.white(), 2) * noiseGainV;
+            o1 = (1 - fmNoise) * o1 + fmNoise * nz;
+          }
+          bend = index * fmFade(f * (topRatio + (index + 1) * top1)) * o1;
+          fmPhase += inc1;
+          if (fmPhase >= 1) fmPhase -= std::floor(fmPhase);
+        }
+        if (fm2 > 0) {
+          if (alg == kAlgParallel) {
+            bend += i2 * fmFade(f * (topRatio + (i2 + 1) * r2)) * std::sin(kTwoPi * fmPhase2);
+          } else if (alg == kAlgPair) {
+            const double pm = index > 0 ? index * fmFade(f * (r2 + (index + 1) * top1)) * o1 : 0.0;
+            pair = fm2 * e * blFade(f * r2) * std::sin(kTwoPi * fmPhase2 + pm);
+          }
+          fmPhase2 += inc2;
+          if (fmPhase2 >= 1) fmPhase2 -= std::floor(fmPhase2);
+        }
+        fmEnv = e * fmG;
       }
       double body = 0;
       for (int k = 0; k < kModes; ++k) {
         if (levels[k] > 0) {
           const double inc = f * ratios[k];
-          const double bl = inc < kBlFull ? 1.0 : (inc >= kBlNone ? 0.0 : (kBlNone - inc) / (kBlNone - kBlFull));
+          const double bl = blFade(inc);
           if (bl > 0) body += levels[k] * env[k] * bl * std::sin(kTwoPi * phase[k] + bend);
           phase[k] += inc;
           if (phase[k] >= 1) phase[k] -= std::floor(phase[k]);
@@ -364,7 +463,7 @@ struct Voice {
       }
       t = t + 1;
 
-      double x = ((1 - mix) * norm * body + mix * noise + clickGain * clk) * velocity;
+      double x = ((1 - mix) * norm * body + (1 - mix) * pair + mix * noise + clickGain * clk) * velocity;
       if (filtered) {
         if (sweep != 0) tune(cutoff * std::pow(2.0, (sweep * sweepEnv) / 12));
         x = ladder.next(x) * (1 + kResMakeup * ladder.k);
@@ -382,7 +481,8 @@ struct Voice {
     }
     const bool ringing = filtered && std::fabs(ladder.s[0]) + std::fabs(ladder.s[1]) + std::fabs(ladder.s[2]) + std::fabs(ladder.s[3]) >= kSilent;
     const bool clicking = (sample ? spos < sample->frames : click >= kSilent) || std::fabs(hy1) + std::fabs(clp) >= kSilent;
-    if (tailOn && env[0] < kSilent && tail < kSilent && slowLevel * slow < kSilent && burst < kSilent && !clicking && !ringing) active = false;
+    const bool pairing = algorithm == kAlgPair && fm2 * fmEnv >= kSilent;
+    if (tailOn && env[0] < kSilent && !pairing && tail < kSilent && slowLevel * slow < kSilent && burst < kSilent && !clicking && !ringing) active = false;
   }
 };
 

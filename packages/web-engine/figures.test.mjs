@@ -808,7 +808,7 @@ test('the bands figure heads the Shape section and takes Levels (and the Resonat
   const params = { ...defaultValues(RESONATOR), tilt: 12 };
   fx.process([new Float32Array(128), new Float32Array(128)], [new Float32Array(128), new Float32Array(128)], 128, params);
   const { bands } = fx.report();
-  assert.ok(bands.hz.length > 100);
+  assert.equal(bands.hz.length, 48);
   assert.ok(bands.level.at(-1) > bands.level[0], 'tilted up');
 });
 

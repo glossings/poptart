@@ -9,7 +9,7 @@
 // same curve at four times the rate, and the harmonics it makes above the original Nyquist rate
 // are filtered off rather than folded back down.
 
-const clamp1 = (x) => (x < -1 ? -1 : x > 1 ? 1 : x);
+export const clamp1 = (x) => (x < -1 ? -1 : x > 1 ? 1 : x);
 
 /**
  * Triangle wavefolding: past full scale the signal turns round instead of clipping.
@@ -109,11 +109,14 @@ const STAIRS = 4;
  *
  * `drive` is a linear gain (the device converts its dB knob before calling), `bias` shifts the
  * input before shaping, `character` is the shared 0..1 knob (see the section note), and `table`
- * is the drawn curve for a mode past the named ones.
+ * is the drawn curve for a mode past the named ones. `feed` is what the device's Feedback loop
+ * brings back round, added to the driven input with the bias; at 0 nothing is added at all, so a
+ * curve with no loop is exactly the curve it was.
  */
-export function shape(x, mode, drive, bias, character = 0.5, table = null) {
+export function shape(x, mode, drive, bias, character = 0.5, table = null, feed = 0) {
   const c = Math.min(1, Math.max(0, Number.isFinite(character) ? character : 0.5));
-  const v = x * drive + bias;
+  let v = x * drive + bias;
+  if (feed !== 0) v += feed;
   switch (mode) {
     // The workhorse, with a knee as soft or as hard as the character asks: tanh at 0.5, a gentle
     // rational curve at 0, nearly a straight cut at 1.
@@ -191,9 +194,12 @@ export function shape(x, mode, drive, bias, character = 0.5, table = null) {
     // second to the eighth. The character tilts them: dark at 0, each 1/k at 0.5, all equal at 1.
     // Each is taken less its value at silence, so the blend adds overtones and not an offset - an
     // offset the level correction counted as loudness and the DC blocker then took away, which is
-    // what made this mode sound quiet at every drive.
+    // what made this mode sound quiet at every drive. And each odd one is turned the way that ADDS
+    // to the note: near zero T_3 is -3t and T_7 is -7t, so taken as they come they ate the
+    // fundamental of a quiet signal, and the auto gain could not bring back what was not there.
+    // Turned, they add overtones on top of the note at every level.
     case SHAPER_INDEX.harmonics: {
-      const t = clamp1(x + bias);
+      const t = clamp1(feed !== 0 ? x + bias + feed : x + bias);
       const reach = Math.log2(Math.max(1, drive));
       const tilt = 2 - 2 * c;
       let y = t;
@@ -201,7 +207,7 @@ export function shape(x, mode, drive, bias, character = 0.5, table = null) {
       for (let k = 2; k <= 8; k++) {
         const w = Math.min(1, Math.max(0, reach - (k - 2))) / Math.pow(k, tilt);
         if (w === 0) break;
-        y += w * (chebyshev(k, t) - chebyshev(k, 0));
+        y += k % 2 === 0 ? w * (chebyshev(k, t) - chebyshev(k, 0)) : w * (k % 4 === 1 ? 1 : -1) * chebyshev(k, t);
         // An even term less its value at silence swings twice as far - it counts double.
         norm += k % 2 === 0 ? 2 * w : w;
       }
@@ -261,19 +267,133 @@ export function shape(x, mode, drive, bias, character = 0.5, table = null) {
  */
 export const AUTO_GAIN_LEVEL = 0.17825;
 
+/** The rate the auto gain's probe stands for when it plays the Feedback loop: 256 points a cycle there is 187.5 Hz. */
+const PROBE_RATE = 48000;
+
+/** How many cycles the probe plays through the loop: the last one is measured. */
+const PROBE_CYCLES = 7;
+
+// ---------------------------------------------------------------------------------------------
+// The Feedback loop round a curve.
+//
+// What goes round is the curve's output through a gentle lowpass - a feedback path in hardware is
+// band-limited too - scaled by the knob and by how steep the curve can be, and added to the next
+// sample going in. The loop's gain is kept under one: the knob at full is LOOP_MARGIN over the
+// curve's steepest slope, never more than LOOP_MARGIN. With that, what the loop holds is a
+// contraction - the state it settles to is fixed by the input alone, so it cannot latch to one side,
+// cannot keep itself going once the input stops, and dies away in a few hundred samples. Without it,
+// a loop round a curve steeper than a straight line (sine, a double fold, a Chebyshev harmonic)
+// latched or rattled at the Nyquist rate for good.
+//
+// The curves with jumps in them (stairs, bitflip) have no slope to keep under one: a loop through a
+// jump chatters across it for ever. They feed back the straight line they step along instead, and
+// it is that the loop holds; what is heard is still the stairs or the scramble, moved by it.
+// ---------------------------------------------------------------------------------------------
+
+/** How far under one the loop's gain is kept at full Feedback. */
+export const LOOP_MARGIN = 0.9;
+
+/** The corner of the lowpass in the loop, in hertz. */
+export const LOOP_CUTOFF_HZ = 8000;
+
+/** The one-pole coefficient of that lowpass at a rate, the rate the curve runs at. */
+export const loopCoefficient = (rate) => 1 - Math.exp((-2 * Math.PI * LOOP_CUTOFF_HZ) / rate);
+
+/**
+ * The pole of the DC blocker in the loop at a rate, as filters.mjs's DcBlocker places it. Without it
+ * an offset - a Bias, or a lopsided curve's own - went round a loop near a gain of one, came back
+ * ten times over and held the curve against its ceiling, silent. Its corner is above the output
+ * blocker's 20 Hz: the loop round it settles more slowly than the blocker alone, and at 20 Hz the
+ * last of it was still sounding 150 ms after the input stopped.
+ */
+export const loopDcPole = (rate) => Math.max(0, 1 - (2 * Math.PI * LOOP_DC_HZ) / rate);
+
+/** The corner of the loop's DC blocker, in hertz. */
+export const LOOP_DC_HZ = 30;
+
+/** Whether a curve feeds back the straight line it steps along rather than itself (see above). */
+export const loopsStraight = (mode) => mode === SHAPER_INDEX.stairs || mode === SHAPER_INDEX.bitflip;
+
+/**
+ * The steepest slope of what the loop feeds back, as a function of what is added to the curve's
+ * input, at this drive and character, never under one: derived for each curve rather than measured,
+ * so it is a bound and not an estimate.
+ */
+export function loopSlope(mode, drive, character, table = null) {
+  const c = Math.min(1, Math.max(0, Number.isFinite(character) ? character : 0.5));
+  switch (mode) {
+    case SHAPER_INDEX.sine: return Math.PI / 2;
+    case SHAPER_INDEX.westcoast: return (1 + c) * (1 + c);
+    case SHAPER_INDEX.cheby: { const n = chebyHarmonic(c); return n * n; }
+    case SHAPER_INDEX.harmonics: {
+      // Each T_k is no steeper than k squared on -1..1.
+      const reach = Math.log2(Math.max(1, drive));
+      const tilt = 2 - 2 * c;
+      let slope = 1;
+      let norm = 1;
+      for (let k = 2; k <= 8; k++) {
+        const w = Math.min(1, Math.max(0, reach - (k - 2))) / Math.pow(k, tilt);
+        if (w === 0) break;
+        slope += w * k * k;
+        norm += k % 2 === 0 ? 2 * w : w;
+      }
+      return Math.max(1, slope / norm);
+    }
+    case SHAPER_INDEX.wrap: { const edge = 0.5 - 0.49 * c; return Math.max(1, (1 - edge) / edge); }
+    // Each pass of the logistic map is no steeper than its rate, and the seed half as steep as tanh.
+    case SHAPER_INDEX.chaos: { const r = 3 + c; return r * r * r * r; }
+    default: {
+      if (mode < SHAPER_MODES.length || !table || table.length < 2) return 1;
+      // A drawn curve is straight between its points: twice the biggest step, over the step across.
+      let most = 0;
+      for (let i = 1; i < table.length; i++) most = Math.max(most, Math.abs(table[i] - table[i - 1]));
+      return Math.max(1, most * (table.length - 1));
+    }
+  }
+}
+
 /**
  * How much a curve at this setting changes the level, measured rather than derived: the curve is
  * probed with a sine at a track's usual level (AUTO_GAIN_LEVEL) and the ratio of what went in to
  * what came out is the correction, clamped because a fold can land on a zero crossing for a whole
  * probe and ask for hundreds. Measured on the part you hear: the
  * probe's average is taken off first, since the device blocks it.
+ *
+ * With a `feedback`, the probe is played THROUGH the loop as the device runs it - the same scaling
+ * and the same DC blocker and lowpass, at the rate that makes the probe a 187.5 Hz tone (256 points
+ * a cycle at 48 kHz) whatever the oversampling. Six cycles let the blocker settle, and the seventh
+ * is measured: a blocker not yet settled left an offset in the loop that the probe then measured
+ * as the curve's level, ten decibels out with a Bias. A loop changes the level as much as the drive does, and a
+ * correction taken off the curve alone held nothing once Feedback moved.
  */
-export function autoGainFor(mode, drive, bias, character, table = null, amplitude = AUTO_GAIN_LEVEL) {
+export function autoGainFor(mode, drive, bias, character, table = null, amplitude = AUTO_GAIN_LEVEL, feedback = 0) {
   // 256 points a cycle, not version 1's 64: a curve that throws a few sharp spikes a cycle (chaos,
   // wrap) is measured by where the probe lands, and too coarse a probe missed most of them.
   const PROBES = 256;
   const ys = [];
-  for (let i = 0; i < PROBES; i++) ys.push(shape(Math.sin((i / PROBES) * Math.PI * 2) * amplitude, mode, drive, bias, character, table));
+  if (feedback !== 0) {
+    const k = (feedback * LOOP_MARGIN) / loopSlope(mode, drive, character, table);
+    const straight = loopsStraight(mode);
+    const a = loopCoefficient(PROBE_RATE);
+    const r = loopDcPole(PROBE_RATE);
+    // The blocker starts where the curve sits at silence, and is given six cycles - four of its
+    // time constants - to settle on the probe before the seventh is measured.
+    let dcIn = straight ? clamp1(bias) : shape(0, mode, drive, bias, character, table);
+    let dcOut = 0;
+    let z = 0;
+    for (let i = 0; i < PROBES * PROBE_CYCLES; i++) {
+      const x = Math.sin((i / PROBES) * Math.PI * 2) * amplitude;
+      const feed = k * z;
+      const y = shape(x, mode, drive, bias, character, table, feed);
+      const back = straight ? clamp1(x * drive + bias + feed) : y;
+      dcOut = back - dcIn + r * dcOut;
+      dcIn = back;
+      z += a * (dcOut - z);
+      if (i >= PROBES * (PROBE_CYCLES - 1)) ys.push(y);
+    }
+  } else {
+    for (let i = 0; i < PROBES; i++) ys.push(shape(Math.sin((i / PROBES) * Math.PI * 2) * amplitude, mode, drive, bias, character, table));
+  }
   const mean = ys.reduce((a, b) => a + b, 0) / ys.length;
   const out = Math.sqrt(ys.reduce((a, y) => a + (y - mean) * (y - mean), 0) / ys.length);
   const inRms = amplitude / Math.SQRT2;

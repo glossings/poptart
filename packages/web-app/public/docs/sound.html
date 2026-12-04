@@ -59,7 +59,7 @@
         <table>
           <tr><th>Effects</th><th></th></tr>
           <tr><td><code>Filter</code> · <code>EQ</code> · <code>LPG</code></td><td>multimode filter: the classical shapes, and eight analog circuits modeled with their saturation and resonance · four-band equalizer, each band's <code>Slope</code> setting a cut or shelf to 12, 24, 36, 48, 72 or 96 dB per octave · low-pass gate, struck by notes routed in with <code>.midi()</code> or by its <code>Trigger</code>: <code>.param("Trigger", button())</code></td></tr>
-          <tr><td><code>Filterbank</code> · <code>Resonator</code></td><td>filter banks whose band levels <code>Shape</code> moves, scrolled across the bands, rippling across them or on random lines of their own, and <code>Levels</code> steps, a cycle of a pattern at a time · narrow ringing bands on every note of the track's scale, or on the notes another track holds, with <code>.midi()</code></td></tr>
+          <tr><td><code>Filterbank</code> · <code>Resonator</code></td><td>filter banks whose band levels <code>Shape</code> moves, scrolled across the bands, rippling across them or on random lines of their own or stepping at random, and <code>Levels</code> steps, a cycle of a pattern at a time · ringing bands on every note of the track's scale across a few octaves, or on the notes another track holds, with <code>.midi()</code></td></tr>
           <tr><td><code>Distort</code> · <code>Overdrive</code> · <code>Crush</code> · <code>Grit</code></td><td>waveshaping, with curves you draw as named shapes · band-limited drive · bits and rate · noise that follows the signal, then drive, crush and compression</td></tr>
           <tr><td><code>Compressor</code> · <code>Multiband</code> · <code>Limiter</code> · <code>Ducker</code></td><td>dynamics; the compressor and ducker take a sidechain</td></tr>
           <tr><td><code>Delay</code> · <code>GrainEcho</code> · <code>Stutter</code></td><td>stereo delay, its line clean, a bucket-brigade (<code>bbd</code>) or a lo-fi chip (<code>lofi</code>), its <code>Time</code> in seconds or a division of the beat and following a patched signal every sample, <code>Feedback</code> past one, a <code>Low Cut</code> in the loop and <code>Freeze</code> · grain delay, whose <code>Freeze</code> stops its buffer so the grains keep reading what it caught · synced repeats</td></tr>
@@ -90,9 +90,40 @@ pulse: note("e1*8").synth("Braids").param("Shape", "'Saw Sub'")
           <code>diodepair</code> has a squelchy peak. Below 0, down to -1, the <code>Resonance</code> notches
           instead of ringing: <code>.param("Resonance", -0.6)</code> dips the response at the cutoff, all
           the way at -1. On <code>comb</code> and
-          <code>allpass</code> the peaks turn into notches; <code>notch</code> and <code>formant</code> stay as
-          they are at 0.
+          <code>allpass</code> the peaks turn into notches; <code>notch</code>, <code>formant</code> and
+          <code>notches</code> stay as they are at 0.
         </p>
+        <p>
+          <code>formant</code> is a vowel: five peaks at the resonances of a voice, which stay put while the
+          note moves. <code>Morph</code> places it from back (oo, oh) to front (ee, eh) and <code>Open</code> from
+          closed (oo, ee) to open (ah, ae); anywhere between is a vowel too, and moving either glides from one
+          to the next. <code>Cutoff</code> is the size of the mouth: at 2 kHz the peaks sit where an adult
+          voice has them, and every decade above or below moves them all a third of a decade, from about a
+          fifth of that to about twice. <code>Resonance</code> narrows the peaks, a voice at about the middle,
+          ringing and whistling at the top, and <code>Drive</code> saturates them into a growl.
+        </p>
+        <p>
+          <code>notches</code> is six notches in series, each the same ratio above the last.
+          <code>Cutoff</code> is the lowest and moves them all together; <code>Morph</code> is the ratio,
+          1.2 at 0, 1.61 in the middle and an octave at 1. On a plain tone each notch takes out a
+          harmonic as it passes, and the harmonics left standing between them sound like the peaks of a
+          voice, so moving the cluster talks: slowly it says "wow" and "yi", moved fast by an envelope or
+          an audio-rate signal it rips. At 1.61 a sweep crosses a harmonic series one harmonic at a time.
+          Every notch is sixty decibels deep, so a harmonic in one is gone. <code>Resonance</code> is how
+          wide they are: at 0 each spans about two octaves and close together they make one broad, deep
+          scoop; at 1 each is about a quarter of its frequency across and the harmonics between them
+          stay. The level is held so a broad sound comes out about as loud at any width.
+          <code>Drive</code> is the level into the notches: past 1, a notch with a loud harmonic in it
+          tightens round it and its band saturates, so loud notes growl and push through. Notches past
+          the top of the range fade out rather than folding back down.
+        </p>
+        <pre data-run><code>voice: note("c2 ~ eb2 g1").synth("FM")
+  .fx("Distort").param("Mode", "asym").param("Drive", "24db").param("Auto Gain", 1)
+  .fx("Filter").param("Mode", "notches").param("Resonance", 0.4).param("Morph", 0.5)
+  .param("Cutoff", env({ attack: 0.01, decay: 0.4, sustain: 0.1 }).range(0.2, 0.55)).postgain(0.4)</code></pre>
+        <pre data-run><code>talk: note("c2*4").synth("Analog").param("Filter Type", "lowpass").param("Cutoff", 0.9)
+  .fx("Filter").param("Mode", "formant").param("Resonance", 0.6)
+  .param("Morph", sine(0.5).range(0, 1)).param("Open", saw(0.25).range(0, 1)).postgain(0.6)</code></pre>
         <pre data-run><code>acid: note("c2 c2 c3 &lt;eb2 g2&gt; c2 bb1 c3 f2").synth("Wavetable")
   .fx("Filter").param("Mode", "diode").param("Resonance", 0.85).param("Drive", 3)
   .param("Cutoff", saw(2).range(0.25, 0.6)).postgain(0.5)</code></pre>
@@ -115,21 +146,84 @@ pulse: note("e1*8").synth("Braids").param("Shape", "'Saw Sub'")
   .param("Freeze", "&lt;0 0 0 1&gt;").postgain(0.6)</code></pre>
 
         <p>
+          <code>GrainEcho</code>'s <code>Scale</code> moves every grain's transposition onto the track's
+          scale (<code>.scale()</code>, or <code>setscale()</code> in the buffer), counted from its root: the
+          sound coming in is taken to be on the root, so <code>Random Pitch</code> 12 in C minor scatters the
+          grains over C minor's intervals and the cloud sounds like a chord. A scale named on the device,
+          <code>.param("Scale", "d dorian")</code>, is used instead of the track's, and a tuning off the
+          12-tone grid snaps to its own steps. With no scale anywhere the grains are left as they are.
+          <code>Follow Pitch</code> listens for the note each grain reads and lands it on the nearest note of
+          the scale itself, so a sound off the root and every pass of the feedback stay in key; a drum or
+          noise, with no note to find, snaps by interval as before.
+          <code>Random Size</code> gives each grain a length of its own around
+          <code>Size</code>: at 1, anywhere from a quarter of it to four times it, spread evenly on a log scale.
+          The echo stays as loud as it is with every grain the same length. Long grains, a wide
+          <code>Random Pitch</code> and some feedback turn a short sound into a pad: the presets
+          <code>chorale</code>, <code>hymn</code> and <code>glacier</code> start there, and
+          <code>glacier</code> holds well under <code>Freeze</code>.
+        </p>
+        <pre data-run><code>plucks: n("0 ~ 2 ~ 4 ~ 6 ~").scale("c minor").synth("Pluck")
+  .fx("GrainEcho").preset("chorale").param("Random Size", 0.8)
+  .fx("Reverb").param("Decay", 4).postgain(0.5)</code></pre>
+
+        <p>
           <code>Filterbank</code> and <code>Resonator</code> move their bands' levels with <code>Shape</code>. In
           <code>scroll</code> mode each band shows what Shape was a moment before the band under it, so a
           sweep travels up the spectrum; in <code>ripple</code> mode Shape strikes the band at
           <code>Where</code> and the ripples bounce between the ends; in <code>random</code> mode each band
           follows a smooth random line of its own, taking a new point <code>Rate</code> times a second (or
           on a division of the beat, with <code>Sync</code>), and <code>Depth</code> is how far it swings
-          below Shape. <code>Levels</code> takes one cycle of a pattern, laid across the bands from low to
-          high. On the <code>Resonator</code>, <code>Drift</code> lets each band's pitch wander slowly
-          around its note, and <code>Ring tilt</code> makes the high bands ring longer than the low ones,
-          or below 0 the other way round. Its <code>Cutoff</code>, <code>Resonance</code> and
-          <code>Slope</code> weigh each band the way a filter would at the band's own pitch, low-pass to
-          band-pass to high-pass. In <code>sustain</code>, the default <code>Filter mode</code>, a closing
-          cutoff stops feeding the bands it passes and they ring out over <code>Decay</code>; in
-          <code>choke</code> they fall silent at once, tails and all.
+          below Shape. In <code>step</code> mode each band jumps to a new level at the same <code>Rate</code>
+          and holds it: most jumps land low and now and then one lands near the top, so single bands
+          stand out one after another, about half <code>Rate</code> of them a second on each side.
+          <code>Levels</code> takes one cycle of a pattern, laid across the bands from low to high.
         </p>
+        <p>
+          The <code>Resonator</code> rings in a window <code>Octaves</code> wide around middle C, four by
+          default, from C2 up to C6, with a band on every note of the scale in it: 48 on every semitone,
+          20 on a pentatonic scale. At <code>10</code> the window is the whole range you can hear, 20 Hz to
+          20 kHz. <code>Shift</code> moves the whole window, so <code>24</code> puts it two octaves higher,
+          but it stays between 20 Hz and 20 kHz. Notes held with
+          <code>.midi()</code> keep their own pitches. <code>Decay</code> is how long the band on middle C
+          rings; every band is as narrow for its pitch, so a band an octave lower rings twice as long and
+          one an octave higher half as long, the way a struck string does. That is what turns a drum hit
+          into a soft chord that hangs on. At the shortest Decay the bands are a plain filter, shaped by
+          the scale. <code>Drift</code> lets each band's pitch wander slowly around its note.
+          <code>Tilt</code> makes the top band louder than the bottom one, by up to 24 dB, and
+          <code>Ring tilt</code> makes the high bands ring longer than the low ones, or below 0 the other
+          way round; both slope across the window, about its middle. Its <code>Cutoff</code>,
+          <code>Resonance</code> and <code>Slope</code> weigh each band the way a filter would at the
+          band's own pitch, low-pass to band-pass to high-pass.
+        </p>
+        <p>
+          <code>Filter mode</code> says where all of that acts - Shape, Levels, Tilt and the filter. In
+          <code>sustain</code>, the default, it sets what feeds each band: a band turned up is struck and
+          rings out over <code>Decay</code>, and one turned down rings on, so movement is softened by the
+          ringing and a closing cutoff lets the bands ring out. In <code>step</code> mode that is wind
+          chimes: each hit rings the few bands that are up just then. In <code>choke</code> it sets what
+          each band puts out, after it rings: every change is heard at once, the way the picture shows it,
+          and a band turned down falls silent, tail and all.
+        </p>
+        <p>
+          A loop played into long, narrow bands only keeps the notes that suit its tempo ringing, so a
+          few notes win and which ones is tempo arithmetic. <code>Even</code> evens out the bands, so a
+          loop rings a chord across the scale instead of the few notes its tempo happens to favor: quiet
+          bands are lifted, by up to 24 dB, and loud ones turned down, while what Shape, Levels and Tilt
+          do to them is kept, and the whole is as loud at every Even. The Resonator never goes past full
+          scale: near it, what the bands put out is softened.
+        </p>
+        <p>
+          Percussion into pads: give the track a sparse scale, turn <code>Even</code> up and
+          <code>Decay</code> long, spread the bands with <code>Spread</code> and let them wander with
+          <code>Drift</code>, then put a <code>Reverb</code> after it.
+        </p>
+        <pre data-run><code>setscale("C minor pentatonic")
+
+drums: s("bd [~ sd] bd sd, hh*8")
+  .fx("Resonator").param("Even", 1).param("Decay", 8)
+  .param("Spread", 0.6).param("Drift", 0.5).param("Mix", 0.7)
+  .fx("Reverb").param("Decay", 4)
+  .postgain(0.6)</code></pre>
         <pre data-run><code>setscale("D dorian")
 
 pad: n("&lt;0 3&gt; [4 7]").sc(3).synth("Wavetable")
@@ -142,7 +236,7 @@ kick: s("bd*4")
   .postgain(0.5)</code></pre>
         <pre data-run><code>setscale("A minor")
 
-hats: s("hh*8").fx("Resonator").preset("sweep")
+drums: s("bd [~ sd] bd sd, hh*8").fx("Resonator").preset("aura")
   .param("Cutoff", sine(0.125).range(0.4, 0.9))
   .postgain(0.6)</code></pre>
 
@@ -244,16 +338,23 @@ zap: note("~ ~ c3 ~").synth("Hat").preset("&lt;zap clang&gt;").postgain(0.5)</co
           skin (a tom, a conga), and the note is the pitch of the body's lowest mode. <code>Edge</code>
           is where it is struck: turned up, the upper modes come forward, past the lowest at the top.
           <code>Decay</code> is how long the body rings, <code>Ring</code> how long its upper modes
-          keep up (all the way is a metal shell), <code>Drop</code> how far above its pitch it starts and
-          <code>Click</code> the stick, which <code>Click HP</code> and <code>Click LP</code> filter.
+          keep up (all the way is a metal shell), <code>Drop</code> how far above its pitch it starts,
+          <code>Drop Time</code> how quickly it falls back, and <code>Click</code> the stick, which <code>Click HP</code> and <code>Click LP</code> filter.
           <code>Click Sample</code> plays a file as the click instead, with its lows cut at least at the
           body's starting pitch, and <code>Click Pitch</code> transposes it. <code>Noise</code> mixes the body against noise, up to all
           noise; <code>Noise Tone</code> is where the noise sits, <code>Noise Length</code> how long it
           lasts, <code>Noise Tail</code> a quieter second stage eight times as long, and
           <code>Stutter</code> splits its start into quick bursts, as a clap does. <code>Cutoff</code> is a
           resonant lowpass over each hit, which <code>Filter Sweep</code> starts above or below and brings
-          back over <code>Filter Decay</code>; <code>FM</code> bends the body with a second sine at <code>FM Ratio</code>
-          times the note, fading over the same time. <code>Drive</code> saturates the whole hit. Hits ring into one another,
+          back over <code>Filter Decay</code>. <code>FM</code> bends the body with a sine at <code>FM Ratio</code>
+          times the note, fading over <code>FM Decay</code>: clang, bell, zap. <code>FM Snap</code>, on to start
+          with, holds the ratios to a quarter, a half and the whole numbers up to eight, so the hit stays in tune;
+          off, the ratios between are bells and metal. <code>FM Feedback</code> turns that sine toward a saw and
+          then noise, and <code>FM Noise</code> turns it into noise around the same frequency - the hiss inside an
+          FM snare or hat. <code>FM 2</code> is a second sine at <code>FM 2 Ratio</code>, wired by
+          <code>Algorithm</code>: <code>series</code> bends the first sine with it, <code>parallel</code> bends the
+          body with both, and <code>pair</code> plays it as a tone of its own, bent by the first, for two-tone blips.
+          <code>Drive</code> saturates the whole hit. Hits ring into one another,
           and note offs are ignored. Each hit keeps the controls it was struck with while it rings, so
           one track can play a whole kit: a preset or a control that changes per note changes the next
           hit and leaves the last one ringing. <code>Level</code> follows as the hit plays.
@@ -268,7 +369,10 @@ zap: note("~ ~ c3 ~").synth("Hat").preset("&lt;zap clang&gt;").postgain(0.5)</co
           <code>bongo</code>, <code>slapbongo</code>, <code>lowbongo</code>, <code>doum</code>, <code>tek</code>,
           <code>timbale</code>, <code>lowtimbale</code>. Wood: <code>woodblock</code>, <code>clave</code>.
           Swept and bent: <code>zap</code>, <code>knock</code>, <code>clang</code>, <code>boom</code>,
-          <code>buzz</code>, <code>crunch</code>.
+          <code>buzz</code>, <code>crunch</code>. FM: <code>blip</code>, <code>pew</code>, <code>laser</code>,
+          <code>anvil</code>, <code>bell</code>, <code>metal</code>, <code>fmsnare</code>, <code>fmhat</code>,
+          <code>fmopenhat</code>, <code>fmtom</code>, <code>thump</code>, <code>rimshot</code>, <code>cowbell</code>,
+          <code>glitch</code>.
           A preset sets every control but <code>Level</code> and <code>Voices</code>.
         </p>
         <pre data-run><code>kit: note("c3*8").synth("Drum")
@@ -287,8 +391,8 @@ wood: note("c3*8").synth("Drum").preset("clave")
           an octave down and <code>Noise</code> is white. <code>Drift</code> lets each oscillator wander slightly
           out of tune. Every voice has its own filter: <code>Filter Type</code> is any of the <code>Filter</code> effect's
           modes, by the same names - lowpass, highpass and bandpass at their slopes, notch, peak, comb,
-          allpass, formant, and the analog circuits - and <code>Morph</code> turns the multimode circuits toward
-          bandpass and highpass; <code>Cutoff</code> and
+          allpass, formant, notches, and the analog circuits - and <code>Morph</code> turns the multimode circuits toward
+          bandpass and highpass, spaces the notches, or with <code>Open</code> places the formant vowel, as on the effect; <code>Cutoff</code> and
           <code>Resonance</code> set it, <code>Drive</code> pushes into a circuit, <code>Key Track</code> moves it with
           the note, and <code>Env Amount</code> is how far the filter envelope sweeps it, up or down, in
           semitones. <code>Velocity</code> is how much a harder note opens the filter further. Both envelopes are
@@ -356,7 +460,8 @@ pad: note("&lt;[c3,eb3,g3,bb3] [ab2,c3,eb3,g3]&gt;").synth("Analog").preset("pad
           <code>Attack</code> and <code>Release</code> swell each note in and out, up to a minute each, and
           <code>Env &gt; FM</code> ties <code>Cross</code> and the filter to that swell: a voice opens up as it
           comes in. Each voice has a filter (<code>Filter Type</code> is any of the <code>Filter</code> effect's
-          modes, with <code>Cutoff</code>, <code>Resonance</code> and <code>Drive</code>) and a band of noise
+          modes, with <code>Cutoff</code>, <code>Resonance</code>, <code>Drive</code>, <code>Morph</code> and
+          <code>Open</code>, as on the effect) and a band of noise
           around every oscillator's pitch (<code>Noise</code>, and <code>Noise Width</code> from a flutter to
           air). <code>Motion</code> is how far each voice's own slow modulators move its pitch, its
           <code>Cross</code>, its cutoff and its place in the stereo field; <code>Motion Rate</code> runs down to
@@ -484,7 +589,7 @@ ruin: note("&lt;d2 a1&gt;").slow(8).synth("Drone").preset("ruin").param("Shimmer
         <pre data-run><code>drums: s("pt_kit:0*4, ~ pt_kit:4 ~ pt_kit:4")
   .bands([sine(0.1).range(150, 400), 2500],
     (low) =&gt; low,
-    (mid) =&gt; mid.fx("Distort").param("Drive", 0.6),
+    (mid) =&gt; mid.fx("Distort").param("Drive", 0.6).param("Auto Gain", 1),
     (high) =&gt; high.postgain(0.8),
   )
   .postgain(0.5)</code></pre>

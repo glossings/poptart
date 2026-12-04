@@ -12,12 +12,18 @@
 // one Drum with its controls moved per note could not be.
 //
 // Sounds is a list: one cycle of a pattern, read value by value, eight sounds of KIT_FIELDS.length
-// numbers each in KIT_FIELDS's order, in the Drum's own units. A value past the end of the list
-// leaves that field of that sound where KIT_SOUNDS has it, so a short list sets the first sounds
-// and leaves the rest alone; a value outside the Drum's range is held at its end.
+// numbers each in KIT_FIELDS's order, in the Drum's own units (Algorithm by its option's index,
+// FM Snap 0 or 1). A value past the end of the list leaves that field of that sound where
+// KIT_SOUNDS has it, so a short list sets the first sounds and leaves the rest alone; a value
+// outside the Drum's range is held at its end. The fields the Drum's version 2 added (Drop Time
+// and the FM group's) sit after the first nineteen and before the level. The list is not kept in
+// a song: kit() (pattern-core's kit.mjs) makes it afresh from the sounds' names and settings at
+// every evaluation, with these fields in it.
 //
 // SPREAD gives every hit small random offsets of its own on top of its sound: Pitch, Decay,
-// Click, Noise Tone and the sound's level, as far as KIT_SPREAD says at the top. The offsets come
+// Click, Noise Tone and the sound's level, as far as KIT_SPREAD says at the top. Drop Time is
+// stretched as far as Decay is, Spread and Drift both, as the Drop fell with Decay before it had a
+// time of its own. The offsets come
 // from one xorshift32 stream (the Drum's noise generator) that every hit draws five numbers from,
 // so the same hits come out the same on every run and on both engines. At zero every hit is its
 // sound exactly.
@@ -45,7 +51,8 @@ import { DRUM, DRUM_HIT_FIELDS, DRUM_VOICES_KNOB, DrumNoise, DrumSynth } from '.
 /** What each sound is: the Drum's sound controls by id, and the sound's own level, in this order. */
 export const KIT_FIELDS = Object.freeze([
   'pitch', 'material', 'edge', 'decay', 'ring', 'drop', 'click', 'noise', 'noisetone', 'noiselength',
-  'noisetail', 'stutter', 'fm', 'fmratio', 'cutoff', 'resonance', 'filtersweep', 'filterdecay', 'drive', 'level',
+  'noisetail', 'stutter', 'fm', 'fmratio', 'cutoff', 'resonance', 'filtersweep', 'filterdecay', 'drive',
+  'droptime', 'fmdecay', 'fmsnap', 'fmfeedback', 'fmnoise', 'fm2', 'fm2ratio', 'algorithm', 'level',
 ]);
 /** How many sounds a Kit holds. */
 export const KIT_SOUNDS_COUNT = 8;
@@ -167,7 +174,7 @@ export const KIT = defineDevice({
   channels: { in: 0, out: 2 },
   params: [
     { id: 'sounds', name: 'Sounds', default: 0, options: ['default'], takes: 'list', saved: false, rate: 'k', group: KIT_GROUP_SOUNDS,
-      description: 'The eight sounds: one cycle of a pattern read value by value, twenty a sound: nineteen of the Drum\'s settings and a level. A short list leaves the sounds it does not reach as they are.' },
+      description: 'The eight sounds: one cycle of a pattern read value by value, twenty-eight a sound: twenty-seven of the Drum\'s settings and a level. A short list leaves the sounds it does not reach as they are.' },
     { id: 'spread', latch: true, name: 'Spread', min: 0, max: 1, default: 0.2, group: KIT_GROUP_SOUNDS,
       description: 'How different each hit is from the last: its pitch, decay, click, noise tone and level moved a little at random.' },
     { id: 'drift', latch: true, name: 'Drift', min: 0, max: 1, default: 0.2, group: KIT_GROUP_SOUNDS,
@@ -241,7 +248,10 @@ export class KitSynth extends DrumSynth {
       material += drift * KIT_DRIFT.material * kitDrift(lines[4], sec);
     }
     hit.pitch = kitClamp(pitch, KIT_RANGES[KIT_F.pitch]);
+    // Drop Time stretched as far as Decay was.
+    const stored = hit.decay;
     hit.decay = kitClamp(decay, KIT_RANGES[KIT_F.decay]);
+    hit.droptime = kitClamp(hit.droptime * (hit.decay / stored), KIT_RANGES[KIT_F.droptime]);
     hit.click = kitClamp(click, KIT_RANGES[KIT_F.click]);
     hit.noisetone = kitClamp(tone, KIT_RANGES[KIT_F.noisetone]);
     hit.material = kitClamp(material, KIT_RANGES[KIT_F.material]);

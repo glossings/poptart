@@ -4,7 +4,9 @@
 // one inside each: a synth's own filter is a worse copy of this, and an `env()` on this cutoff is
 // the filter envelope any of them wants.
 //
-// The cutoff, resonance and drive are read PER SAMPLE when a signal moves them, which is what
+// The formant mode is a vowel: Morph back to front, Open closed to open, Cutoff the mouth's size.
+//
+// The cutoff, resonance, drive, morph and open are read PER SAMPLE when a signal moves them, which is what
 // makes an envelope on the cutoff a sweep rather than a staircase. Mix and output are read per
 // sample too, as the browser's version reads them.
 
@@ -20,7 +22,7 @@ using namespace pd_own;
 struct Device : pd_own::Device<ids::kCount> {
   MultiFilter filters[2];
   int lastMode = -1;
-  double lastCutoff = -1, lastRes = -1, lastDrive = -1, lastMorph = -1;
+  double lastCutoff = -1, lastRes = -1, lastDrive = -1, lastMorph = -1, lastOpen = -1;
 
   void pd_init(double sr) {
     sampleRate = sr;
@@ -30,13 +32,15 @@ struct Device : pd_own::Device<ids::kCount> {
     lastRes = -1;
     lastDrive = -1;
     lastMorph = -1;
+    lastOpen = -1;
   }
 
   void reset() { for (auto& f : filters) f.reset(); }
 
-  void tune(int mode, double hz, double q, double drive, double morph) {
+  void tune(int mode, double hz, double q, double drive, double morph, double open) {
     filters[0].setDrive(drive);
     filters[0].setMorph(morph);
+    filters[0].setOpen(open);
     filters[0].setCutoff(hz, q, mode);
     filters[1].follow(filters[0]);
   }
@@ -47,19 +51,21 @@ struct Device : pd_own::Device<ids::kCount> {
     // integrators into a new shape is a click at best and a blow-up at worst. The tuning goes
     // with it too - each mode reads the cutoff into a structure of its own.
     if (mode != lastMode) { reset(); lastMode = mode; lastCutoff = -1; }
-    const bool moving = isMoving(ids::cutoff) || isMoving(ids::resonance) || isMoving(ids::drive) || isMoving(ids::morph);
+    const bool moving = isMoving(ids::cutoff) || isMoving(ids::resonance) || isMoving(ids::drive) || isMoving(ids::morph) || isMoving(ids::open);
     if (!moving) {
       const double hz = p[ids::cutoff];
       const double q = p[ids::resonance];
       const double drive = p[ids::drive];
       const double morph = p[ids::morph];
-      // Drive and morph are in the comparison because the circuit models read them at tuning
-      // time: a stepped change of either over a still cutoff is a change this filter has to hear.
-      if (hz != lastCutoff || q != lastRes || drive != lastDrive || morph != lastMorph) tune(mode, hz, q, drive, morph);
+      const double open = p[ids::open];
+      // Drive, morph and open are in the comparison because the circuit models and the vowel read
+      // them at tuning time: a stepped change of any over a still cutoff has to be heard.
+      if (hz != lastCutoff || q != lastRes || drive != lastDrive || morph != lastMorph || open != lastOpen) tune(mode, hz, q, drive, morph, open);
       lastCutoff = hz;
       lastRes = q;
       lastDrive = drive;
       lastMorph = morph;
+      lastOpen = open;
     } else {
       lastCutoff = -1;
     }
@@ -71,7 +77,7 @@ struct Device : pd_own::Device<ids::kCount> {
     // BOTH CHANNELS IN ONE LOOP, which is not a tidiness choice: a channel at a time meant the
     // right one ran on whatever tuning the left one's last sample left behind.
     for (int i = 0; i < frames; ++i) {
-      if (moving) tune(mode, ctl(ids::cutoff, i), ctl(ids::resonance, i), ctl(ids::drive, i), ctl(ids::morph, i));
+      if (moving) tune(mode, ctl(ids::cutoff, i), ctl(ids::resonance, i), ctl(ids::drive, i), ctl(ids::morph, i), ctl(ids::open, i));
       const double mix = ctl(ids::mix, i);
       const double gain = dbToGain(ctl(ids::output, i));
       const double l = inl[i];

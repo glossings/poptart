@@ -27,7 +27,7 @@ struct Device : pd_own::Device<ids::kCount, 2> {
   void pd_init(double sr) {
     sampleRate = sr;
     bpm = 120;
-    field.cells.reserve(kFirstBands + 1);
+    field.reserve(kFirstBands);
     bank.bands.reserve(kFirstBands);
     levels.slots.reserve(2, [](ListRef&) {});
   }
@@ -54,14 +54,14 @@ struct Device : pd_own::Device<ids::kCount, 2> {
     const int n = wantedBands();
     field.ask(n);
     bank.bands.ask(n);
-    const bool a = field.cells.wanted();
+    const bool a = field.wanted();
     const bool b = bank.bands.wanted();
     const bool c = levels.slots.wanted();
     return a || b || c;
   }
-  void pd_work() { field.cells.build(); bank.bands.build(); levels.slots.build([](ListRef&) {}); }
-  void pd_work_done() { field.cells.install(); bank.bands.install(); levels.slots.install(); }
-  void pd_work_release() { field.cells.release(); bank.bands.release(); levels.slots.release(); }
+  void pd_work() { field.build(); bank.bands.build(); levels.slots.build([](ListRef&) {}); }
+  void pd_work_done() { field.install(); bank.bands.install(); levels.slots.install(); }
+  void pd_work_release() { field.release(); bank.bands.release(); levels.slots.release(); }
 
   void reset() {
     field.reset();
@@ -83,7 +83,7 @@ struct Device : pd_own::Device<ids::kCount, 2> {
     const double width = p[ids::width];
     const int slot = jsRoundInt(p[ids::levels]);
     const ListRef* table = slot >= 1 ? levels.at(slot) : nullptr;
-    const int mode = static_cast<int>(clamp(jsRound(p[ids::mode]), 0.0, 2.0));
+    const int mode = static_cast<int>(clamp(jsRound(p[ids::mode]), 0.0, 3.0));
     field.setup(n, sr, mode, p[ids::scroll], p[ids::where], p[ids::wavespeed], p[ids::damping], p[ids::stereo]);
     bank.count = n;
     const double span = std::log(hi / lo);

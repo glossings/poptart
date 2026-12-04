@@ -101,12 +101,14 @@ inline double jsSign(double x) { return x > 0 ? 1.0 : (x < 0 ? -1.0 : 0.0); }
  *
  * `drive` is a linear gain (the device converts its dB knob before calling), `bias` shifts the
  * input before shaping, `character` is the shared 0..1 knob, and `table` (`tableLength` points)
- * is the drawn curve for a mode past the named ones.
+ * is the drawn curve for a mode past the named ones. `feed` is what the device's Feedback loop
+ * brings back round, added to the driven input with the bias; at 0 nothing is added at all.
  */
 inline double shape(double x, int mode, double drive, double bias, double character,
-                    const float* table = nullptr, int tableLength = 0) {
+                    const float* table = nullptr, int tableLength = 0, double feed = 0) {
   const double c = clamp(isPlayable(character) ? character : 0.5, 0.0, 1.0);
-  const double v = x * drive + bias;
+  double v = x * drive + bias;
+  if (feed != 0) v += feed;
   switch (mode) {
     // The workhorse, with a knee as soft or as hard as the character asks: tanh at 0.5, a gentle
     // rational curve at 0, nearly a straight cut at 1.
@@ -165,9 +167,10 @@ inline double shape(double x, int mode, double drive, double bias, double charac
       return y / kStairCount;
     }
 
-    // A blend of Chebyshev harmonics that the drive walks through, one more per six decibels.
+    // A blend of Chebyshev harmonics that the drive walks through, one more per six decibels. Each
+    // odd one is turned the way that adds to the note rather than eating its fundamental.
     case kHarmonics: {
-      const double t = clamp1(x + bias);
+      const double t = clamp1(feed != 0 ? x + bias + feed : x + bias);
       const double reach = std::log2(std::fmax(1.0, drive));
       const double tilt = 2 - 2 * c;
       double y = t;
@@ -175,7 +178,7 @@ inline double shape(double x, int mode, double drive, double bias, double charac
       for (int k = 2; k <= 8; ++k) {
         const double w = clamp(reach - (k - 2), 0.0, 1.0) / std::pow(static_cast<double>(k), tilt);
         if (w == 0) break;
-        y += w * (chebyshev(k, t) - chebyshev(k, 0));
+        y += k % 2 == 0 ? w * (chebyshev(k, t) - chebyshev(k, 0)) : w * (k % 4 == 1 ? 1 : -1) * chebyshev(k, t);
         // An even term less its value at silence swings twice as far - it counts double.
         norm += k % 2 == 0 ? 2 * w : w;
       }
@@ -216,24 +219,115 @@ inline double shape(double x, int mode, double drive, double bias, double charac
   }
 }
 
+// ---- the Feedback loop round a curve (see shapers.mjs) -------------------------------------
+//
+// The curve's output through a gentle lowpass, scaled by the knob and by how steep the curve can be,
+// so the loop's gain stays under one: it cannot latch, cannot keep itself going once the input
+// stops, and dies away. The curves with jumps (stairs, bitflip) feed back the straight line they
+// step along instead.
+
+/** How far under one the loop's gain is kept at full Feedback. */
+constexpr double kLoopMargin = 0.9;
+
+/** The corner of the lowpass in the loop, in hertz. */
+constexpr double kLoopCutoffHz = 8000;
+
+/** The one-pole coefficient of that lowpass at the rate the curve runs at. */
+inline double loopCoefficient(double rate) { return 1 - std::exp((-2 * M_PI * kLoopCutoffHz) / rate); }
+
 /**
- * How much a curve at this setting changes the level, measured rather than derived: the curve is
- * probed with a sine at a track's usual level and the ratio of what went in to what came out is the correction. Measured
- * on the part you hear, so the probe's average comes off first.
+ * The pole of the loop's own DC blocker at a rate (a DcBlocker at kLoopDcHz): an offset fed round
+ * a loop near a gain of one comes back ten times over and holds the curve against its ceiling.
  */
+/** The corner of the loop's DC blocker, in hertz. */
+constexpr double kLoopDcHz = 30;
+
+inline double loopDcPole(double rate) { return std::fmax(0.0, 1.0 - (2.0 * M_PI * kLoopDcHz) / rate); }
+
+/** Whether a curve feeds back the straight line it steps along rather than itself. */
+inline bool loopsStraight(int mode) { return mode == kStairs || mode == kBitflip; }
+
+/** The steepest slope of what the loop feeds back, never under one: a bound, derived per curve. */
+inline double loopSlope(int mode, double drive, double character, const float* table = nullptr, int tableLength = 0) {
+  const double c = clamp(isPlayable(character) ? character : 0.5, 0.0, 1.0);
+  switch (mode) {
+    case kSine: return M_PI / 2;
+    case kWestcoast: return (1 + c) * (1 + c);
+    case kCheby: { const int n = chebyHarmonic(c); return static_cast<double>(n * n); }
+    case kHarmonics: {
+      const double reach = std::log2(std::fmax(1.0, drive));
+      const double tilt = 2 - 2 * c;
+      double slope = 1;
+      double norm = 1;
+      for (int k = 2; k <= 8; ++k) {
+        const double w = clamp(reach - (k - 2), 0.0, 1.0) / std::pow(static_cast<double>(k), tilt);
+        if (w == 0) break;
+        slope += w * k * k;
+        norm += k % 2 == 0 ? 2 * w : w;
+      }
+      return std::fmax(1.0, slope / norm);
+    }
+    case kWrap: { const double edge = 0.5 - 0.49 * c; return std::fmax(1.0, (1 - edge) / edge); }
+    case kChaos: { const double r = 3 + c; return r * r * r * r; }
+    default: {
+      if (mode < kShaperModes || !table || tableLength < 2) return 1;
+      double most = 0;
+      for (int i = 1; i < tableLength; ++i) {
+        most = std::fmax(most, std::fabs(static_cast<double>(table[i]) - static_cast<double>(table[i - 1])));
+      }
+      return std::fmax(1.0, most * (tableLength - 1));
+    }
+  }
+}
+
 /** The peak of the sine probed with: -18 dBFS RMS, a track's usual level. */
 constexpr double kAutoGainLevel = 0.17825;
 
+/** The rate the probe stands for when it plays the Feedback loop: 256 points a cycle is 187.5 Hz. */
+constexpr double kProbeRate = 48000;
+
+/** How many cycles the probe plays through the loop: six to let its DC blocker settle, one measured. */
+constexpr int kProbeCycles = 7;
+
+/**
+ * How much a curve at this setting changes the level, measured rather than derived: the curve is
+ * probed with a sine at a track's usual level and the ratio of what went in to what came out is the
+ * correction. Measured on the part you hear, so the probe's average comes off first. With a
+ * `feedback`, the probe is played through the loop as the device plays it - the same scaling, DC
+ * blocker and lowpass, at the rate that makes the probe a 187.5 Hz tone - six cycles to let the
+ * blocker settle and the seventh measured.
+ */
 inline double autoGainFor(int mode, double drive, double bias, double character,
                           const float* table = nullptr, int tableLength = 0,
-                          double amplitude = kAutoGainLevel) {
+                          double amplitude = kAutoGainLevel, double feedback = 0) {
   constexpr int kProbes = 256;
   double ys[kProbes];
   double sum = 0;
-  for (int i = 0; i < kProbes; ++i) {
-    ys[i] = shape(std::sin((static_cast<double>(i) / kProbes) * M_PI * 2) * amplitude,
-                  mode, drive, bias, character, table, tableLength);
-    sum += ys[i];
+  if (feedback != 0) {
+    const double k = (feedback * kLoopMargin) / loopSlope(mode, drive, character, table, tableLength);
+    const bool straight = loopsStraight(mode);
+    const double a = loopCoefficient(kProbeRate);
+    const double r = loopDcPole(kProbeRate);
+    double dcIn = straight ? clamp1(bias) : shape(0, mode, drive, bias, character, table, tableLength);
+    double dcOut = 0;
+    double z = 0;
+    for (int i = 0; i < kProbes * kProbeCycles; ++i) {
+      const double x = std::sin((static_cast<double>(i) / kProbes) * M_PI * 2) * amplitude;
+      const double feed = k * z;
+      const double y = shape(x, mode, drive, bias, character, table, tableLength, feed);
+      const double back = straight ? clamp1(x * drive + bias + feed) : y;
+      dcOut = back - dcIn + r * dcOut;
+      dcIn = back;
+      z += a * (dcOut - z);
+      if (i >= kProbes * (kProbeCycles - 1)) ys[i - kProbes * (kProbeCycles - 1)] = y;
+    }
+    for (int i = 0; i < kProbes; ++i) sum += ys[i];
+  } else {
+    for (int i = 0; i < kProbes; ++i) {
+      ys[i] = shape(std::sin((static_cast<double>(i) / kProbes) * M_PI * 2) * amplitude,
+                    mode, drive, bias, character, table, tableLength);
+      sum += ys[i];
+    }
   }
   const double mean = sum / kProbes;
   double variance = 0;

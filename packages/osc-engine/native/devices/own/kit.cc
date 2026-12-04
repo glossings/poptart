@@ -28,7 +28,7 @@ using Voice = pd_drum::Voice;
 /** The voices a fresh device has room for (see the Wavetable's kFirstVoices). */
 constexpr int kFirstVoices = 16;
 constexpr int kSounds = 8;
-constexpr int kFields = 20;
+constexpr int kFields = 28;
 constexpr double kFirstNote = 36;
 constexpr double kSoundSpacing = 12;
 constexpr double kBodyNote = 60;
@@ -36,24 +36,26 @@ constexpr unsigned int kSpreadSeed = 0x2f6b1d93u;
 
 /** kit.mjs's KIT_FIELDS, by place. */
 enum Field { fPitch, fMaterial, fEdge, fDecay, fRing, fDrop, fClick, fNoise, fNoiseTone, fNoiseLength,
-  fNoiseTail, fStutter, fFm, fFmRatio, fCutoff, fResonance, fFilterSweep, fFilterDecay, fDrive, fLevel };
+  fNoiseTail, fStutter, fFm, fFmRatio, fCutoff, fResonance, fFilterSweep, fFilterDecay, fDrive,
+  fDropTime, fFmDecay, fFmSnap, fFmFeedback, fFmNoise, fFm2, fFm2Ratio, fAlgorithm, fLevel };
 
 /** kit.mjs's KIT_RANGES: each field's range, the Drum control's of the same id. */
 constexpr double kRanges[kFields][2] = {
-  { -48, 48 }, { 0, 1 }, { 0, 1 }, { 0.01, 4 }, { 0, 1 }, { 0, 24 }, { 0, 1 }, { 0, 1 }, { 100, 16000 }, { 0.01, 2 },
-  { 0, 1 }, { 0, 1 }, { 0, 1 }, { 0.25, 8 }, { 40, 20000 }, { 0, 1 }, { -96, 96 }, { 0.005, 4 }, { 0, 1 }, { 0, 1 },
+  { -48, 48 }, { 0, 1 }, { 0, 1 }, { 0.01, 4 }, { 0, 1 }, { 0, 48 }, { 0, 1 }, { 0, 1 }, { 100, 16000 }, { 0.01, 2 },
+  { 0, 1 }, { 0, 1 }, { 0, 1 }, { 0.25, 8 }, { 40, 20000 }, { 0, 1 }, { -96, 96 }, { 0.005, 4 }, { 0, 1 },
+  { 0.001, 2 }, { 0.005, 4 }, { 0, 1 }, { 0, 1 }, { 0, 1 }, { 0, 1 }, { 0.25, 8 }, { 0, 2 }, { 0, 1 },
 };
 
-/** kit.mjs's KIT_SOUNDS: boom, rim, snare, clap, clave, tom, wood block, conga. */
+/** kit.mjs's KIT_SOUNDS: boom, rim, snare, clap, clave, tom, wood block, conga, with Drop Time at DROP_SHARE of Decay. */
 constexpr double kSoundsTable[kSounds][kFields] = {
-  { -18, 0.2, 0, 1, 0, 6, 0.2, 0.05, 500, 0.05, 0, 0, 0, 1, 120, 0.85, 48, 0.12, 0, 0.9 },
-  { 10.47, 0.75, 0.3, 0.025, 0, 0, 1, 0.7, 2500, 0.015, 0, 0, 0, 1, 20000, 0, 0, 0.2, 0, 0.6 },
-  { -7.26, 0.8, 0, 0.21, 0, 6, 0.3, 0.45, 7000, 0.19, 0, 0, 0, 1, 20000, 0, 0, 0.2, 0, 0.7 },
-  { 0, 0, 0, 0.1, 0, 0, 0, 1, 1100, 0.12, 0.5, 0.77, 0, 1, 20000, 0, 0, 0.2, 0, 0.7 },
-  { 38.53, 0, 0, 0.065, 0, 0, 0.1, 0, 6000, 0.02, 0, 0, 0, 1, 20000, 0, 0, 0.2, 0, 0.5 },
-  { -11.46, 0.05, 0, 0.4, 0, 1, 0.15, 0.02, 1500, 0.05, 0, 0, 0, 1, 20000, 0, 0, 0.2, 0, 0.8 },
-  { 28.31, 1, 0, 0.3, 0, 0, 0.5, 0.3, 3000, 0.03, 0, 0, 0, 1, 20000, 0, 0, 0.2, 0, 0.5 },
-  { -7.94, 1, 0, 0.9, 0, 0.5, 0.3, 0.1, 800, 0.08, 0, 0, 0, 1, 20000, 0, 0, 0.2, 0, 0.8 },
+  { -18, 0.2, 0, 1, 0, 6, 0.2, 0.05, 500, 0.05, 0, 0, 0, 1, 120, 0.85, 48, 0.12, 0, 0.12, 0.2, 1, 0, 0, 0, 1, 0, 0.9 },
+  { 10.47, 0.75, 0.3, 0.025, 0, 0, 1, 0.7, 2500, 0.015, 0, 0, 0, 1, 20000, 0, 0, 0.2, 0, 0.003, 0.2, 1, 0, 0, 0, 1, 0, 0.6 },
+  { -7.26, 0.8, 0, 0.21, 0, 6, 0.3, 0.45, 7000, 0.19, 0, 0, 0, 1, 20000, 0, 0, 0.2, 0, 0.0252, 0.2, 1, 0, 0, 0, 1, 0, 0.7 },
+  { 0, 0, 0, 0.1, 0, 0, 0, 1, 1100, 0.12, 0.5, 0.77, 0, 1, 20000, 0, 0, 0.2, 0, 0.012, 0.2, 1, 0, 0, 0, 1, 0, 0.7 },
+  { 38.53, 0, 0, 0.065, 0, 0, 0.1, 0, 6000, 0.02, 0, 0, 0, 1, 20000, 0, 0, 0.2, 0, 0.0078, 0.2, 1, 0, 0, 0, 1, 0, 0.5 },
+  { -11.46, 0.05, 0, 0.4, 0, 1, 0.15, 0.02, 1500, 0.05, 0, 0, 0, 1, 20000, 0, 0, 0.2, 0, 0.048, 0.2, 1, 0, 0, 0, 1, 0, 0.8 },
+  { 28.31, 1, 0, 0.3, 0, 0, 0.5, 0.3, 3000, 0.03, 0, 0, 0, 1, 20000, 0, 0, 0.2, 0, 0.036, 0.2, 1, 0, 0, 0, 1, 0, 0.5 },
+  { -7.94, 1, 0, 0.9, 0, 0.5, 0.3, 0.1, 800, 0.08, 0, 0, 0, 1, 20000, 0, 0, 0.2, 0, 0.108, 0.2, 1, 0, 0, 0, 1, 0, 0.8 },
 };
 
 /** kit.mjs's KIT_SPREAD and KIT_DRIFT. */
@@ -233,6 +235,14 @@ struct Device : pd_own::Device<ids::kCount, 2> {
     h.filtersweep = kitValue(table, s, fFilterSweep);
     h.filterdecay = kitValue(table, s, fFilterDecay);
     h.drive = kitValue(table, s, fDrive);
+    h.droptime = kitValue(table, s, fDropTime);
+    h.fmdecay = kitValue(table, s, fFmDecay);
+    h.fmsnap = kitValue(table, s, fFmSnap);
+    h.fmfeedback = kitValue(table, s, fFmFeedback);
+    h.fmnoise = kitValue(table, s, fFmNoise);
+    h.fm2 = kitValue(table, s, fFm2);
+    h.fm2ratio = kitValue(table, s, fFm2Ratio);
+    h.algorithm = kitValue(table, s, fAlgorithm);
     double level = kitValue(table, s, fLevel);
     const double offset = kitOffset(note, s);
     h.pitch += offset;
@@ -261,7 +271,10 @@ struct Device : pd_own::Device<ids::kCount, 2> {
       material += drift * kDriftMaterial * ln[4].at(sec);
     }
     h.pitch = clampField(pitch, fPitch);
+    // Drop Time stretched as far as Decay was (kit.mjs).
+    const double stored = h.decay;
     h.decay = clampField(decay, fDecay);
+    h.droptime = clampField(h.droptime * (h.decay / stored), fDropTime);
     h.click = clampField(click, fClick);
     h.noisetone = clampField(tone, fNoiseTone);
     h.material = clampField(material, fMaterial);

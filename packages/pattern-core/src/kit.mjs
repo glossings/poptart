@@ -7,7 +7,14 @@
 // then the seed (base 36) its settings are thrown from around that type's own. So the code says
 // every sound there is, eight short words, and a name typed by hand plays: `rim` alone is the
 // type as it stands. The settings are the Drum's controls, in KIT_FIELDS' order - what the Kit
-// reads from its Sounds list, eight sounds of them one after another.
+// reads from its Sounds list, eight sounds of them one after another. The list is made here at
+// every evaluation, never written into the code, so the code only ever holds names and settings.
+//
+// A SETTING NOT WRITTEN FOLLOWS THE OLD RULE where the Drum has since given it a control of its
+// own: Drop Time is DROP_SHARE of the sound's Decay and FM Decay is its Filter Decay, after the
+// kit's decay has scaled them, and FM Snap is off, so a ratio plays as written. That is how the
+// Drum played every sound before those controls were there, so a kit written then sounds as it did.
+// Written beside a row, each is the sound's own (`algorithm` by its name or its index).
 //
 // A KIT IS THROWN BY SLOT. The first sound is a low one, the second a backbeat (a rim, a clap, a
 // snare), the third a short bright tick, and the other five any of the rest, no type twice. A
@@ -20,8 +27,13 @@
 /** The Kit's controls for one sound, in the order its Sounds list holds them. */
 export const KIT_FIELDS = Object.freeze([
   'pitch', 'material', 'edge', 'decay', 'ring', 'drop', 'click', 'noise', 'noisetone', 'noiselength',
-  'noisetail', 'stutter', 'fm', 'fmratio', 'cutoff', 'resonance', 'filtersweep', 'filterdecay', 'drive', 'level',
+  'noisetail', 'stutter', 'fm', 'fmratio', 'cutoff', 'resonance', 'filtersweep', 'filterdecay', 'drive',
+  'droptime', 'fmdecay', 'fmsnap', 'fmfeedback', 'fmnoise', 'fm2', 'fm2ratio', 'algorithm', 'level',
 ]);
+/** The Drum's Algorithm options, by index. */
+export const KIT_ALGORITHMS = Object.freeze(['series', 'parallel', 'pair']);
+/** The share of Decay a sound's Drop falls back over when no Drop Time is written (the Drum's DROP_SHARE). */
+const DROP_SHARE = 0.12;
 
 /** How many sounds a kit has, and the note the first is played by. */
 export const KIT_SOUNDS = 8;
@@ -38,17 +50,22 @@ export const KIT_STEPS = 16;
 
 // The Drum's own ranges, which every thrown value is kept in.
 const RANGES = {
-  pitch: [-48, 48], material: [0, 1], edge: [0, 1], decay: [0.01, 4], ring: [0, 1], drop: [0, 24],
+  pitch: [-48, 48], material: [0, 1], edge: [0, 1], decay: [0.01, 4], ring: [0, 1], drop: [0, 48],
   click: [0, 1], noise: [0, 1], noisetone: [100, 16000], noiselength: [0.01, 2], noisetail: [0, 1],
   stutter: [0, 1], fm: [0, 1], fmratio: [0.25, 8], cutoff: [40, 20000], resonance: [0, 1],
-  filtersweep: [-96, 96], filterdecay: [0.005, 4], drive: [0, 1], level: [0, 1],
+  filtersweep: [-96, 96], filterdecay: [0.005, 4], drive: [0, 1], droptime: [0.001, 2], fmdecay: [0.005, 4],
+  fmsnap: [0, 1], fmfeedback: [0, 1], fmnoise: [0, 1], fm2: [0, 1], fm2ratio: [0.25, 8], algorithm: [0, 2],
+  level: [0, 1],
 };
 
 const DEFAULTS = {
   pitch: 0, material: 1, edge: 0, decay: 0.4, ring: 0, drop: 2, click: 0.2, noise: 0.1, noisetone: 3000,
   noiselength: 0.15, noisetail: 0, stutter: 0, fm: 0, fmratio: 1, cutoff: 20000, resonance: 0,
-  filtersweep: 0, filterdecay: 0.2, drive: 0, level: 0.8,
+  filtersweep: 0, filterdecay: 0.2, drive: 0, fmsnap: 0, fmfeedback: 0, fmnoise: 0, fm2: 0, fm2ratio: 1,
+  algorithm: 0, level: 0.8,
 };
+// The settings that follow another when not written (see the header): Drop Time and FM Decay.
+const FOLLOWS = { droptime: (s) => DROP_SHARE * s.decay, fmdecay: (s) => s.filterdecay };
 
 // Each type: where it sits (on the Drum's controls), how far a throw moves it - `pitch` in
 // semitones either way, `time` the decays and lengths by up to that many octaves either way, `mix`
@@ -131,6 +148,16 @@ export function parseKitSound(name) {
 
 const clamp = (k, v) => Math.min(RANGES[k][1], Math.max(RANGES[k][0], v));
 const TIMES = new Set(['decay', 'noiselength', 'filterdecay']);
+
+/** A written setting as a number: Algorithm also by its option's name. */
+function settingValue(k, v) {
+  if (k === 'algorithm' && typeof v === 'string') {
+    const i = KIT_ALGORITHMS.indexOf(v.trim().toLowerCase());
+    return i >= 0 ? i : NaN;
+  }
+  if (typeof v === 'boolean') return v ? 1 : 0;
+  return Number(v);
+}
 const MIXES = new Set(['material', 'edge', 'ring', 'click', 'noise', 'noisetail', 'stutter', 'fm', 'resonance', 'drive']);
 
 /**
@@ -138,8 +165,30 @@ const MIXES = new Set(['material', 'edge', 'ring', 'click', 'noise', 'noisetail'
  * settings written beside its row - over them. A name that is no sound is the Drum's defaults.
  */
 export function kitSound(name, overrides = null) {
+  return soundAt(name, overrides, 1);
+}
+
+/**
+ * kitSound with the kit's decay `d` scaling its times - the body's, the noise's, the filter's and
+ * Drop Time and FM Decay where written - before the ones not written follow (see the header).
+ */
+function soundAt(name, overrides, d) {
   const out = thrownSound(name);
-  for (const [k, v] of Object.entries(overrides ?? {})) if (k in RANGES && Number.isFinite(Number(v))) out[k] = clamp(k, Number(v));
+  const t = parseKitSound(name);
+  const at = t ? TYPES[t.type].at : {};
+  const written = new Set(Object.keys(FOLLOWS).filter((k) => k in at));
+  for (const [k, v] of Object.entries(overrides ?? {})) {
+    const n = settingValue(k, v);
+    if (k in RANGES && Number.isFinite(n)) {
+      out[k] = clamp(k, n);
+      if (k in FOLLOWS) written.add(k);
+    }
+  }
+  if (d !== 1) {
+    for (const k of TIMES) out[k] = clamp(k, out[k] * d);
+    for (const k of written) out[k] = clamp(k, out[k] * d);
+  }
+  for (const [k, follow] of Object.entries(FOLLOWS)) if (!written.has(k)) out[k] = clamp(k, follow(out));
   return out;
 }
 
@@ -169,16 +218,16 @@ export const kitSoundValues = (name, overrides = null) => {
 /**
  * The Kit's Sounds list for these names, in order: eight sounds' values, the missing ones defaults.
  * `overrides[i]` are sound i's own settings; `pitch` moves every sound by that many semitones and
- * `decay` scales every sound's decays (its body's, its noise's and its filter's), the whole kit at once.
+ * `decay` scales every sound's decays (its body's, its noise's, its filter's, its Drop's and its
+ * FM's), the whole kit at once.
  */
 export function kitSoundsList(names, { overrides = [], pitch = 0, decay = 1 } = {}) {
   const out = [];
   const p = Number.isFinite(Number(pitch)) ? Number(pitch) : 0;
   const d = Number.isFinite(Number(decay)) && Number(decay) > 0 ? Number(decay) : 1;
   for (let i = 0; i < KIT_SOUNDS; i++) {
-    const s = kitSound(names[i] ?? null, overrides[i]);
+    const s = soundAt(names[i] ?? null, overrides[i], d);
     s.pitch = clamp('pitch', s.pitch + p);
-    for (const k of TIMES) s[k] = clamp(k, s[k] * d);
     out.push(...KIT_FIELDS.map((k) => s[k]));
   }
   return out;
@@ -488,4 +537,16 @@ export const KIT_PRESETS = Object.freeze({
     bongo: { pitch: 12, material: 0.5, ring: 1, fm: 0.3, fmratio: 2.76, decay: 0.6, level: 0.3 },
     zip: { pitch: 19, drop: 0, fm: 0.6, fmratio: 3.14, decay: 0.4, cutoff: 6000, level: 0.25 },
   }),
+  // FM through and through: a thump, a noise-bent snare, a metal hat, a zap, a bell, a two-tone
+  // blip, a cowbell and a tom
+  digital: kitPreset({
+    thud: { pitch: -31, material: 0, decay: 0.5, drop: 30, droptime: 0.025, click: 0.3, noise: 0.25, noisetone: 2000, noiselength: 0.01, cutoff: 20000, resonance: 0, filtersweep: 0, fm: 0.35, fmratio: 1, fmdecay: 0.04, fmfeedback: 0.2, level: 0.55 },
+    snap: { pitch: -7, material: 0.8, decay: 0.15, drop: 7, droptime: 0.015, click: 0.1, noise: 0.55, noisetone: 5500, noiselength: 0.14, fm: 0.6, fmratio: 1, fmdecay: 0.12, fmnoise: 0.7, level: 0.45 },
+    tick: { pitch: 18, material: 0, decay: 0.05, click: 0.2, noise: 0.5, noisetone: 9000, noiselength: 0.04, fm: 0.7, fmratio: 4.7, fmdecay: 0.05, fmfeedback: 0.7, fmnoise: 0.4, level: 0.3 },
+    zip: { pitch: 0, material: 0, decay: 0.3, drop: 36, droptime: 0.06, click: 0, cutoff: 20000, resonance: 0, filtersweep: 0, fm: 0.5, fmratio: 1, fmdecay: 0.15, fmfeedback: 0.3, level: 0.35 },
+    bell: { pitch: 12, material: 0, ring: 0, decay: 1.2, click: 0.05, noise: 0.6, noisetone: 10000, noiselength: 0.01, fm: 0.35, fmratio: 3.5, fmdecay: 0.8, level: 0.3 },
+    ping: { pitch: 12, material: 0, decay: 0.09, drop: 12, droptime: 0.006, click: 0, fm: 0.25, fmratio: 2, fmdecay: 0.04, fm2: 0.35, fm2ratio: 2, algorithm: 2, level: 0.3 },
+    block: { pitch: 12.3, material: 0, decay: 0.25, drop: 0, click: 0.2, noise: 0, cutoff: 2500, resonance: 0.3, fm: 0.15, fmratio: 2, fmdecay: 0.25, fm2: 0.8, fm2ratio: 1.48, algorithm: 2, level: 0.3 },
+    tom: { pitch: -17, material: 0, decay: 0.45, drop: 12, droptime: 0.04, click: 0.2, noise: 0.03, fm: 0.25, fmratio: 1, fmdecay: 0.08, fmsnap: 1, level: 0.4 },
+  }, { spread: 0.1, drift: 0 }),
 });

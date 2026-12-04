@@ -17,7 +17,8 @@
 // Every mode rings for Decay divided by its ratio to the lowest, so the upper modes die first,
 // as they do in wood and skin alike, and what is left of a long hit is its lowest tone. Ring
 // takes that away: at one every mode rings as long as the lowest, which is a metal shell. Drop is
-// how far the whole body starts above its pitch, falling back over an eighth of the decay.
+// how far the whole body starts above its pitch, falling back with Drop Time as its time constant
+// (the time to come about two thirds of the way down).
 // Click is a short burst of differentiated noise on the strike: the stick, not the drum. A Click
 // Sample replaces it: the file plays from its start, transposed by Click Pitch, with its lows cut
 // at least at the body's starting pitch so they cannot fight it. Either goes through Click HP and
@@ -30,14 +31,29 @@
 // Tail adds a second, quieter stage under the noise that lasts eight times as long - the room a clap
 // leaves, the wires still buzzing after a snare's crack.
 //
-// COLOR is the hit's brightness over time, on one envelope of its own that falls over Filter
-// Decay. FM bends every mode's phase with a second sine at FM Ratio times the note, as deep as
-// FM says at the strike and fading with that envelope - clang and zap at the start, the body
-// after - and fading too as its sidebands near the top of the band, so a high note does not fold
-// them back down. Cutoff is a resonant four-pole lowpass over the whole hit, each hit its own,
-// swept from Filter Sweep semitones away (up or down) back to Cutoff over the same envelope: the
-// snap and the knock of a filtered drum. At the top of Resonance it rings at the cutoff for
-// seconds. With Cutoff at the top and Filter Sweep at or above zero there is no filter at all.
+// COLOR is the hit's brightness over time. Cutoff is a resonant four-pole lowpass over the whole
+// hit, each hit its own, swept from Filter Sweep semitones away (up or down) back to Cutoff over
+// Filter Decay: the snap and the knock of a filtered drum. At the top of Resonance it rings at the
+// cutoff for seconds. With Cutoff at the top and Filter Sweep at or above zero there is no filter
+// at all.
+//
+// FM bends the body's phase with two more sines, operator 1 at FM Ratio times the note and
+// operator 2 at FM 2 Ratio times it, both following the Drop and the bend as the body does. They
+// share one envelope of their own, falling 60 dB over FM Decay, so FM and FM 2 are deepest at the
+// strike and fade - clang and zap at the start, the body after. FM Snap holds both ratios to the
+// nearest of a quarter, a half and the whole numbers one to eight (nearest on the knob's
+// exponential scale, so each boundary sits at the geometric mean of its two neighbors), which
+// keeps the sidebands on the note's harmonics; off, every ratio between is there, and the hit is
+// metal. FM Feedback bends operator 1 with its own last two samples, averaged, which turns its
+// sine toward a saw and then toward noise without running away. FM Noise crossfades operator 1
+// from its sine to noise through a bandpass tuned to the sine's frequency, so the noise still
+// follows FM Ratio, the note and the Drop: the hiss inside an FM snare or hat. Algorithm is how
+// the two are wired: in series operator 2 bends operator 1, which bends the body; in parallel
+// both bend the body; in pair operator 1 bends the body and operator 2 is heard as a tone of its
+// own at FM 2 Ratio times the note, bent by operator 1 too and as loud as FM 2 says - two tones
+// at once, for blips. Every link fades as its sidebands near the top of the band (Carson's rule:
+// the index plus one times the modulator's frequency, past the carrier's), so a high note does
+// not fold them back down, and the pair's tone fades out near the top as a mode does.
 //
 // The synths are otherwise filterless, a filter belonging on the chain after them. This one is
 // the exception: a chain filter is shared by every hit still ringing and can follow one sweep,
@@ -50,8 +66,8 @@
 // louder. Note offs are ignored: a hit plays out, and hits ring into one another on voices of
 // their own.
 //
-// EVERY SOUND CONTROL IS READ ONCE, WHEN THE HIT STARTS - Pitch, Material, Edge, Decay, Ring,
-// Drop, the click's, Noise, Noise Tone, Noise Length, Noise Tail, Stutter and Drive - and the hit keeps them while it rings, as a struck drum keeps
+// EVERY SOUND CONTROL IS READ ONCE, WHEN THE HIT STARTS - everything but Level and Voices - and
+// the hit keeps them while it rings, as a struck drum keeps
 // what it was made of. So one track plays a whole kit: a preset or a control changed per note
 // strikes the next hit with it and leaves the ones still ringing alone, and a signal on a control
 // is sampled at each strike. They are read a sample into the hit, because a change timed with the
@@ -60,9 +76,14 @@
 //
 // CHARACTER (dsp/character.mjs) reaches the Drum as each voice's tolerances, spread alone, since
 // its hits ring on voices of their own as a set of drum circuits would: the body's modes sit a few
-// cents off together, and Decay runs a little long or short, the Drop's fall with it as a share of
-// Decay. The noise, the click and the filter are left as they are. No drift, no tracking, and the
-// modes start at zero phase as they always do.
+// cents off together, and Decay and Drop Time run a little long or short together. The noise, the
+// click, the filter and the FM are left as they are. No drift, no tracking, and the modes start at
+// zero phase as they always do.
+//
+// VERSION 2 gave the Drop and the FM times of their own: before it the Drop fell back over
+// DROP_SHARE of Decay and the FM faded over Filter Decay, and FM Ratio was never held. A state
+// saved at version 1 is read with Drop Time at that share of its Decay, FM Decay at its Filter
+// Decay and FM Snap off where its ratio is not one FM Snap would land on, so it sounds as it did.
 //
 // THE VOICE IS SHARED with the Kit (kit.mjs), which strikes it with the sound a note picks rather
 // than with these controls: DrumVoice takes what a hit is struck with as plain numbers
@@ -92,7 +113,10 @@ export const DRUM_GAP_SEC = 0.015;
 export const DRUM_BURSTS = 3;
 /** How long each burst takes to fall 60 dB (or Noise Length, if that is shorter). */
 const BURST_SEC = 0.02;
-/** Drop falls back over this share of Decay (its time constant). */
+/**
+ * Before version 2 the Drop fell back over this share of Decay (its time constant): what a state
+ * saved then, and every sound made before Drop Time, gets as its Drop Time.
+ */
 export const DROP_SHARE = 0.12;
 /** Edge at its top raises each mode by its ratio to this power. */
 export const EDGE_POWER = 4;
@@ -102,8 +126,24 @@ export const TAIL_LENGTH = 8;
 /** Drive's gain at its top, and how soon the shaped sound has taken over from the dry one. */
 const DRIVE_GAIN = 12;
 const DRIVE_BLEND = 4;
-/** FM at its top: how far, in radians, the second sine bends each mode's phase. */
+/** FM and FM 2 at their tops: how far, in radians, an operator bends what it modulates. */
 export const DRUM_FM_DEPTH = 6;
+/** FM Snap's ratios: a quarter, a half and the whole numbers one to eight. */
+export const DRUM_FM_SNAPS = Object.freeze([0.25, 0.5, 1, 2, 3, 4, 5, 6, 7, 8]);
+/**
+ * FM Feedback at its top: how far, in radians, operator 1's last two samples, averaged, bend its
+ * own phase. Past about 1.5 the saw it has become starts to break up, and by here it is noise.
+ */
+export const DRUM_FB_DEPTH = 4.5;
+/** FM Noise's noise as loud as the sine it replaces: the bandpassed noise at white's power, times this. */
+const FM_NOISE_GAIN = Math.sqrt(1.5);
+/** Algorithm's options, in their order. */
+export const DRUM_ALGORITHMS = Object.freeze(['series', 'parallel', 'pair']);
+const ALG_SERIES = 0;
+const ALG_PARALLEL = 1;
+const ALG_PAIR = 2;
+/** Where FM Noise's stream starts, apart from the noise's and the click's. */
+const FM_NOISE_SEED = 0x5bd1e995;
 /**
  * The lowpass loses its low end as Resonance rises (a ladder's feedback takes it): this much of
  * the feedback is given back as gain, so a resonant hit is not a quiet one.
@@ -201,19 +241,63 @@ export function drive(x, amount) {
   return (1 - w) * x + (w * driveShape(g * x)) / driveShape(g);
 }
 
+/**
+ * A ratio held by FM Snap: the nearest of DRUM_FM_SNAPS on an exponential scale. Each boundary is
+ * the geometric mean of its two neighbors, found by squaring rather than by a logarithm, so the
+ * same ratio lands on the same side on both engines.
+ */
+export function drumSnap(ratio) {
+  const r2 = ratio * ratio;
+  let i = 0;
+  while (i < DRUM_FM_SNAPS.length - 1 && r2 >= DRUM_FM_SNAPS[i] * DRUM_FM_SNAPS[i + 1]) i++;
+  return DRUM_FM_SNAPS[i];
+}
+
+/** How much of a link's FM is left when its sidebands reach `reach` of the rate (Carson's rule). */
+function fmFade(reach) {
+  return reach <= DRUM_FM_FULL ? 1 : (reach >= DRUM_FM_NONE ? 0 : (DRUM_FM_NONE - reach) / (DRUM_FM_NONE - DRUM_FM_FULL));
+}
+
+/** How much of a sine at `inc` cycles a sample is left: full to BL_FULL, gone by BL_NONE. */
+function blFade(inc) {
+  return inc < BL_FULL ? 1 : (inc >= BL_NONE ? 0 : (BL_NONE - inc) / (BL_NONE - BL_FULL));
+}
+
+/** A version 1 state as version 2 reads it (see the header's VERSION 2). */
+function migrateDrum(params, from) {
+  if (from < 2) {
+    // A state names a control by its id or by its name.
+    const NAMES = { decay: 'Decay', filterdecay: 'Filter Decay', fmratio: 'FM Ratio', droptime: 'Drop Time', fmdecay: 'FM Decay', fmsnap: 'FM Snap' };
+    const num = (k, d) => {
+      const v = Number(params[k] ?? params[NAMES[k]]);
+      return Number.isFinite(v) ? v : d;
+    };
+    const missing = (k) => params[k] === undefined && params[NAMES[k]] === undefined;
+    if (missing('droptime')) params.droptime = Math.min(2, Math.max(0.001, DROP_SHARE * num('decay', 0.4)));
+    if (missing('fmdecay')) params.fmdecay = num('filterdecay', 0.2);
+    if (missing('fmsnap')) {
+      const ratio = num('fmratio', 1);
+      params.fmsnap = drumSnap(ratio) === ratio ? 1 : 0;
+    }
+  }
+  return params;
+}
+
 const BODY = 'Body';
 const CLICK = 'Click';
 const NOISE_GROUP = 'Noise';
 const COLOR = 'Color';
+const FM_GROUP = 'FM';
 const VOICE = 'Voice';
 
 export const DRUM = defineDevice({
   id: 'Drum',
   kind: 'synth',
-  version: 1,
+  version: 2,
+  migrate: migrateDrum,
   license: 'AGPL-3.0-only',
   processor: 'poptart-drum',
-  description: 'A struck body and a burst of noise: claves, wood blocks, rims, toms, congas, snares and claps, and everything between them. The note is the pitch of the lowest mode.',
+  description: 'A struck body and a burst of noise: claves, wood blocks, rims, toms, congas, snares and claps, and everything between them, and two FM operators for blips, zaps, bells and metal. The note is the pitch of the lowest mode.',
   channels: { in: 0, out: 2 },
   params: [
     { id: 'pitch', latch: true, name: 'Pitch', min: -48, max: 48, default: 0, unit: 'st', group: BODY,
@@ -226,8 +310,10 @@ export const DRUM = defineDevice({
       description: 'How long the body rings: the time its lowest mode takes to fall 60 dB. Higher modes die sooner.' },
     { id: 'ring', latch: true, name: 'Ring', min: 0, max: 1, default: 0, group: BODY,
       description: 'How long the upper modes ring: at zero they die sooner the higher they are, at one they last as long as the lowest, like a metal shell.' },
-    { id: 'drop', latch: true, name: 'Drop', min: 0, max: 24, default: 2, unit: 'st', group: BODY,
-      description: 'How far above its pitch the body starts, falling back quickly.' },
+    { id: 'drop', latch: true, name: 'Drop', min: 0, max: 48, default: 2, unit: 'st', group: BODY,
+      description: 'How far above its pitch the body starts, falling back over Drop Time.' },
+    { id: 'droptime', latch: true, name: 'Drop Time', min: 0.001, max: 2, default: 0.05, unit: 's', curve: 'exp', group: BODY,
+      description: 'How quickly the body falls back from Drop to its pitch: the time it takes to come two thirds of the way down.' },
     { id: 'click', latch: true, name: 'Click', min: 0, max: 1, default: 0.2, group: CLICK,
       description: 'The stick: a short bright burst on the strike, or the click sample\'s level.' },
     { id: 'clickpitch', latch: true, name: 'Click Pitch', min: -DRUM_CLICK_PITCH_ST, max: DRUM_CLICK_PITCH_ST, default: 0, unit: 'st', group: CLICK,
@@ -249,10 +335,6 @@ export const DRUM = defineDevice({
       description: 'A quieter second stage under the noise, lasting eight times as long as Noise Length: the room after a clap, the wires after a snare.' },
     { id: 'stutter', latch: true, name: 'Stutter', min: 0, max: 1, default: 0, group: NOISE_GROUP,
       description: 'Splits the start of the noise into three quick bursts before its tail, as a clap does. Zero is one hit; up spreads them to 15 ms apart.' },
-    { id: 'fm', latch: true, name: 'FM', min: 0, max: 1, default: 0, group: COLOR,
-      description: 'Bends the body with a second sine at FM Ratio times the note, deepest at the strike and fading over Filter Decay: clang, bell, zap.' },
-    { id: 'fmratio', latch: true, name: 'FM Ratio', min: 0.25, max: 8, default: 1, unit: 'x', curve: 'exp', group: COLOR,
-      description: 'The second sine\'s frequency against the note. Whole numbers are tuned; between them is metal.' },
     { id: 'cutoff', latch: true, name: 'Cutoff', min: 40, max: DRUM_CUTOFF_TOP, default: DRUM_CUTOFF_TOP, unit: 'Hz', curve: 'exp', group: COLOR,
       description: 'A resonant four-pole lowpass over each hit, where it settles. At the top with no downward sweep there is no filter.' },
     { id: 'resonance', latch: true, name: 'Resonance', min: 0, max: 1, default: 0, group: COLOR,
@@ -260,14 +342,32 @@ export const DRUM = defineDevice({
     { id: 'filtersweep', latch: true, name: 'Filter Sweep', min: -96, max: 96, default: 0, unit: 'st', group: COLOR,
       description: 'How far from Cutoff the lowpass starts, up or down, falling back to it over Filter Decay.' },
     { id: 'filterdecay', latch: true, name: 'Filter Decay', min: 0.005, max: 4, default: 0.2, unit: 's', curve: 'exp', group: COLOR,
-      description: 'How long the filter sweep and the FM take to fade: the time to fall 60 dB.' },
+      description: 'How long the filter sweep takes to come back to Cutoff: the time to fall 60 dB.' },
+    { id: 'fm', latch: true, name: 'FM', min: 0, max: 1, default: 0, group: FM_GROUP,
+      description: 'Bends the body with a sine at FM Ratio times the note, deepest at the strike and fading over FM Decay: clang, bell, zap.' },
+    { id: 'fmratio', latch: true, name: 'FM Ratio', min: 0.25, max: 8, default: 1, unit: 'x', curve: 'exp', group: FM_GROUP,
+      description: 'The sine\'s frequency against the note. With FM Snap on it is held to a quarter, a half or a whole number and the hit stays tuned; off, the ratios between are metal.' },
+    { id: 'fmdecay', latch: true, name: 'FM Decay', min: 0.005, max: 4, default: 0.2, unit: 's', curve: 'exp', group: FM_GROUP,
+      description: 'How long FM and FM 2 take to fade: the time to fall 60 dB.' },
+    { id: 'fmsnap', latch: true, name: 'FM Snap', min: 0, max: 1, default: 1, ui: 'toggle', rate: 'k', group: FM_GROUP,
+      description: 'Holds FM Ratio and FM 2 Ratio to the nearest of a quarter, a half and the whole numbers one to eight, so the hit stays in tune. Off, every ratio between is there: bells, metal.' },
+    { id: 'fmfeedback', latch: true, name: 'FM Feedback', min: 0, max: 1, default: 0, group: FM_GROUP,
+      description: 'The FM sine bending its own phase: brighter as it rises, toward a saw, then toward noise.' },
+    { id: 'fmnoise', latch: true, name: 'FM Noise', min: 0, max: 1, default: 0, group: FM_GROUP,
+      description: 'Turns the FM sine into noise around the same frequency, still following FM Ratio and the note: the hiss inside a snare or a hat.' },
+    { id: 'fm2', latch: true, name: 'FM 2', min: 0, max: 1, default: 0, group: FM_GROUP,
+      description: 'A second sine, fading over FM Decay with the first. What it does is the Algorithm\'s.' },
+    { id: 'fm2ratio', latch: true, name: 'FM 2 Ratio', min: 0.25, max: 8, default: 1, unit: 'x', curve: 'exp', group: FM_GROUP,
+      description: 'The second sine\'s frequency against the note, held by FM Snap as FM Ratio is.' },
+    { id: 'algorithm', latch: true, name: 'Algorithm', default: 0, options: [...DRUM_ALGORITHMS], rate: 'k', group: FM_GROUP,
+      description: 'How the two sines are wired. Series: the second bends the first, which bends the body. Parallel: both bend the body. Pair: the first bends the body, and the second is heard as a tone of its own, bent by the first as well, for two-tone blips.' },
     { id: 'drive', latch: true, name: 'Drive', min: 0, max: 1, default: 0, group: VOICE,
       description: 'Pushes the whole hit into a soft saturator: denser and grittier, with harmonics the body does not have.' },
     { id: 'level', name: 'Level', min: 0, max: 1, default: 0.7, group: VOICE },
     { id: 'voices', name: 'Voices', min: 1, open: true, uiMax: DRUM_VOICES_KNOB, default: 8, step: 1, rate: 'k', ui: 'number', group: VOICE,
       description: 'How many hits ring at once. A hit past that takes the oldest one\'s place.' },
   ],
-  panel: { rows: [[BODY], [CLICK], [COLOR], [NOISE_GROUP], [VOICE]] },
+  panel: { rows: [[BODY], [CLICK], [COLOR], [FM_GROUP], [NOISE_GROUP], [VOICE]] },
   figures: [
     {
       id: 'body',
@@ -278,42 +378,57 @@ export const DRUM = defineDevice({
     },
   ],
   presets: {
-    lowtom: { pitch: -18.66, material: 0.05, decay: 0.6, drop: 4, click: 0.15, noise: 0.02, noisetone: 1500, noiselength: 0.05 },
-    midtom: { pitch: -11.46, material: 0.05, decay: 0.4, drop: 1, click: 0.15, noise: 0.02, noisetone: 1500, noiselength: 0.05 },
-    hightom: { pitch: -5.81, material: 0.05, decay: 0.3, drop: 1, click: 0.15, noise: 0.02, noisetone: 2000, noiselength: 0.05 },
-    sweeplow: { pitch: -14.4, material: 0.85, edge: 0.2, ring: 0.3, decay: 0.6, drop: 4, click: 0.3, noise: 0.1, noisetone: 1000, noiselength: 0.05 },
-    sweepmid: { pitch: -10.8, material: 0.85, edge: 0.2, ring: 0.3, decay: 0.45, drop: 6, click: 0.3, noise: 0.1, noisetone: 1200, noiselength: 0.05 },
-    sweephigh: { pitch: -7.7, material: 0.85, edge: 0.2, ring: 0.3, decay: 0.4, drop: 7, click: 0.3, noise: 0.1, noisetone: 1500, noiselength: 0.05 },
-    ringlow: { pitch: -14.3, material: 0.87, edge: 0.2, ring: 0.7, decay: 1.4, drop: 0.5, click: 0.3, noise: 0.05, noisetone: 1000, noiselength: 0.05 },
-    ringmid: { pitch: -11.2, material: 0.87, edge: 0.2, ring: 0.7, decay: 1.2, drop: 0.5, click: 0.3, noise: 0.05, noisetone: 1200, noiselength: 0.05 },
-    ringhigh: { pitch: -7.9, material: 0.87, edge: 0.2, ring: 0.7, decay: 1, drop: 0.5, click: 0.3, noise: 0.05, noisetone: 1500, noiselength: 0.05 },
-    conga: { pitch: -7.94, material: 1, decay: 0.9, drop: 0.5, click: 0.3, noise: 0.1, noisetone: 800, noiselength: 0.08 },
-    bongo: { pitch: 2.73, material: 1, decay: 0.6, drop: 0.5, click: 0.3, noise: 0.15, noisetone: 1000, noiselength: 0.06 },
-    slapbongo: { pitch: 5.3, material: 0.78, edge: 0.42, ring: 0.7, decay: 0.15, drop: 0.5, click: 0.3, noise: 0.25, noisetone: 1500, noiselength: 0.04 },
-    lowbongo: { pitch: -0.24, material: 0.95, edge: 0.35, ring: 0.4, decay: 0.3, drop: 0.3, click: 0.4, noise: 0.2, noisetone: 1200, noiselength: 0.05 },
-    doum: { pitch: -10.34, material: 1, decay: 1.1, drop: 0.5, click: 0.2, noise: 0.03, noisetone: 1000, noiselength: 0.08 },
-    tek: { pitch: 10.4, material: 1, decay: 0.3, drop: 0.3, click: 0.6, noise: 0.6, noisetone: 700, noiselength: 0.15 },
-    timbale: { pitch: -5.72, material: 0.85, edge: 0.45, ring: 0.8, decay: 1, drop: 0.3, click: 0.6, noise: 0.3, noisetone: 2500, noiselength: 0.15 },
-    lowtimbale: { pitch: -9.12, material: 0.85, edge: 0.6, ring: 0.8, decay: 1.3, drop: 0.3, click: 0.6, noise: 0.3, noisetone: 1500, noiselength: 0.15 },
-    woodblock: { pitch: 28.31, material: 1, decay: 0.3, drop: 0, click: 0.5, noise: 0.3, noisetone: 3000, noiselength: 0.03 },
-    clave: { pitch: 38.53, material: 0, decay: 0.065, drop: 0, click: 0.1, noise: 0, noisetone: 6000, noiselength: 0.02 },
-    rim: { pitch: 10.47, material: 0.75, edge: 0.3, decay: 0.025, drop: 0, click: 1, noise: 0.7, noisetone: 2500, noiselength: 0.015 },
-    lowrim: { pitch: -2.75, material: 0.7, edge: 0.45, decay: 0.06, drop: 0, click: 0.6, noise: 0.25, noisetone: 3000, noiselength: 0.02 },
-    woodrim: { pitch: 12.38, material: 0.85, edge: 0.45, ring: 0.5, decay: 0.1, drop: 0, click: 0.7, noise: 0.3, noisetone: 3000, noiselength: 0.02 },
-    snare: { pitch: -7.26, material: 0.8, decay: 0.21, drop: 6, click: 0.3, noise: 0.45, noisetone: 7000, noiselength: 0.19 },
-    brightsnare: { pitch: -1.47, material: 0.82, decay: 0.2, drop: 4, click: 0.4, noise: 0.55, noisetone: 6000, noiselength: 0.1, noisetail: 0.8 },
-    tightsnare: { pitch: -2.17, material: 0.2, decay: 0.15, drop: 3, click: 0.3, noise: 0.8, noisetone: 3500, noiselength: 0.15 },
-    gritsnare: { pitch: -8.4, material: 1, edge: 0.2, ring: 0.3, decay: 0.18, drop: 1, click: 0.3, noise: 0.4, noisetone: 4000, noiselength: 0.1, noisetail: 0.3, drive: 0.4 },
-    hisssnare: { pitch: 3.6, material: 0.5, decay: 0.12, drop: 1, click: 0.2, noise: 0.9, noisetone: 7000, noiselength: 0.07, noisetail: 0.5 },
-    clap: { pitch: 0, material: 0, decay: 0.1, drop: 0, click: 0, noise: 1, noisetone: 1100, noiselength: 0.12, noisetail: 0.5, stutter: 0.77 },
-    bigclap: { pitch: 0, material: 0, decay: 0.1, drop: 0, click: 0, noise: 1, noisetone: 1300, noiselength: 0.1, noisetail: 0.45, stutter: 0.7 },
-    shortclap: { pitch: 0, material: 0, decay: 0.1, drop: 0, click: 0, noise: 1, noisetone: 1200, noiselength: 0.12, stutter: 0.45, drive: 0.3 },
-    zap: { pitch: 12, material: 0, decay: 0.25, drop: 24, click: 0.2, noise: 0, fm: 0.8, fmratio: 1.5, cutoff: 300, resonance: 0.8, filtersweep: 60, filterdecay: 0.08 },
-    knock: { pitch: 5, material: 0.6, decay: 0.15, drop: 2, click: 0.5, noise: 0.1, noisetone: 2000, noiselength: 0.03, cutoff: 800, resonance: 0.7, filtersweep: 36, filterdecay: 0.02 },
-    clang: { pitch: 7, material: 0.5, ring: 0.5, decay: 0.5, drop: 0, click: 0.3, noise: 0, fm: 0.6, fmratio: 2.71, filterdecay: 0.3 },
-    boom: { pitch: -18, material: 0.2, decay: 1, drop: 6, click: 0.2, noise: 0.05, noisetone: 500, noiselength: 0.05, cutoff: 120, resonance: 0.85, filtersweep: 48, filterdecay: 0.12 },
-    buzz: { pitch: -12, material: 0, decay: 0.4, drop: 4, click: 0.3, noise: 0.2, noisetone: 1500, noiselength: 0.1, fm: 0.4, fmratio: 0.5, cutoff: 2000, resonance: 0.5, filtersweep: 24, filterdecay: 0.1, drive: 0.8 },
-    crunch: { pitch: -5, material: 0.8, decay: 0.15, drop: 3, click: 0.4, noise: 0.8, noisetone: 2500, noiselength: 0.2, cutoff: 3000, resonance: 0.6, filtersweep: 30, filterdecay: 0.05, drive: 0.6 },
+    lowtom: { pitch: -18.66, material: 0.05, decay: 0.6, drop: 4, droptime: 0.072, click: 0.15, noise: 0.02, noisetone: 1500, noiselength: 0.05 },
+    midtom: { pitch: -11.46, material: 0.05, decay: 0.4, drop: 1, droptime: 0.048, click: 0.15, noise: 0.02, noisetone: 1500, noiselength: 0.05 },
+    hightom: { pitch: -5.81, material: 0.05, decay: 0.3, drop: 1, droptime: 0.036, click: 0.15, noise: 0.02, noisetone: 2000, noiselength: 0.05 },
+    sweeplow: { pitch: -14.4, material: 0.85, edge: 0.2, ring: 0.3, decay: 0.6, drop: 4, droptime: 0.072, click: 0.3, noise: 0.1, noisetone: 1000, noiselength: 0.05 },
+    sweepmid: { pitch: -10.8, material: 0.85, edge: 0.2, ring: 0.3, decay: 0.45, drop: 6, droptime: 0.054, click: 0.3, noise: 0.1, noisetone: 1200, noiselength: 0.05 },
+    sweephigh: { pitch: -7.7, material: 0.85, edge: 0.2, ring: 0.3, decay: 0.4, drop: 7, droptime: 0.048, click: 0.3, noise: 0.1, noisetone: 1500, noiselength: 0.05 },
+    ringlow: { pitch: -14.3, material: 0.87, edge: 0.2, ring: 0.7, decay: 1.4, drop: 0.5, droptime: 0.168, click: 0.3, noise: 0.05, noisetone: 1000, noiselength: 0.05 },
+    ringmid: { pitch: -11.2, material: 0.87, edge: 0.2, ring: 0.7, decay: 1.2, drop: 0.5, droptime: 0.144, click: 0.3, noise: 0.05, noisetone: 1200, noiselength: 0.05 },
+    ringhigh: { pitch: -7.9, material: 0.87, edge: 0.2, ring: 0.7, decay: 1, drop: 0.5, droptime: 0.12, click: 0.3, noise: 0.05, noisetone: 1500, noiselength: 0.05 },
+    conga: { pitch: -7.94, material: 1, decay: 0.9, drop: 0.5, droptime: 0.108, click: 0.3, noise: 0.1, noisetone: 800, noiselength: 0.08 },
+    bongo: { pitch: 2.73, material: 1, decay: 0.6, drop: 0.5, droptime: 0.072, click: 0.3, noise: 0.15, noisetone: 1000, noiselength: 0.06 },
+    slapbongo: { pitch: 5.3, material: 0.78, edge: 0.42, ring: 0.7, decay: 0.15, drop: 0.5, droptime: 0.018, click: 0.3, noise: 0.25, noisetone: 1500, noiselength: 0.04 },
+    lowbongo: { pitch: -0.24, material: 0.95, edge: 0.35, ring: 0.4, decay: 0.3, drop: 0.3, droptime: 0.036, click: 0.4, noise: 0.2, noisetone: 1200, noiselength: 0.05 },
+    doum: { pitch: -10.34, material: 1, decay: 1.1, drop: 0.5, droptime: 0.132, click: 0.2, noise: 0.03, noisetone: 1000, noiselength: 0.08 },
+    tek: { pitch: 10.4, material: 1, decay: 0.3, drop: 0.3, droptime: 0.036, click: 0.6, noise: 0.6, noisetone: 700, noiselength: 0.15 },
+    timbale: { pitch: -5.72, material: 0.85, edge: 0.45, ring: 0.8, decay: 1, drop: 0.3, droptime: 0.12, click: 0.6, noise: 0.3, noisetone: 2500, noiselength: 0.15 },
+    lowtimbale: { pitch: -9.12, material: 0.85, edge: 0.6, ring: 0.8, decay: 1.3, drop: 0.3, droptime: 0.156, click: 0.6, noise: 0.3, noisetone: 1500, noiselength: 0.15 },
+    woodblock: { pitch: 28.31, material: 1, decay: 0.3, drop: 0, droptime: 0.036, click: 0.5, noise: 0.3, noisetone: 3000, noiselength: 0.03 },
+    clave: { pitch: 38.53, material: 0, decay: 0.065, drop: 0, droptime: 0.0078, click: 0.1, noise: 0, noisetone: 6000, noiselength: 0.02 },
+    rim: { pitch: 10.47, material: 0.75, edge: 0.3, decay: 0.025, drop: 0, droptime: 0.003, click: 1, noise: 0.7, noisetone: 2500, noiselength: 0.015 },
+    lowrim: { pitch: -2.75, material: 0.7, edge: 0.45, decay: 0.06, drop: 0, droptime: 0.0072, click: 0.6, noise: 0.25, noisetone: 3000, noiselength: 0.02 },
+    woodrim: { pitch: 12.38, material: 0.85, edge: 0.45, ring: 0.5, decay: 0.1, drop: 0, droptime: 0.012, click: 0.7, noise: 0.3, noisetone: 3000, noiselength: 0.02 },
+    snare: { pitch: -7.26, material: 0.8, decay: 0.21, drop: 6, droptime: 0.0252, click: 0.3, noise: 0.45, noisetone: 7000, noiselength: 0.19 },
+    brightsnare: { pitch: -1.47, material: 0.82, decay: 0.2, drop: 4, droptime: 0.024, click: 0.4, noise: 0.55, noisetone: 6000, noiselength: 0.1, noisetail: 0.8 },
+    tightsnare: { pitch: -2.17, material: 0.2, decay: 0.15, drop: 3, droptime: 0.018, click: 0.3, noise: 0.8, noisetone: 3500, noiselength: 0.15 },
+    gritsnare: { pitch: -8.4, material: 1, edge: 0.2, ring: 0.3, decay: 0.18, drop: 1, droptime: 0.0216, click: 0.3, noise: 0.4, noisetone: 4000, noiselength: 0.1, noisetail: 0.3, drive: 0.4 },
+    hisssnare: { pitch: 3.6, material: 0.5, decay: 0.12, drop: 1, droptime: 0.0144, click: 0.2, noise: 0.9, noisetone: 7000, noiselength: 0.07, noisetail: 0.5 },
+    clap: { pitch: 0, material: 0, decay: 0.1, drop: 0, droptime: 0.012, click: 0, noise: 1, noisetone: 1100, noiselength: 0.12, noisetail: 0.5, stutter: 0.77 },
+    bigclap: { pitch: 0, material: 0, decay: 0.1, drop: 0, droptime: 0.012, click: 0, noise: 1, noisetone: 1300, noiselength: 0.1, noisetail: 0.45, stutter: 0.7 },
+    shortclap: { pitch: 0, material: 0, decay: 0.1, drop: 0, droptime: 0.012, click: 0, noise: 1, noisetone: 1200, noiselength: 0.12, stutter: 0.45, drive: 0.3 },
+    zap: { pitch: 12, material: 0, decay: 0.25, drop: 24, droptime: 0.03, click: 0.2, noise: 0, fm: 0.8, fmratio: 1.5, fmdecay: 0.08, fmsnap: 0, cutoff: 300, resonance: 0.8, filtersweep: 60, filterdecay: 0.08 },
+    knock: { pitch: 5, material: 0.6, decay: 0.15, drop: 2, droptime: 0.018, click: 0.5, noise: 0.1, noisetone: 2000, noiselength: 0.03, cutoff: 800, resonance: 0.7, filtersweep: 36, filterdecay: 0.02 },
+    clang: { pitch: 7, material: 0.5, ring: 0.5, decay: 0.5, drop: 0, droptime: 0.06, click: 0.3, noise: 0, fm: 0.6, fmratio: 2.71, fmdecay: 0.3, fmsnap: 0, filterdecay: 0.3 },
+    boom: { pitch: -18, material: 0.2, decay: 1, drop: 6, droptime: 0.12, click: 0.2, noise: 0.05, noisetone: 500, noiselength: 0.05, cutoff: 120, resonance: 0.85, filtersweep: 48, filterdecay: 0.12 },
+    buzz: { pitch: -12, material: 0, decay: 0.4, drop: 4, droptime: 0.048, click: 0.3, noise: 0.2, noisetone: 1500, noiselength: 0.1, fm: 0.4, fmratio: 0.5, fmdecay: 0.1, cutoff: 2000, resonance: 0.5, filtersweep: 24, filterdecay: 0.1, drive: 0.8 },
+    crunch: { pitch: -5, material: 0.8, decay: 0.15, drop: 3, droptime: 0.018, click: 0.4, noise: 0.8, noisetone: 2500, noiselength: 0.2, cutoff: 3000, resonance: 0.6, filtersweep: 30, filterdecay: 0.05, drive: 0.6 },
+    // FM: blips, zaps, bells, metal, and FM's own snare, hats, toms, kick, rim and cowbell.
+    blip: { pitch: 24, material: 0, decay: 0.09, drop: 12, droptime: 0.006, click: 0, noise: 0, fm: 0.25, fmratio: 2, fmdecay: 0.04, fm2: 0.35, fm2ratio: 2, algorithm: 2 },
+    pew: { pitch: 12, material: 0, decay: 0.3, drop: 36, droptime: 0.06, click: 0, noise: 0, fm: 0.5, fmratio: 1, fmdecay: 0.15, fmfeedback: 0.3 },
+    laser: { pitch: 0, material: 0, decay: 0.6, drop: 48, droptime: 0.15, click: 0, noise: 0.3, noisetone: 12000, noiselength: 0.01, fm: 0.4, fmratio: 0.5, fmdecay: 0.5, fmfeedback: 0.4 },
+    anvil: { pitch: 7, material: 0.5, decay: 0.7, ring: 0.8, drop: 0, droptime: 0.084, click: 0.15, noise: 0.6, noisetone: 10000, noiselength: 0.01, fm: 0.7, fmratio: 3.73, fmdecay: 0.25, fmsnap: 0, fm2: 0.3, fm2ratio: 1.41, algorithm: 1 },
+    bell: { pitch: 24, material: 0, decay: 2, drop: 0, droptime: 0.24, click: 0.05, noise: 0.6, noisetone: 10000, noiselength: 0.01, fm: 0.35, fmratio: 3.5, fmdecay: 1.2, fmsnap: 0 },
+    metal: { pitch: 12, material: 0.5, decay: 0.9, ring: 1, drop: 0, droptime: 0.108, click: 0.3, noise: 0.5, noisetone: 7000, noiselength: 0.02, fm: 0.6, fmratio: 1.41, fmdecay: 0.6, fmsnap: 0, fm2: 0.5, fm2ratio: 2.76 },
+    fmsnare: { pitch: 5, material: 0.8, decay: 0.15, drop: 7, droptime: 0.015, click: 0.1, noise: 0.55, noisetone: 5500, noiselength: 0.14, fm: 0.6, fmratio: 1, fmdecay: 0.12, fmnoise: 0.7 },
+    fmhat: { pitch: 30, material: 0, decay: 0.05, drop: 0, droptime: 0.006, click: 0.2, noise: 0.5, noisetone: 9000, noiselength: 0.04, fm: 0.7, fmratio: 4.7, fmdecay: 0.05, fmsnap: 0, fmfeedback: 0.7, fmnoise: 0.4 },
+    fmopenhat: { pitch: 30, material: 0, decay: 0.35, drop: 0, droptime: 0.042, click: 0.2, noise: 0.5, noisetone: 9000, noiselength: 0.3, fm: 0.7, fmratio: 4.7, fmdecay: 0.3, fmsnap: 0, fmfeedback: 0.7, fmnoise: 0.4 },
+    fmtom: { pitch: -5, material: 0, decay: 0.45, drop: 12, droptime: 0.04, click: 0.2, noise: 0.03, noisetone: 1500, noiselength: 0.05, fm: 0.25, fmratio: 1, fmdecay: 0.08 },
+    thump: { pitch: -19, material: 0, decay: 0.5, drop: 30, droptime: 0.025, click: 0.3, noise: 0.25, noisetone: 2000, noiselength: 0.01, fm: 0.35, fmratio: 1, fmdecay: 0.04, fmfeedback: 0.2 },
+    rimshot: { pitch: 15, material: 0.6, edge: 0.4, decay: 0.04, drop: 2, droptime: 0.003, click: 0.35, noise: 0.5, noisetone: 3500, noiselength: 0.02, fm: 0.6, fmratio: 3, fmdecay: 0.02, fmnoise: 0.3 },
+    cowbell: { pitch: 24.3, material: 0, decay: 0.25, drop: 0, droptime: 0.03, click: 0.2, noise: 0, cutoff: 2500, resonance: 0.3, fm: 0.15, fmratio: 2, fmdecay: 0.25, fmsnap: 0, fm2: 0.8, fm2ratio: 1.48, algorithm: 2 },
+    glitch: { pitch: 12, material: 0, decay: 0.06, drop: 48, droptime: 0.004, click: 0.2, noise: 0.3, noisetone: 8000, noiselength: 0.05, stutter: 1, fm: 1, fmratio: 7, fmdecay: 0.06, fmfeedback: 1, fmnoise: 0.3, fm2: 0.8, fm2ratio: 0.25 },
   },
 });
 
@@ -341,7 +456,8 @@ export class DrumNoise {
 export const DRUM_HIT_FIELDS = Object.freeze([
   'pitch', 'material', 'edge', 'decay', 'ring', 'drop', 'click', 'clickpitch', 'clickhp', 'clicklp',
   'noise', 'noisetone', 'noiselength', 'noisetail', 'stutter', 'fm', 'fmratio', 'cutoff', 'resonance',
-  'filtersweep', 'filterdecay', 'drive',
+  'filtersweep', 'filterdecay', 'drive', 'droptime', 'fmdecay', 'fmsnap', 'fmfeedback', 'fmnoise', 'fm2',
+  'fm2ratio', 'algorithm',
 ]);
 
 /** One hit ringing: the body, the noise, the click, the filter and the drive. Shared with the Kit. */
@@ -360,6 +476,9 @@ export class DrumVoice {
     this.burstAt = new Float64Array(DRUM_BURSTS);
     this.rng = new DrumNoise();
     this.filter = new Svf(sampleRate);
+    // FM Noise's own stream and bandpass, so the noise and the click are the same with it or without.
+    this.fmRng = new DrumNoise();
+    this.fmFilter = new Svf(sampleRate);
     this.note = -1;
     this.velocity = 1;
     this.age = 0;
@@ -385,6 +504,12 @@ export class DrumVoice {
     this.drive = 0;
     this.fm = 0;
     this.fmRatio = 1;
+    this.fm2 = 0;
+    this.fm2Ratio = 1;
+    this.feedback = 0;
+    this.fmNoise = 0;
+    this.algorithm = ALG_SERIES;
+    this.fmG = 0;
     this.cutoff = DRUM_CUTOFF_TOP;
     this.resonance = 0;
     this.sweep = 0;
@@ -414,7 +539,14 @@ export class DrumVoice {
     this.clp = 0;
     this.sweepEnv = 0;
     this.fmPhase = 0;
+    this.fmPhase2 = 0;
+    this.fmEnv = 0;
+    this.fb1 = 0;
+    this.fb2 = 0;
+    this.noiseInc = -1;
+    this.noiseGain = 0;
     this.filter.reset();
+    this.fmFilter.reset();
     this.ladder.reset();
   }
 
@@ -443,7 +575,7 @@ export class DrumVoice {
     const d = decay * sr;
     const tilt = 1 - Math.min(1, Math.max(0, h.ring));
     for (let k = 0; k < DRUM_MODES; k++) this.gains[k] = Math.exp((-LN1000 * Math.pow(this.ratios[k], tilt)) / d);
-    this.dropG = Math.exp(-1 / (DROP_SHARE * decay * sr));
+    this.dropG = Math.exp(-1 / (Math.max(MIN_SEC, h.droptime) * es * sr));
     this.pitch = h.pitch;
     this.drop = h.drop;
     this.clickLevel = h.click;
@@ -481,7 +613,17 @@ export class DrumVoice {
     this.slowG = Math.exp(-LN1000 / (TAIL_LENGTH * snap * sr));
     this.drive = Math.min(1, Math.max(0, h.drive));
     this.fm = DRUM_FM_DEPTH * Math.min(1, Math.max(0, h.fm));
-    this.fmRatio = h.fmratio;
+    const snapped = h.fmsnap >= 0.5;
+    this.fmRatio = snapped ? drumSnap(h.fmratio) : h.fmratio;
+    this.fm2 = Math.min(1, Math.max(0, h.fm2));
+    this.fm2Ratio = snapped ? drumSnap(h.fm2ratio) : h.fm2ratio;
+    this.feedback = DRUM_FB_DEPTH * Math.min(1, Math.max(0, h.fmfeedback));
+    this.fmNoise = Math.min(1, Math.max(0, h.fmnoise));
+    const alg = Math.round(h.algorithm);
+    this.algorithm = alg >= ALG_PAIR ? ALG_PAIR : (alg >= ALG_PARALLEL ? ALG_PARALLEL : ALG_SERIES);
+    this.fmG = Math.exp(-LN1000 / (Math.max(MIN_SEC, h.fmdecay) * sr));
+    this.fmEnv = 1;
+    this.fmRng.seed((seed ^ FM_NOISE_SEED) >>> 0);
     this.cutoff = h.cutoff;
     this.resonance = h.resonance;
     this.sweep = h.filtersweep;
@@ -531,23 +673,74 @@ export class DrumVoice {
       const semis = this.drop * this.dropEnv;
       this.dropEnv *= this.dropG;
       const f = (hz * (semis > 1e-6 ? Math.pow(2, semis / 12) : 1)) / sr;
-      // The second sine's bend on every mode's phase, fading with the sweep's envelope.
+      // The operators: what bends every mode's phase (`bend`), and the pair's own tone (`pair`).
       let bend = 0;
-      if (this.fm > 0) {
-        const index = this.fm * this.sweepEnv;
-        // Carson's rule: the sidebands reach the index plus one times the FM's frequency past
-        // the highest mode. Faded out as that nears the top of the band.
-        const reach = f * (this.topRatio + (index + 1) * this.fmRatio);
-        const fade = reach <= DRUM_FM_FULL ? 1 : (reach >= DRUM_FM_NONE ? 0 : (DRUM_FM_NONE - reach) / (DRUM_FM_NONE - DRUM_FM_FULL));
-        bend = index * fade * Math.sin(DRUM_TWO_PI * this.fmPhase);
-        this.fmPhase += f * this.fmRatio;
-        if (this.fmPhase >= 1) this.fmPhase -= Math.floor(this.fmPhase);
+      let pair = 0;
+      if (this.fm > 0 || this.fm2 > 0) {
+        const e = this.fmEnv;
+        const alg = this.algorithm;
+        const r1 = this.fmRatio;
+        const r2 = this.fm2Ratio;
+        // Operator 2's index, where it bends (series and parallel); in pair it is a tone's level.
+        const i2 = DRUM_FM_DEPTH * this.fm2 * e;
+        // How far operator 1's own sidebands reach, as a ratio to the note: operator 2's in series.
+        const top1 = alg === ALG_SERIES && this.fm2 > 0 ? r1 + (i2 + 1) * r2 : r1;
+        // With feedback on, the operators step by increments held to a float (see the loop below).
+        const inc1 = this.feedback > 0 ? Math.fround(f * r1) : f * r1;
+        const inc2 = this.feedback > 0 ? Math.fround(f * r2) : f * r2;
+        let o1 = 0;
+        let index = 0;
+        if (this.fm > 0) {
+          index = this.fm * e;
+          let arg = DRUM_TWO_PI * this.fmPhase;
+          if (this.feedback > 0) arg += this.feedback * 0.5 * (this.fb1 + this.fb2);
+          if (alg === ALG_SERIES && this.fm2 > 0) {
+            arg += i2 * fmFade(f * top1) * Math.sin(DRUM_TWO_PI * this.fmPhase2);
+          }
+          o1 = Math.sin(arg);
+          // The loop remembers operator 1 to a float's precision, and the operators step by
+          // increments held to a float while it is on. Turned up the loop is chaotic: a last-bit
+          // difference (a sine or a power rounded the other way by the desktop's library, the
+          // Drop's power above all, which would walk the phase a bit at a time) would grow into
+          // another sound within a few hundred samples. Rounded to a float, the two engines'
+          // numbers are the same nearly always, and the difference dies here instead of growing.
+          this.fb2 = this.fb1;
+          this.fb1 = Math.fround(o1);
+          if (this.fmNoise > 0) {
+            // Noise through a bandpass at operator 1's frequency, retuned when that moves.
+            const inc = f * r1;
+            if (inc !== this.noiseInc) {
+              this.noiseInc = inc;
+              this.fmFilter.setCutoff(inc * sr, NOISE_RES);
+              this.noiseGain = noiseGain(inc * sr, sr) * FM_NOISE_GAIN;
+            }
+            const nz = this.fmFilter.next(this.fmRng.white(), 2) * this.noiseGain;
+            o1 = (1 - this.fmNoise) * o1 + this.fmNoise * nz;
+          }
+          // Carson's rule: the sidebands reach the index plus one times the FM's frequency past
+          // the highest mode. Faded out as that nears the top of the band.
+          bend = index * fmFade(f * (this.topRatio + (index + 1) * top1)) * o1;
+          this.fmPhase += inc1;
+          if (this.fmPhase >= 1) this.fmPhase -= Math.floor(this.fmPhase);
+        }
+        if (this.fm2 > 0) {
+          if (alg === ALG_PARALLEL) {
+            bend += i2 * fmFade(f * (this.topRatio + (i2 + 1) * r2)) * Math.sin(DRUM_TWO_PI * this.fmPhase2);
+          } else if (alg === ALG_PAIR) {
+            // A tone of its own at FM 2 Ratio times the note, bent by operator 1 as the body is.
+            const pm = index > 0 ? index * fmFade(f * (r2 + (index + 1) * top1)) * o1 : 0;
+            pair = this.fm2 * e * blFade(f * r2) * Math.sin(DRUM_TWO_PI * this.fmPhase2 + pm);
+          }
+          this.fmPhase2 += inc2;
+          if (this.fmPhase2 >= 1) this.fmPhase2 -= Math.floor(this.fmPhase2);
+        }
+        this.fmEnv = e * this.fmG;
       }
       let body = 0;
       for (let k = 0; k < DRUM_MODES; k++) {
         if (levels[k] > 0) {
           const inc = f * ratios[k];
-          const bl = inc < BL_FULL ? 1 : (inc >= BL_NONE ? 0 : (BL_NONE - inc) / (BL_NONE - BL_FULL));
+          const bl = blFade(inc);
           if (bl > 0) body += levels[k] * env[k] * bl * Math.sin(DRUM_TWO_PI * phase[k] + bend);
           phase[k] += inc;
           if (phase[k] >= 1) phase[k] -= Math.floor(phase[k]);
@@ -602,7 +795,7 @@ export class DrumVoice {
       }
       this.t = t + 1;
 
-      let x = ((1 - mix) * norm * body + mix * noise + clickGain * click) * velocity;
+      let x = ((1 - mix) * norm * body + (1 - mix) * pair + mix * noise + clickGain * click) * velocity;
       if (this.filtered) {
         if (this.sweep !== 0) this.tune(this.cutoff * Math.pow(2, (this.sweep * this.sweepEnv) / 12));
         x = this.ladder.next(x) * (1 + DRUM_RES_MAKEUP * this.ladder.k);
@@ -622,7 +815,8 @@ export class DrumVoice {
     const ringing = this.filtered && Math.abs(ls[0]) + Math.abs(ls[1]) + Math.abs(ls[2]) + Math.abs(ls[3]) >= SILENT;
     const clicking = (this.sample !== null ? this.spos < this.sample.data.length : this.click >= SILENT)
       || Math.abs(this.hy1) + Math.abs(this.clp) >= SILENT;
-    if (this.tailOn && env[0] < SILENT && this.tail < SILENT && this.slowLevel * this.slow < SILENT && this.burst < SILENT && !clicking && !ringing) {
+    const pairing = this.algorithm === ALG_PAIR && this.fm2 * this.fmEnv >= SILENT;
+    if (this.tailOn && env[0] < SILENT && !pairing && this.tail < SILENT && this.slowLevel * this.slow < SILENT && this.burst < SILENT && !clicking && !ringing) {
       this.active = false;
     }
   }

@@ -5,7 +5,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { FILTER_MODES, Ladder, MultiFilter, SVF_MODES, Svf } from './src/dsp/filters.mjs';
+import { FILTER_MODES, FORMANT_NEUTRAL_HZ, Ladder, MultiFilter, SVF_MODES, Svf, VOWEL_GRID } from './src/dsp/filters.mjs';
 
 const SR = 48000;
 
@@ -184,27 +184,137 @@ test('an allpass cascade notches without changing what it passes overall', () =>
   assert.ok(Math.abs(away) < 2, 'and what is well away from it comes through');
 });
 
-test('the formant bank sits on the vowel resonances rather than on the cutoff', () => {
-  // The cutoff sweeps THROUGH the vowels here, so what the filter passes is not the number on
-  // the knob: at the bottom of the sweep the first resonance sits near 270 Hz whatever the
-  // cutoff says, and the gap above it is stopped.
-  const low = mode('formant', 25, 0.9);
-  assert.ok(gainDb(low, 270) > gainDb(low, 1200) + 6, 'the first resonance is passed and the gap is not');
+// --- the formant bank: a vowel on two axes ------------------------------------------------------
 
-  // And the sweep really does move through different vowels: the second resonance of the first
-  // one is an octave and a half away from the second resonance of the last.
-  const loudestNear = (f, from, to) => {
-    let best = -Infinity;
-    let at = from;
-    for (let hz = from; hz <= to; hz *= 1.06) {
-      const db = gainDb(f, hz);
-      if (db > best) { best = db; at = hz; }
+/** The formant mode at a point on the vowel plane. */
+const vowel = (morph, open, cutoff = FORMANT_NEUTRAL_HZ, resonance = 0.9, drive = 1) => () => {
+  const f = new MultiFilter(SR);
+  const m = FILTER_MODES.indexOf('formant');
+  f.drive = drive;
+  f.morph = morph;
+  f.open = open;
+  f.setCutoff(cutoff, resonance, m);
+  return (x) => f.next(x, m);
+};
+
+/** The loudest frequency within `span` either side of `near`, in steps of one percent. */
+function loudestNear(makeFilter, near, span = 1.2) {
+  let best = -Infinity;
+  let at = near;
+  for (let hz = near / span; hz <= near * span; hz *= 1.01) {
+    const db = gainDb(makeFilter, hz, { settle: 6000, measure: 4096 });
+    if (db > best) { best = db; at = hz; }
+  }
+  return at;
+}
+
+/** The corners and edges of the plane, as (morph, open), and the vowel the table puts there. */
+const PLANE = [[0, 0], [1, 0], [0, 0.5], [1, 0.5], [0, 1], [1, 1]];
+
+test('the formant bank puts each vowel of the plane on its table frequencies', () => {
+  for (const [morph, open] of PLANE) {
+    const row = VOWEL_GRID[open * 2];
+    const { name, hz } = row[morph];
+    for (const i of [0, 1, 2]) {
+      // Within a twelfth: ee's third peak has the fourth a ninth above it, and as loud.
+      const found = loudestNear(vowel(morph, open), hz[i], 1.08);
+      assert.ok(Math.abs(Math.log2(found / hz[i])) < 0.04,
+        `${name} peak ${i + 1}: ${hz[i]} Hz in the table, ${Math.round(found)} Hz measured`);
     }
-    return at;
-  };
-  const first = loudestNear(mode('formant', 25, 0.95), 700, 3200);
-  const last = loudestNear(mode('formant', 18000, 0.95), 700, 3200);
-  assert.ok(Math.abs(Math.log2(first / last)) > 0.7, `the vowels differ across the sweep: ${Math.round(first)} Hz against ${Math.round(last)} Hz`);
+  }
+});
+
+test('Morph is back to front and Open is closed to open, on the vowel chart', () => {
+  // The second peak is the front of the mouth: far higher for ee than for oo. The first is how
+  // open it is: far higher for ah than for oo.
+  const f2Back = loudestNear(vowel(0, 0), 900);
+  const f2Front = loudestNear(vowel(1, 0), 2070);
+  assert.ok(f2Front > f2Back * 2, `front raises the second peak: ${Math.round(f2Back)} to ${Math.round(f2Front)} Hz`);
+  const f1Closed = loudestNear(vowel(0, 0), 320);
+  const f1Open = loudestNear(vowel(0, 1), 700);
+  assert.ok(f1Open > f1Closed * 2, `open raises the first peak: ${Math.round(f1Closed)} to ${Math.round(f1Open)} Hz`);
+});
+
+test('Cutoff moves every formant peak by the same ratio and leaves the vowel alone', () => {
+  // A decade of Cutoff is a third of a decade of the peaks: eight times the neutral Cutoff is
+  // twice the peaks, an eighth is half.
+  for (const [cutoff, ratio] of [[FORMANT_NEUTRAL_HZ * 8, 2], [FORMANT_NEUTRAL_HZ / 8, 0.5]]) {
+    for (const [morph, open, table] of [[1, 0.5, VOWEL_GRID[1][1].hz], [0, 1, VOWEL_GRID[2][0].hz]]) {
+      for (const i of [0, 1]) {
+        const found = loudestNear(vowel(morph, open, cutoff), table[i] * ratio);
+        assert.ok(Math.abs(Math.log2(found / (table[i] * ratio))) < 0.04,
+          `at ${cutoff} Hz peak ${i + 1} should be at ${Math.round(table[i] * ratio)} Hz, measured ${Math.round(found)}`);
+      }
+    }
+  }
+});
+
+/** The level of a 110 Hz saw through the bank, in decibels against the saw. */
+function sawDb(makeFilter, { amp = 0.5, n = SR } = {}) {
+  const f = makeFilter();
+  let e = 0;
+  let c = 0;
+  for (let i = 0; i < n; i++) {
+    const y = f(amp * (2 * ((i * 110 / SR) % 1) - 1));
+    if (i > n / 4) { e += y * y; c++; }
+  }
+  return 20 * Math.log10(Math.sqrt(e / c) / (amp / Math.sqrt(3)));
+}
+
+test('the formant bank plays at one loudness across the vowel plane', () => {
+  for (const resonance of [0, 0.4, 0.6]) {
+    const levels = [];
+    for (const open of [0, 0.25, 0.5, 0.75, 1]) for (const morph of [0, 0.5, 1]) levels.push(sawDb(vowel(morph, open, FORMANT_NEUTRAL_HZ, resonance)));
+    const spread = Math.max(...levels) - Math.min(...levels);
+    assert.ok(spread < 5, `at resonance ${resonance} the plane spans ${spread.toFixed(1)} dB: ${levels.map((l) => l.toFixed(1)).join(' ')}`);
+    for (const l of levels) assert.ok(Math.abs(l) < 4, `about the saw's own level: ${l.toFixed(1)} dB`);
+  }
+});
+
+test('the top of Resonance narrows the formant peaks until they ring', () => {
+  // The three-peak bank stopped at a Q of 8.4; the top of the knob now reaches a few hertz.
+  const m = FILTER_MODES.indexOf('formant');
+  for (const [morph, open] of PLANE) {
+    const f = new MultiFilter(SR);
+    f.morph = morph;
+    f.open = open;
+    f.setCutoff(FORMANT_NEUTRAL_HZ, 1, m);
+    for (const band of f.formant) assert.ok(1 / band.k > 100, `a Q of ${(1 / band.k).toFixed(0)} at the top`);
+    f.setCutoff(FORMANT_NEUTRAL_HZ, 0, m);
+    for (const band of f.formant) assert.ok(1 / band.k < 5, `a Q of ${(1 / band.k).toFixed(1)} at the bottom`);
+  }
+  // And a ringing vowel is still a vowel at a sensible level, not a blown-up track.
+  const ringing = sawDb(vowel(1, 0.5, FORMANT_NEUTRAL_HZ, 1), { amp: 1 });
+  assert.ok(ringing > -24 && ringing < 12, `ringing at ${ringing.toFixed(1)} dB`);
+});
+
+test('Drive saturates the formant peaks, and stays bounded', () => {
+  // Up high Drive changes the sound, not just its level, and no setting runs away: a full-scale
+  // low saw, the hardest thing to put through it, peaks under twelve at every corner.
+  const clean = vowel(0, 1, FORMANT_NEUTRAL_HZ, 0.5, 1)();
+  const driven = vowel(0, 1, FORMANT_NEUTRAL_HZ, 0.5, 8)();
+  let e = 0;
+  let d = 0;
+  for (let i = 0; i < SR / 2; i++) {
+    const x = 0.5 * (2 * ((i * 110 / SR) % 1) - 1);
+    const a = clean(x) * 8;
+    const b = driven(x);
+    e += a * a;
+    d += (a - b) * (a - b);
+  }
+  assert.ok(10 * Math.log10(d / e) > -10, `eight times the drive is more than eight times the level: ${(10 * Math.log10(d / e)).toFixed(1)} dB of difference`);
+  for (const resonance of [0, 0.5, 1]) {
+    for (const [cutoff, morph, open] of [[20, 0, 0], [2000, 1, 0], [20000, 0, 1], [2000, 1, 1], [20000, 0.3, 0.7]]) {
+      const f = vowel(morph, open, cutoff, resonance, 8)();
+      let loudest = 0;
+      for (let i = 0; i < SR / 2; i++) {
+        const y = f(2 * ((i * 55 / SR) % 1) - 1);
+        assert.ok(Number.isFinite(y));
+        loudest = Math.max(loudest, Math.abs(y));
+      }
+      assert.ok(loudest < 12, `drive 8 at ${cutoff} Hz, resonance ${resonance}: ${loudest.toFixed(1)}`);
+    }
+  }
 });
 
 test('every mode is finite, bounded and silent on silence, at any setting', () => {

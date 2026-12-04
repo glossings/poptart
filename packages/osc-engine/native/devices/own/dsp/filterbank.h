@@ -31,6 +31,17 @@ constexpr double kFbSqrt1_2 = 0.7071067811865476;
 /** The time constant a band's weight follows a new setting with, in seconds. */
 constexpr double kWeightTime = 0.005;
 constexpr double kFbPhiInv = 0.6180339887498949;
+/** Snapshots of Shape a scroll keeps for every cell it crosses. */
+constexpr int kSnapshotsPerCell = 512;
+/** The time constant a band's output level follows its setting with in choke, in seconds. */
+constexpr double kChokeTime = 0.005;
+/** Even: how long a band's power is followed over, the most it lifts a band, how often it looks. */
+constexpr double kEvenTime = 0.4;
+constexpr double kEvenLiftDb = 24;
+constexpr int kEvenEvery = 16;
+constexpr double kEvenFloor = 1e-20;
+/** How long Even follows the bank's power over, with its gains and without, to keep the level. */
+constexpr double kEvenLevelTime = 2;
 
 /** The smooth curve through four points, at `t` (0..1) between the middle two. */
 inline double fbHermite(double a, double b, double c, double d, double t) {
@@ -158,13 +169,22 @@ inline double pitchHz(double pitch) { return 440 * std::pow(2.0, (pitch - 69) / 
 
 /** The moving picture: one level per cell for each side, every sample. */
 struct ShapeField {
-  enum { hist, uL, pL, xL, uR, pR, xR, lvL, lvR,
-    rkL, raL, rbL, rcL, rdL, rkR, raR, rbR, rcR, rdR, kArrays };
+  enum { uL, pL, xL, uR, pR, xR, lvL, lvR,
+    rkL, raL, rbL, rcL, rdL, rkR, raR, rbR, rcR, rdR, skL, svL, skR, svR, kArrays };
   Store<kArrays> cells;
+  // The scroll's past: a ring of snapshots (see filterbank.mjs).
+  Store<1> past;
+  int ring = 0;
+  int head = 0;
+  int written = 0;
+  double sum = 0;
+  int summed = 0;
   int n = 0;
   double phase = 0;
   int mode = 0;
+  double skew = 1;
   double adv = 0;
+  double whole = 1;
   bool reverse = false;
   double stereo = 0;
   double whereL = 0, whereR = 0;
@@ -179,25 +199,51 @@ struct ShapeField {
   double perSample = 0;
 
   double* A(int which) { return cells.a[which]; }
+  double* hist() { return past.a[0]; }
 
   void reset() {
     for (int i = 0; i < kArrays; ++i) cells.fill(i, 0);
+    past.fill(0, 0);
+    ring = 0;
+    head = 0;
+    written = 0;
+    sum = 0;
+    summed = 0;
     phase = 0;
     primed = false;
     filled = 0;
     line = 0;
   }
 
-  /** Room for n cells, and the n + 1 snapshots a scroll keeps. */
-  void ask(int count) { cells.ask(count + 1); }
+  /** Room for n cells, and the snapshots a scroll keeps across them. */
+  void ask(int count) {
+    cells.ask(count + 1);
+    past.ask(count * kSnapshotsPerCell + 2);
+  }
   /** How many cells there is room for. */
-  int room() const { return cells.cap > 0 ? cells.cap - 1 : 0; }
+  int room() const {
+    const int a = cells.cap > 0 ? cells.cap - 1 : 0;
+    const int b = past.cap > 2 ? (past.cap - 2) / kSnapshotsPerCell : 0;
+    return a < b ? a : b;
+  }
+  /** The work round, for both stores (see Store). */
+  void reserve(int count) { cells.reserve(count + 1); past.reserve(count * kSnapshotsPerCell + 2); }
+  bool wanted() {
+    const bool a = cells.wanted();
+    const bool b = past.wanted();
+    return a || b;
+  }
+  void build() { cells.build(); past.build(); }
+  void install() { cells.install(); past.install(); }
+  void release() { cells.release(); past.release(); }
 
   void setup(int count, double sampleRate, int m, double scroll, double where, double speed, double damping, double st) {
     n = count;
     mode = m;
+    skew = n > 1 ? std::log(0.5) / std::log(1 - 0.5 / n) : 1;
     perSample = 1 / sampleRate;
-    adv = std::fabs(scroll) / sampleRate;
+    adv = std::fabs(scroll) * kSnapshotsPerCell;
+    whole = sampleRate;
     reverse = scroll < 0;
     stereo = fbClamp01(st);
     whereL = fbClamp01(where);
@@ -211,22 +257,30 @@ struct ShapeField {
 
   void tick(double shape, double rate, double depth) {
     if (n <= 0) return;
-    double* h = A(hist);
     double* lL = A(lvL);
     double* lR = A(lvR);
+    const int need = n * kSnapshotsPerCell + 2;
     if (!primed) {
       double* a = A(uL); double* b = A(pL); double* c = A(uR); double* d = A(pR);
-      for (int k = 0; k <= n; ++k) { h[k] = shape; a[k] = shape; b[k] = shape; c[k] = shape; d[k] = shape; }
+      for (int k = 0; k <= n; ++k) { a[k] = shape; b[k] = shape; c[k] = shape; d[k] = shape; }
+      double* h = hist();
+      for (int j = 0; j < need; ++j) h[j] = shape;
+      ring = need;
+      head = 0;
+      written = need;
+      sum = 0;
+      summed = 0;
       primed = true;
       filled = n;
     }
+    if (need > ring) lengthen(need);
     if (n < filled) filled = n;
     if (n > filled) {
       // Bands just added carry on from the top of the bank as it was, rather than starting silent
-      // and waiting for Shape to scroll or ripple into them.
+      // and waiting for Shape to ripple into them. (A scroll's past is already there to read.)
       double* a = A(uL); double* b = A(pL); double* c = A(uR); double* d = A(pR);
       const int top = filled - 1;
-      for (int k = filled; k <= n; ++k) { h[k] = h[filled]; a[k] = a[top]; b[k] = b[top]; c[k] = c[top]; d[k] = d[top]; }
+      for (int k = filled; k <= n; ++k) { a[k] = a[top]; b[k] = b[top]; c[k] = c[top]; d[k] = d[top]; }
       filled = n;
     }
     if (mode == 1) {
@@ -247,14 +301,16 @@ struct ShapeField {
       }
       return;
     }
-    if (mode == 2) {
+    if (mode == 2 || mode == 3) {
       line += std::fmax(0.0, rate) * perSample;
       const double dp = fbClamp01(depth);
+      const bool step = mode == 3;
       for (int k = 0; k < n; ++k) {
-        double u = lineAt(k, 0, A(rkL), A(raL), A(rbL), A(rcL), A(rdL));
+        double u = step ? stepAt(k, 0, A(skL), A(svL)) : lineAt(k, 0, A(rkL), A(raL), A(rbL), A(rcL), A(rdL));
         lL[k] = fbClamp01(shape * (1 - dp + dp * u));
         if (stereo > 0) {
-          u += stereo * (lineAt(k, 1, A(rkR), A(raR), A(rbR), A(rcR), A(rdR)) - u);
+          const double own = step ? stepAt(k, 1, A(skR), A(svR)) : lineAt(k, 1, A(rkR), A(raR), A(rbR), A(rcR), A(rdR));
+          u += stereo * (own - u);
           lR[k] = fbClamp01(shape * (1 - dp + dp * u));
         } else {
           lR[k] = lL[k];
@@ -263,10 +319,16 @@ struct ShapeField {
       return;
     }
     phase += adv;
-    while (phase >= 1) {
-      phase -= 1;
-      for (int j = n; j > 0; --j) h[j] = h[j - 1];
-      h[0] = shape;
+    sum += shape;
+    summed += 1;
+    double* h = hist();
+    while (phase >= whole) {
+      phase -= whole;
+      head = head + 1 < ring ? head + 1 : 0;
+      h[head] = summed > 0 ? sum / summed : shape;
+      if (written < ring) written += 1;
+      sum = 0;
+      summed = 0;
     }
     const int last = n - 1;
     for (int k = 0; k < n; ++k) {
@@ -275,6 +337,31 @@ struct ShapeField {
       lL[k] = fbClamp01(ageValue(shape, fwd));
       lR[k] = fbClamp01(ageValue(shape, fwd + stereo * (back - fwd)));
     }
+  }
+
+  /** The ring made longer for a bank that has grown, turned round in place (see filterbank.mjs). */
+  void lengthen(int need) {
+    double* h = hist();
+    const int len = ring;
+    const int from = head + 1 < len ? head + 1 : 0;
+    auto flip = [h](int a, int b) {
+      for (int i = a, j = b - 1; i < j; ++i, --j) {
+        const double t = h[i];
+        h[i] = h[j];
+        h[j] = t;
+      }
+    };
+    flip(0, from);
+    flip(from, len);
+    flip(0, len);
+    head = len - 1;
+    ring = need;
+  }
+
+  double snapshot(int j) {
+    const int at = j < written ? j : written - 1;
+    const int i = head - at;
+    return hist()[i < 0 ? i + ring : i];
   }
 
   double lineAt(int k, int side, double* rk, double* ra, double* rb, double* rc, double* rd) {
@@ -292,16 +379,25 @@ struct ShapeField {
     return fbClamp01(fbHermite(ra[k], rb[k], rc[k], rd[k], at - jf));
   }
 
+  double stepAt(int k, int side, double* sk, double* sv) {
+    const double jf = std::floor(line + cellOffset(k, side));
+    if (sk[k] != jf + 1) {
+      sv[k] = std::pow(linePoint(cellSeed(k, side), static_cast<int64_t>(jf)), skew);
+      sk[k] = jf + 1;
+    }
+    return sv[k];
+  }
+
   double ageValue(double shape, double age) {
-    const double ph = phase;
-    const double* h = A(hist);
-    if (age <= ph) return ph > 0 ? shape + (h[0] - shape) * (age / ph) : shape;
-    const double x = age - ph;
+    const double ph = phase / whole;
+    const double a = age * kSnapshotsPerCell;
+    if (a <= ph) return ph > 0 ? shape + (snapshot(0) - shape) * (a / ph) : shape;
+    const double x = a - ph;
     const double jf = std::floor(x);
     const int j = static_cast<int>(jf);
     const double f = x - jf;
-    const double a = h[j];
-    return a + (h[j + 1] - a) * f;
+    const double v = snapshot(j);
+    return v + (snapshot(j + 1) - v) * f;
   }
 
   void stepSide(double* u, double* p, double* nx, double where, double drive) {
@@ -335,28 +431,45 @@ struct ShapeField {
   }
 
   bool playable() {
-    double s = phase + line;
-    const double* a = A(uL); const double* c = A(uR); const double* h = A(hist);
-    for (int k = 0; k < n; ++k) s += a[k] + c[k] + h[k];
+    double s = phase + line + sum + (written > 0 ? snapshot(0) : 0);
+    const double* a = A(uL); const double* c = A(uR);
+    for (int k = 0; k < n; ++k) s += a[k] + c[k];
     return isPlayable(s);
   }
 };
 
-/** The bands: a tuning and a level each, and a stereo band-pass apiece. */
+/** The bands: a tuning and a level each, and a stereo band-pass apiece (see filterbank.mjs). */
 struct BandBank {
-  enum { a1, a2, a3, b1, b2, b3, gL, gR, x, amp, on, ic1L, ic2L, ic1R, ic2R, note, vel, held, hz, w, wt, kArrays };
+  enum { a1, a2, a3, b1, b2, b3, gL, gR, x, amp, on, ic1L, ic2L, ic1R, ic2R, note, vel, held, hz, w, wt,
+    feed, oL, oR, rc, fL, fR, qL, qR, eL, eR, gnL, gnR, kArrays };
   Store<kArrays> bands;
   int count = 0;
-  // The filter: off on a bank that never sets it (the Filterbank's).
+  // The filter: off on a bank that never sets it (the Filterbank's), and with it choke and Even.
   bool weighting = false;
   bool choke = false;
   int weighted = 0;
   double wCoef = 0;
+  int outFrom = 0;
+  double oCoef = 0;
+  double even = 0;
+  double eCoef = 0;
+  double lCoef = 0;
+  int64_t clock = 0;
+  double sumEL = 0, sumER = 0, sumQL = 0, sumQR = 0;
+  bool evenOn = false;
+  int evened = 0;
+  double plainL = 0, plainR = 0, litL = 0, litR = 0;
 
   double* A(int which) { return bands.a[which]; }
 
   void reset() {
-    bands.fill(ic1L, 0); bands.fill(ic2L, 0); bands.fill(ic1R, 0); bands.fill(ic2R, 0);
+    const int zeroed[] = { ic1L, ic2L, ic1R, ic2R, fL, fR, qL, qR, eL, eR };
+    for (int k : zeroed) bands.fill(k, 0);
+    clock = 0;
+    sumEL = 0; sumER = 0; sumQL = 0; sumQR = 0;
+    evenOn = false;
+    outFrom = 0;
+    plainL = 0; plainR = 0; litL = 0; litR = 0;
   }
 
   void tune(int i, double freq, double k, double dln, double pan, double sampleRate) {
@@ -382,6 +495,7 @@ struct BandBank {
     const double angle = ((pan + 1) * kFbPi) / 4;
     A(gL)[i] = std::sqrt(kTwoOverPi * dln * k) * kFbSqrt2 * std::cos(angle);
     A(gR)[i] = std::sqrt(kTwoOverPi * dln * kR) * kFbSqrt2 * std::sin(angle);
+    A(rc)[i] = 1 - std::exp((-2 * kFbPi * freq * k) / sampleRate);
     A(on)[i] = 1;
   }
 
@@ -393,6 +507,7 @@ struct BandBank {
     weighting = true;
     choke = chokeIt;
     wCoef = 1 - std::exp(-1 / (kWeightTime * sampleRate));
+    oCoef = 1 - std::exp(-1 / (kChokeTime * sampleRate));
     const double* HZ = A(hz);
     double* W = A(w);
     double* WT = A(wt);
@@ -404,31 +519,146 @@ struct BandBank {
     weighted = count;
   }
 
+  /** How much Even evens out the bands, 0..1. */
+  void evenOut(double amount, double sampleRate) {
+    even = fbClamp01(amount);
+    eCoef = 1 - std::exp(-1 / (kEvenTime * sampleRate));
+    lCoef = 1 - std::exp(-1 / (kEvenLevelTime * sampleRate));
+  }
+
   void run(ShapeField& field, double xl, double xr, double* out) {
+    if (!weighting) {
+      runPlain(field, xl, xr, out);
+      return;
+    }
     const double* lvL = field.A(ShapeField::lvL);
     const double* lvR = field.A(ShapeField::lvR);
     double* A1 = A(a1); double* A2 = A(a2); double* A3 = A(a3);
     double* B1 = A(b1); double* B2 = A(b2); double* B3 = A(b3);
     double* GL = A(gL); double* GR = A(gR); double* X = A(x); double* AMP = A(amp); double* ON = A(on);
     double* I1L = A(ic1L); double* I2L = A(ic2L); double* I1R = A(ic1R); double* I2R = A(ic2R);
-    double* W = A(w); const double* WT = A(wt);
+    double* W = A(w); const double* WT = A(wt); const double* FEED = A(feed);
+    double* OL = A(oL); double* OR = A(oR); const double* RC = A(rc);
+    double* FL = A(fL); double* FR = A(fR); double* QL = A(qL); double* QR = A(qR);
+    double* EL = A(eL); double* ER = A(eR); double* GNL = A(gnL); double* GNR = A(gnR);
     const double wc = wCoef;
+    const double oc = oCoef;
+    const double ec = eCoef;
+    const int fresh = choke ? outFrom : 0;
+    const bool look = even > 0 && (clock % kEvenEvery == 0 || !evenOn);
+    const int evenedNow = evenOn ? evened : 0;
+    const double meanL = (sumEL + kEvenFloor) / (sumQL + kEvenFloor);
+    const double meanR = (sumER + kEvenFloor) / (sumQR + kEvenFloor);
+    const double lift = std::pow(10.0, kEvenLiftDb / 20);
+    double evenL = 0, evenR = 0;
+    double sEL = 0, sER = 0, sQL = 0, sQR = 0;
     double yl = 0;
     double yr = 0;
     for (int i = 0; i < count; ++i) {
-      double wi = 1;
-      if (weighting) {
-        wi = W[i] + (WT[i] - W[i]) * wc;
-        W[i] = wi;
-      }
+      const double wi = W[i] + (WT[i] - W[i]) * wc;
+      W[i] = wi;
       if (ON[i] == 0) continue;
-      double levL = field.levelAt(lvL, X[i]) * AMP[i];
-      double levR = field.levelAt(lvR, X[i]) * AMP[i];
-      if (!choke) {
-        levL *= wi;
-        levR *= wi;
+      const double levL = field.levelAt(lvL, X[i]) * AMP[i];
+      const double levR = field.levelAt(lvR, X[i]) * AMP[i];
+      const double fd = FEED[i];
+      double inL, inR;
+      double outGL = 1, outGR = 1;
+      if (choke) {
+        if (i >= fresh) {
+          OL[i] = levL * wi;
+          OR[i] = levR * wi;
+        } else {
+          OL[i] += (levL * wi - OL[i]) * oc;
+          OR[i] += (levR * wi - OR[i]) * oc;
+        }
+        inL = fd;
+        inR = fd;
+        outGL = OL[i];
+        outGR = OR[i];
+      } else {
+        inL = levL * fd * wi;
+        inR = levR * fd * wi;
       }
-      const double wo = choke ? wi : 1;
+      double c1 = A1[i];
+      double c2 = A2[i];
+      double c3 = A3[i];
+      double ic1 = I1L[i];
+      double ic2 = I2L[i];
+      double v3 = xl * inL - ic2;
+      double v1 = c1 * ic1 + c2 * v3;
+      double v2 = ic2 + c2 * ic1 + c3 * v3;
+      I1L[i] = 2 * v1 - ic1;
+      I2L[i] = 2 * v2 - ic2;
+      double bandL = v1 * GL[i];
+      c1 = B1[i];
+      c2 = B2[i];
+      c3 = B3[i];
+      ic1 = I1R[i];
+      ic2 = I2R[i];
+      v3 = xr * inR - ic2;
+      v1 = c1 * ic1 + c2 * v3;
+      v2 = ic2 + c2 * ic1 + c3 * v3;
+      I1R[i] = 2 * v1 - ic1;
+      I2R[i] = 2 * v2 - ic2;
+      double bandR = v1 * GR[i];
+      const double r = RC[i];
+      FL[i] += (inL * inL - FL[i]) * r;
+      FR[i] += (inR * inR - FR[i]) * r;
+      QL[i] += (FL[i] - QL[i]) * ec;
+      QR[i] += (FR[i] - QR[i]) * ec;
+      EL[i] += (bandL * bandL - EL[i]) * ec;
+      ER[i] += (bandR * bandR - ER[i]) * ec;
+      sEL += EL[i];
+      sER += ER[i];
+      sQL += QL[i];
+      sQR += QR[i];
+      if (even > 0) {
+        if (look || i >= evenedNow) {
+          GNL[i] = std::pow(std::fmin(lift, std::sqrt((meanL * (QL[i] + kEvenFloor)) / (EL[i] + kEvenFloor))), even);
+          GNR[i] = std::pow(std::fmin(lift, std::sqrt((meanR * (QR[i] + kEvenFloor)) / (ER[i] + kEvenFloor))), even);
+        }
+        evenL += bandL * GNL[i] * outGL;
+        evenR += bandR * GNR[i] * outGR;
+      }
+      yl += bandL * outGL;
+      yr += bandR * outGR;
+    }
+    const double lc = lCoef;
+    plainL += (yl * yl - plainL) * lc;
+    plainR += (yr * yr - plainR) * lc;
+    if (even > 0) {
+      if (!evenOn) {
+        litL = plainL;
+        litR = plainR;
+      }
+      litL += (evenL * evenL - litL) * lc;
+      litR += (evenR * evenR - litR) * lc;
+      yl = evenL * std::sqrt((plainL + kEvenFloor) / (litL + kEvenFloor));
+      yr = evenR * std::sqrt((plainR + kEvenFloor) / (litR + kEvenFloor));
+    }
+    outFrom = choke ? count : 0;
+    evenOn = even > 0;
+    evened = count;
+    sumEL = sEL; sumER = sER; sumQL = sQL; sumQR = sQR;
+    clock += 1;
+    out[0] = yl;
+    out[1] = yr;
+  }
+
+  /** One sample through a bank with no filter, choke or Even (the Filterbank's). */
+  void runPlain(ShapeField& field, double xl, double xr, double* out) {
+    const double* lvL = field.A(ShapeField::lvL);
+    const double* lvR = field.A(ShapeField::lvR);
+    double* A1 = A(a1); double* A2 = A(a2); double* A3 = A(a3);
+    double* B1 = A(b1); double* B2 = A(b2); double* B3 = A(b3);
+    double* GL = A(gL); double* GR = A(gR); double* X = A(x); double* AMP = A(amp); double* ON = A(on);
+    double* I1L = A(ic1L); double* I2L = A(ic2L); double* I1R = A(ic1R); double* I2R = A(ic2R);
+    double yl = 0;
+    double yr = 0;
+    for (int i = 0; i < count; ++i) {
+      if (ON[i] == 0) continue;
+      const double levL = field.levelAt(lvL, X[i]) * AMP[i];
+      const double levR = field.levelAt(lvR, X[i]) * AMP[i];
       double c1 = A1[i];
       double c2 = A2[i];
       double c3 = A3[i];
@@ -439,7 +669,7 @@ struct BandBank {
       double v2 = ic2 + c2 * ic1 + c3 * v3;
       I1L[i] = 2 * v1 - ic1;
       I2L[i] = 2 * v2 - ic2;
-      yl += v1 * GL[i] * wo;
+      yl += v1 * GL[i];
       c1 = B1[i];
       c2 = B2[i];
       c3 = B3[i];
@@ -450,7 +680,7 @@ struct BandBank {
       v2 = ic2 + c2 * ic1 + c3 * v3;
       I1R[i] = 2 * v1 - ic1;
       I2R[i] = 2 * v2 - ic2;
-      yr += v1 * GR[i] * wo;
+      yr += v1 * GR[i];
     }
     out[0] = yl;
     out[1] = yr;
@@ -472,8 +702,15 @@ struct BandBank {
     for (int i = 0; i < count; ++i) {
       if (ON[i] == 0) continue;
       out[1 + k] = static_cast<float>(A(hz)[i]);
-      const double wi = weighting ? A(w)[i] : 1;
-      out[1 + n + k] = static_cast<float>(((field.levelAt(lvL, A(x)[i]) + field.levelAt(lvR, A(x)[i])) / 2) * A(amp)[i] * wi);
+      double level;
+      if (!weighting) {
+        level = ((field.levelAt(lvL, A(x)[i]) + field.levelAt(lvR, A(x)[i])) / 2) * A(amp)[i];
+      } else if (choke) {
+        level = ((A(oL)[i] + A(oR)[i]) / 2) * A(feed)[i];
+      } else {
+        level = ((field.levelAt(lvL, A(x)[i]) + field.levelAt(lvR, A(x)[i])) / 2) * A(amp)[i] * A(feed)[i] * A(w)[i];
+      }
+      out[1 + n + k] = static_cast<float>(level);
       k += 1;
     }
     return 1 + 2 * n;
@@ -484,7 +721,8 @@ struct BandBank {
   bool playable() {
     double s = 0;
     const double* a = A(ic1L); const double* b = A(ic2L); const double* c = A(ic1R); const double* d = A(ic2R);
-    for (int i = 0; i < count; ++i) s += a[i] + b[i] + c[i] + d[i];
+    const double* e = A(eL); const double* f = A(eR);
+    for (int i = 0; i < count; ++i) s += a[i] + b[i] + c[i] + d[i] + e[i] + f[i];
     return isPlayable(s);
   }
 };

@@ -14,7 +14,7 @@
 // How it runs, per sample:
 //   - the input goes into a ring, and a mono copy averaged four samples at a time into a smaller
 //     one, which the pitch tracker reads every HOP samples (YIN: the input against delayed copies
-//     of itself, normalized, first dip under the threshold)
+//     of itself, normalized, first dip under the threshold: dsp/yin.mjs, which GrainEcho shares)
 //   - analysis marks step through the input one period apart; each grain is cut at the mark
 //     nearest to where its output lands minus the delay, so neighboring grains are always whole
 //     periods apart in the input and add up in phase
@@ -30,6 +30,7 @@
 
 import { defineDevice } from '../descriptor.mjs';
 import { at } from '../dsp/control.mjs';
+import { yinLag } from '../dsp/yin.mjs';
 
 /** How late the output is, in seconds, and so what the scheduler plays notes early by. */
 export const VOCALSHIFT_LATENCY_SEC = 0.05;
@@ -72,10 +73,6 @@ export const VOCALSHIFT = defineDevice({
 const DECIMATE = 4;
 /** How often the pitch is measured, in samples. */
 const HOP = 256;
-/** A normalized dip under this is a pitch. */
-const YIN_THRESHOLD = 0.15;
-/** With no dip under the threshold, the best one still counts as pitched under this. */
-const YIN_VOICED = 0.35;
 /** The highest pitch tracked, in hertz. */
 const MAX_PITCH_HZ = 1000;
 
@@ -98,6 +95,7 @@ export class VocalShiftProcessor {
     this.ds = new Float64Array(size / DECIMATE);
     this.lags = Math.floor(this.maxPeriod / DECIMATE);
     this.cm = new Float64Array(this.lags + 1);
+    this.win = new Float64Array(2 * this.lags);
     this.reset();
   }
 
@@ -160,58 +158,11 @@ export class VocalShiftProcessor {
 
   /** The pitch period of the latest input, in samples, or the unpitched grain where there is none. */
   detect() {
-    const L = this.lags;
-    const W = L;
-    const base = this.m - 2 * L;
-    const ds = this.ds;
-    const dm = this.dsMask;
-    let energy = 0;
-    for (let j = 0; j < 2 * L; j++) {
-      const v = ds[(base + j) & dm];
-      energy += v * v;
-    }
-    if (energy < 1e-8 * 2 * L) {
+    const lo = Math.max(2, Math.floor(this.minPeriod / DECIMATE));
+    const exact = yinLag(this.ds, this.dsMask, this.m, this.lags, lo, this.cm, this.win);
+    if (exact < 0) {
       this.period = this.unvoiced;
       return;
-    }
-    const cm = this.cm;
-    cm[0] = 1;
-    let running = 0;
-    for (let tau = 1; tau <= L; tau++) {
-      let d = 0;
-      for (let j = 0; j < W; j++) {
-        const diff = ds[(base + j) & dm] - ds[(base + j + tau) & dm];
-        d += diff * diff;
-      }
-      running += d;
-      cm[tau] = running > 0 ? (d * tau) / running : 1;
-    }
-    const lo = Math.max(2, Math.floor(this.minPeriod / DECIMATE));
-    let tau = -1;
-    for (let t = lo; t <= L; t++) {
-      if (cm[t] < YIN_THRESHOLD) {
-        while (t + 1 <= L && cm[t + 1] < cm[t]) t += 1;
-        tau = t;
-        break;
-      }
-    }
-    if (tau < 0) {
-      let best = lo;
-      for (let t = lo + 1; t <= L; t++) if (cm[t] < cm[best]) best = t;
-      if (!(cm[best] < YIN_VOICED)) {
-        this.period = this.unvoiced;
-        return;
-      }
-      tau = best;
-    }
-    // Between lags: the bottom of the parabola through the dip and its neighbors.
-    let exact = tau;
-    if (tau > 1 && tau < L) {
-      const a = cm[tau - 1];
-      const b = cm[tau];
-      const c = cm[tau + 1];
-      const den = a - 2 * b + c;
-      if (den > 0) exact = tau + Math.max(-1, Math.min(1, (0.5 * (a - c)) / den));
     }
     this.period = Math.max(this.minPeriod, Math.min(this.maxPeriod, exact * DECIMATE));
   }

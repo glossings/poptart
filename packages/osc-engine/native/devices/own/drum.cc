@@ -145,6 +145,14 @@ struct Device : Base {
     h.filtersweep = ctl(ids::filtersweep, j);
     h.filterdecay = ctl(ids::filterdecay, j);
     h.drive = ctl(ids::drive, j);
+    h.droptime = ctl(ids::droptime, j);
+    h.fmdecay = ctl(ids::fmdecay, j);
+    h.fmsnap = ctl(ids::fmsnap, j);
+    h.fmfeedback = ctl(ids::fmfeedback, j);
+    h.fmnoise = ctl(ids::fmnoise, j);
+    h.fm2 = ctl(ids::fm2, j);
+    h.fm2ratio = ctl(ids::fm2ratio, j);
+    h.algorithm = ctl(ids::algorithm, j);
     voice->noteOn(note, velocity, seed, h, clickFile(j));
   }
 

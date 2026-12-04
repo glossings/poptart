@@ -12,7 +12,9 @@ import assert from 'node:assert/strict';
 import { defaultValues } from './src/descriptor.mjs';
 import {
   BAR_RATIOS, DRUM, DRUM_BURSTS, DRUM_GAP_SEC, DRUM_MODES, DrumSynth, MEMBRANE_RATIOS, TAIL_LENGTH, drive, drumModes, DRUM_CUTOFF_TOP,
+  DROP_SHARE, DRUM_FM_SNAPS, drumSnap,
 } from './src/devices/drum.mjs';
+import { migrateState } from './src/descriptor.mjs';
 
 const SR = 48000;
 const BLOCK = 128;
@@ -308,7 +310,7 @@ test('the snare\'s body is two lower tones, the second about twice the first', (
 
 test('every preset sets only real controls and plays something finite and not too loud', () => {
   const names = Object.keys(DRUM.presets);
-  assert.equal(names.length, 36);
+  assert.equal(names.length, 50);
   for (const must of ['lowtom', 'conga', 'bongo', 'timbale', 'woodblock', 'clave', 'rim', 'snare', 'clap', 'doum', 'tek']) {
     assert.ok(names.includes(must), `ships ${must}`);
   }
@@ -382,13 +384,13 @@ test('Drive is nothing at zero, moves the sound smoothly as it turns, and satura
 
 test('FM puts sidebands around each mode at FM Ratio apart, brightest at the strike', () => {
   const c4 = 440 * Math.pow(2, -9 / 12);
-  const hit = (fm) => render({ ...BARE, material: 0, decay: 2, fm, fmratio: 2, filterdecay: 0.3 }, { frames: SR }).L;
+  const hit = (fm) => render({ ...BARE, material: 0, decay: 2, fm, fmratio: 2, fmdecay: 0.3 }, { frames: SR }).L;
   const plain = hit(0);
   const bent = hit(0.5);
   const side = (x, from) => levelAt(x, c4 * 3, from, 4096) / levelAt(x, c4, from, 4096);
   assert.ok(side(plain, 0) < 0.01, 'no sideband without FM');
   assert.ok(side(bent, 0) > 0.1, `a sideband at the note plus twice the note (${side(bent, 0)})`);
-  assert.ok(side(bent, SR / 2) < side(bent, 0) / 10, 'fading with the sweep envelope');
+  assert.ok(side(bent, SR / 2) < side(bent, 0) / 10, 'fading over FM Decay');
 });
 
 test('the lowpass is not there at its top, darkens below it, and Filter Sweep opens it at the strike', () => {
@@ -411,7 +413,7 @@ test('Resonance rings at the cutoff', () => {
 });
 
 test('FM fades as its sidebands near the top of the band, so a high note does not fold them back', () => {
-  const hit = (note, fm) => render({ ...BARE, material: 0, decay: 1, fm, fmratio: 3, filterdecay: 4 }, { hits: [{ at: 0, note, velocity: 1 }], frames: SR / 4 }).L;
+  const hit = (note, fm) => render({ ...BARE, material: 0, decay: 1, fm, fmratio: 3, fmdecay: 4 }, { hits: [{ at: 0, note, velocity: 1 }], frames: SR / 4 }).L;
   // At note 108 (4.2 kHz) a deep FM's sidebands would reach far past the top: it is faded right out.
   const plain = hit(108, 0);
   const bent = hit(108, 1);
@@ -501,4 +503,153 @@ test('Click Pitch is only on the panel with a click sample', async () => {
   assert.ok(!ids({}).includes('clickpitch'));
   assert.ok(ids({ clicksample: 1 }).includes('clickpitch'));
   assert.ok(ids({}).includes('clickhp') && ids({}).includes('clicklp'));
+});
+
+// ---- the FM group -------------------------------------------------------------------------------
+
+const C3 = 440 * Math.pow(2, (48 - 69) / 12);
+/** One sine body at c3, nothing else on it, struck once and played for half a second. */
+const SINE = { ...BARE, material: 0, decay: 2, fmdecay: 4 };
+const hitAt48 = (params, frames = SR / 2) => render({ ...SINE, ...params }, { hits: [{ at: 0, note: 48, velocity: 1 }], frames }).L;
+const sameRender = (a, b) => a.every((v, i) => v === b[i]);
+const diffRender = (a, b) => a.reduce((m, v, i) => Math.max(m, Math.abs(v - b[i])), 0);
+
+test('FM Snap holds a ratio to the nearest of a quarter, a half and one to eight, on the knob\'s scale', () => {
+  assert.deepEqual([...DRUM_FM_SNAPS], [0.25, 0.5, 1, 2, 3, 4, 5, 6, 7, 8]);
+  const cases = [[0.25, 0.25], [0.35, 0.25], [0.36, 0.5], [0.7, 0.5], [0.71, 1], [1.41, 1], [1.42, 2], [1.5, 2], [2.3, 2], [2.5, 3], [3.5, 4], [7.48, 7], [7.49, 8], [8, 8]];
+  for (const [ratio, want] of cases) assert.equal(drumSnap(ratio), want, `${ratio}`);
+  for (const r of DRUM_FM_SNAPS) assert.equal(drumSnap(r), r, `${r} stays`);
+  // Snapped, 2.3 plays as 2 does; off, it plays as itself.
+  assert.ok(sameRender(hitAt48({ fm: 0.5, fmratio: 2.3, fmsnap: 1 }), hitAt48({ fm: 0.5, fmratio: 2, fmsnap: 1 })), 'snapped to 2');
+  assert.ok(!sameRender(hitAt48({ fm: 0.5, fmratio: 2.3, fmsnap: 0 }), hitAt48({ fm: 0.5, fmratio: 2, fmsnap: 0 })), 'off, the ratio as set');
+  assert.ok(sameRender(hitAt48({ fm: 0.5, fm2: 0.5, fm2ratio: 3.3, fmsnap: 1 }), hitAt48({ fm: 0.5, fm2: 0.5, fm2ratio: 3, fmsnap: 1 })), 'FM 2 Ratio snapped too');
+  assert.equal(DRUM.params.find((p) => p.id === 'fmsnap').default, 1, 'on unless turned off');
+});
+
+test('FM fades over FM Decay, and Filter Decay is the filter\'s alone', () => {
+  const side = (x, from) => levelAt(x, C3 * 3, from, 4096) / levelAt(x, C3, from, 4096);
+  const short = hitAt48({ fm: 0.5, fmratio: 2, fmdecay: 0.05 }, SR);
+  const long = hitAt48({ fm: 0.5, fmratio: 2, fmdecay: 2 }, SR);
+  assert.ok(side(long, SR / 2) > 10 * side(short, SR / 2), 'a long FM Decay keeps the sidebands');
+  assert.ok(sameRender(hitAt48({ fm: 0.5, fmratio: 2, filterdecay: 0.01 }), hitAt48({ fm: 0.5, fmratio: 2, filterdecay: 3 })), 'Filter Decay does not touch the FM');
+});
+
+test('Algorithm: series bends operator 1 by operator 2, parallel bends the body by both, pair adds a tone of its own', () => {
+  const plain = hitAt48({});
+  // Series: operator 2 only reaches the body through operator 1.
+  assert.ok(sameRender(hitAt48({ fm2: 0.6, fm2ratio: 3, algorithm: 0 }), plain), 'series with FM at zero is the body alone');
+  assert.ok(!sameRender(hitAt48({ fm: 0.3, fmratio: 1, fm2: 0.6, fm2ratio: 3, algorithm: 0 }), hitAt48({ fm: 0.3, fmratio: 1, algorithm: 0 })), 'and bends operator 1');
+  // Parallel: operator 2 bends the body directly, its sidebands FM 2 Ratio apart.
+  const par = hitAt48({ fm2: 0.4, fm2ratio: 3, algorithm: 1 });
+  assert.ok(levelAt(par, C3 * 4, 0, 4096) > 20 * levelAt(plain, C3 * 4, 0, 4096), 'a sideband at the note plus three times the note');
+  // Pair: operator 2 is a tone of its own at FM 2 Ratio times the note, as loud as FM 2 says.
+  const pair = hitAt48({ fm2: 0.8, fm2ratio: 3, algorithm: 2 }, SR / 4);
+  const tone = levelAt(pair, C3 * 3, 0, 4096);
+  assert.ok(tone > 0.2 * levelAt(pair, C3, 0, 4096), `a second tone at three times the note (${tone})`);
+  assert.ok(levelAt(plain, C3 * 3, 0, 4096) < tone / 50, 'that the body does not have');
+  const quieter = levelAt(hitAt48({ fm2: 0.4, fm2ratio: 3, algorithm: 2 }, SR / 4), C3 * 3, 0, 4096);
+  assert.ok(Math.abs(quieter / tone - 0.5) < 0.05, `FM 2 sets its level (${quieter / tone})`);
+  // Operator 1 bends the pair's tone as well as the body.
+  const bent = hitAt48({ fm: 0.3, fmratio: 1, fm2: 0.8, fm2ratio: 3, algorithm: 2 }, SR / 4);
+  assert.ok(levelAt(bent, C3 * 5, 0, 4096) > 10 * levelAt(pair, C3 * 5, 0, 4096), 'sidebands around the tone');
+  // A pair whose tone outlasts the body keeps its voice until the tone is gone.
+  const { L, synth } = render({ ...SINE, decay: 0.05, fm2: 0.8, fm2ratio: 2, algorithm: 2, fmdecay: 0.5 }, { hits: [{ at: 0, note: 48, velocity: 1 }], frames: SR * 2 });
+  assert.ok(peak(L, SR / 5, SR / 5 + 2048) > 1e-3, 'the tone rings on past the body');
+  assert.equal(synth.activeVoices, 0, 'and still ends');
+});
+
+test('FM Feedback turns operator 1 toward a saw and then noise, and never runs away', () => {
+  const at = (fb) => hitAt48({ fm: 0.4, fmratio: 1, fmfeedback: fb }, SR / 4);
+  const plain = at(0);
+  // Feedback puts operator 1's harmonics into the body's sidebands: more of the upper ones.
+  const upper = (x) => levelAt(x, C3 * 5, 0, 4096) + levelAt(x, C3 * 6, 0, 4096);
+  assert.ok(upper(at(0.3)) > 2 * upper(plain), 'brighter as it rises');
+  // Turned all the way up, it is noise: energy between the harmonics.
+  const between = (x) => levelAt(x, C3 * 2.5, 0, 4096) + levelAt(x, C3 * 3.5, 0, 4096);
+  assert.ok(between(at(1)) > 10 * between(plain), 'noise between the harmonics at the top');
+  for (const fb of [0, 0.25, 0.5, 0.75, 1]) {
+    const x = hitAt48({ fm: 1, fmratio: 8, fmfeedback: fb, fmdecay: 4 }, SR);
+    assert.ok(x.every(Number.isFinite) && peak(x) < 1.5, `feedback ${fb} stays finite and bounded (${peak(x)})`);
+  }
+});
+
+test('FM Noise is operator 1 turned to noise around its own frequency, following FM Ratio, the note and the Drop', () => {
+  // The noise's bandpass sits on operator 1's frequency, and moves with the Drop as it falls.
+  for (const [ratio, note] of [[3, 48], [6, 48], [3, 60]]) {
+    const { synth } = render({ ...SINE, fm: 0.3, fmratio: ratio, fmnoise: 1, drop: 12, droptime: 0.05 }, { hits: [{ at: 0, note, velocity: 1 }], frames: BLOCK * 2 });
+    const v = synth.voices.find((one) => one.active);
+    const home = (440 * Math.pow(2, (note - 69) / 12) * ratio) / SR;
+    const st = 12 * Math.log2(v.noiseInc / home);
+    const left = 12 * Math.exp(-(BLOCK * 2 - 1) / (0.05 * SR));
+    assert.ok(Math.abs(st - left) < 0.01, `ratio ${ratio} on ${note}: the band at ${st.toFixed(3)} st above home, the Drop at ${left.toFixed(3)}`);
+  }
+  const band = (noise) => hitAt48({ fm: 0.3, fmratio: 3, fmnoise: noise }, SR / 4);
+  assert.ok(!sameRender(band(1), band(0)), 'noise, not the sine');
+  assert.ok(sameRender(band(1), band(1)), 'the same noise every run');
+  // Noise between the harmonics the sine leaves clean.
+  const between = (x) => levelAt(x, C3 * 2.5, 0, 4096) + levelAt(x, C3 * 3.5, 0, 4096);
+  assert.ok(between(band(1)) > 10 * between(band(0)), 'energy between the harmonics');
+  // The noise and the click do not move when FM Noise is turned up: it has a stream of its own.
+  const noisy = (fmnoise) => render({ noise: 0.5, click: 0.5, fm: 0, fmnoise }, { frames: SR / 8 }).L;
+  assert.ok(sameRender(noisy(1), noisy(0)), 'with FM at zero, FM Noise changes nothing');
+});
+
+test('Drop Time is how quickly the Drop falls back, as far as 48 semitones', () => {
+  assert.equal(DRUM.params.find((p) => p.id === 'drop').max, 48);
+  const pitchAt = (droptime, from) => frequency(hitAt48({ drop: 24, droptime }, SR / 2), from, from + 960);
+  const slow = pitchAt(0.2, 2400);
+  const quick = pitchAt(0.005, 2400);
+  assert.ok(slow > 1.5 * C3, `a slow fall is still high at 50 ms (${slow})`);
+  assert.ok(Math.abs(quick / C3 - 1) < 0.01, `a quick one is home (${quick})`);
+  // Its time constant: two thirds of the way down after Drop Time.
+  const tau = 0.1;
+  const semis = 12 * Math.log2(pitchAt(tau, Math.round(tau * SR) - 480) / C3);
+  assert.ok(Math.abs(semis - 24 / Math.E) < 1, `a third of the Drop left after Drop Time (${semis.toFixed(2)} st)`);
+  // Character stretches it with Decay.
+  const synth = new DrumSynth(SR);
+  synth.setCharacter(7, 0, 1, 0);
+  synth.setParams({ ...defaultValues(DRUM), droptime: 0.1, decay: 0.4 });
+  synth.queueNoteOn(48, 1, 0);
+  synth.process(new Float32Array(BLOCK), new Float32Array(BLOCK), BLOCK);
+  const v = synth.voices.find((one) => one.active);
+  const stretch = v.gains[0] && Math.log(v.dropG) / Math.log(Math.exp(-1 / (0.1 * SR)));
+  assert.ok(Math.abs(1 / stretch - v.cv.envScale[0]) < 1e-9, 'Drop Time is stretched as Decay is');
+});
+
+test('a state saved before the FM group plays as it did: Drop Time from Decay, FM Decay from Filter Decay, FM Snap off for a ratio between', () => {
+  const v1 = { device: 'Drum', version: 1, params: { decay: 0.5, drop: 6, fm: 0.4, fmratio: 2.71, filterdecay: 0.07 } };
+  const got = migrateState(DRUM, v1);
+  assert.equal(got.version, 2);
+  assert.ok(Math.abs(got.params.droptime - DROP_SHARE * 0.5) < 1e-12);
+  assert.equal(got.params.fmdecay, 0.07);
+  assert.equal(got.params.fmsnap, 0);
+  assert.equal(migrateState(DRUM, { device: 'Drum', version: 1, params: { fmratio: 3 } }).params.fmsnap, 1);
+  const bare = migrateState(DRUM, { device: 'Drum', version: 1, params: {} }).params;
+  assert.ok(Math.abs(bare.droptime - DROP_SHARE * 0.4) < 1e-12 && bare.fmdecay === 0.2, 'the old defaults');
+  const now = { device: 'Drum', version: 2, params: { droptime: 0.3 } };
+  assert.equal(migrateState(DRUM, now), now, 'a current state is left alone');
+});
+
+test('every preset from before the FM group keeps its sound: Drop Time at its share of Decay, FM over Filter Decay', () => {
+  const fmGroup = new Set(['blip', 'pew', 'laser', 'anvil', 'bell', 'metal', 'fmsnare', 'fmhat', 'fmopenhat', 'fmtom', 'thump', 'rimshot', 'cowbell', 'glitch']);
+  for (const [name, p] of Object.entries(DRUM.presets)) {
+    if (fmGroup.has(name)) continue;
+    assert.ok(Math.abs(p.droptime - DROP_SHARE * (p.decay ?? 0.4)) < 1e-12, `${name}: Drop Time`);
+    for (const k of ['fmfeedback', 'fmnoise', 'fm2', 'fm2ratio', 'algorithm']) assert.ok(!(k in p), `${name}: no ${k}`);
+    if (p.fm > 0) {
+      assert.equal(p.fmdecay, p.filterdecay ?? 0.2, `${name}: FM Decay`);
+      assert.equal(p.fmsnap ?? 1, drumSnap(p.fmratio ?? 1) === (p.fmratio ?? 1) ? 1 : 0, `${name}: FM Snap`);
+    }
+  }
+});
+
+test('the FM presets are one lowercase word each and stay under full scale, three hits overlapping', () => {
+  for (const name of ['blip', 'pew', 'laser', 'anvil', 'bell', 'metal', 'fmsnare', 'fmhat', 'fmopenhat', 'fmtom', 'thump', 'rimshot', 'cowbell', 'glitch']) {
+    assert.match(name, /^[a-z][a-z0-9]*$/);
+    const p = DRUM.presets[name];
+    assert.ok(p, `ships ${name}`);
+    const { L, synth } = render(p, { hits: [0, 2400, 4800].map((at) => ({ at, note: 48, velocity: 1 })), frames: SR * 4 });
+    assert.ok(peak(L) < 1 && peak(L) > 0.1, `${name} peaks at ${peak(L)}`);
+    assert.equal(synth.activeVoices, 0, `${name} ends within four seconds`);
+  }
 });

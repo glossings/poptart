@@ -12,12 +12,24 @@
 // modes are one filter. Bit crushing and downsampling used to be modes here and are not: they
 // are not curves, they ignore oversampling, and they needed three controls the other modes had
 // no use for. They are their own device now (see crush.mjs).
+//
+// Feedback closes a loop round the curve, as the feedback knob on an analog wavefolder does: what
+// the curve puts out comes back through a gentle lowpass, scaled by the knob, and is added to the
+// next sample going in beside the bias - inside the oversampler, a sample at the curve's own rate
+// later. What comes back is the curve's output before the auto gain, so the correction never
+// changes how hard the loop pushes. The loop's gain is kept under one however steep the curve is
+// (see shapers.mjs), so it cannot latch, cannot run on once the input stops, and dies away in a few
+// milliseconds. What comes back has its offset taken off first, by a DC blocker of its own: an
+// offset fed round a loop near a gain of one is multiplied by up to ten, and a Bias or a lopsided
+// curve pushed that way pinned the loop against the curve's ceiling, where nothing gets through. The
+// output's DC blocker is in whenever the loop is open too. At 0 the loop is not there at all: the same code runs as without it,
+// to the bit.
 
 import { defineDevice } from '../descriptor.mjs';
 import { at, dbToGain, isMoving } from '../dsp/control.mjs';
 import { DcBlocker, OnePole } from '../dsp/filters.mjs';
 import { Oversampler } from '../dsp/oversample.mjs';
-import { ASYMMETRIC, SHAPER_INDEX, SHAPER_MODES, TAKES_CHARACTER, autoGainFor, characterStep, chebyHarmonic, shape } from '../dsp/shapers.mjs';
+import { ASYMMETRIC, AUTO_GAIN_LEVEL, LOOP_DC_HZ, LOOP_MARGIN, SHAPER_INDEX, SHAPER_MODES, TAKES_CHARACTER, autoGainFor, characterStep, chebyHarmonic, clamp1, loopCoefficient, loopSlope, loopsStraight, shape } from '../dsp/shapers.mjs';
 
 
 /** How long a change of curve takes to crossfade, in seconds: long enough not to click. */
@@ -33,16 +45,20 @@ const CHARACTER = { id: 'character', name: 'Character', min: 0, max: 1, default:
   active: { param: 'mode', is: [...TAKES_CHARACTER] },
   description: 'What varies in this curve: a knee, an asymmetry, a harmonic, the shape of a stair, the hardness of a wrap. The middle is the classic setting.' };
 
-/** Starting points for the preset menu: each the defaults with these controls changed. */
+/**
+ * Starting points for the preset menu: each the defaults with these controls changed. Every one
+ * was made with the auto gain on, back when that was the default, and says so: with it off they
+ * would come out as loud as their drive.
+ */
 export const DISTORT_PRESETS = Object.freeze({
-  warmtape: { drive: 9, bias: 0.15, tone: 9000 },
-  fuzz: { mode: 1, drive: 30, bias: 0.25, tone: 5000, output: -3 },
-  fold: { mode: 2, drive: 18, output: -1 },
-  tube: { mode: 5, drive: 12, character: 0.65, tone: 12000, oversample: 2 },
-  octaveup: { mode: 9, drive: 4, mix: 0.6 },
-  bitty: { mode: 10, drive: 10, character: 0.3 },
-  shimmer: { mode: 11, drive: 9, character: 0.75, mix: 0.5, output: -2 },
-  wavefold: { mode: 7, drive: 15, tone: 10000, output: -2 },
+  warmtape: { drive: 9, bias: 0.15, tone: 9000, autogain: 1 },
+  fuzz: { mode: 1, drive: 30, bias: 0.25, tone: 5000, output: -3, autogain: 1 },
+  fold: { mode: 2, drive: 18, output: -1, autogain: 1 },
+  tube: { mode: 5, drive: 12, character: 0.65, tone: 12000, oversample: 2, autogain: 1 },
+  octaveup: { mode: 9, drive: 4, mix: 0.6, autogain: 1 },
+  bitty: { mode: 10, drive: 10, character: 0.3, autogain: 1 },
+  shimmer: { mode: 11, drive: 9, character: 0.75, mix: 0.5, output: -2, autogain: 1 },
+  wavefold: { mode: 7, drive: 15, tone: 10000, output: -2, autogain: 1 },
 });
 
 export const DISTORT = defineDevice({
@@ -51,7 +67,7 @@ export const DISTORT = defineDevice({
   version: 2,
   license: 'AGPL-3.0-only',
   processor: 'poptart-distort',
-  description: 'Waveshaping with fifteen curves or one you draw, oversampled, with a tone control and a dry/wet.',
+  description: 'Waveshaping with fifteen curves or one you draw, oversampled, with feedback round the curve, a tone control and a dry/wet.',
   channels: { in: 2, out: 2 },
   params: [
     { id: 'mode', name: 'Mode', default: 0, options: [...SHAPER_MODES],
@@ -61,14 +77,16 @@ export const DISTORT = defineDevice({
       description: 'Level into the curve. Most of the change is in the first twelve decibels, which is half the knob\'s travel.' },
     { id: 'bias', name: 'Bias', min: -1, max: 1, default: 0, group: 'Shape',
       description: 'Pushes the signal off center before shaping, so a symmetric curve makes even harmonics. The offset is removed afterwards.' },
+    { id: 'feedback', name: 'Feedback', min: -1, max: 1, default: 0, group: 'Shape',
+      description: 'The curve\'s output fed back into its input through a gentle lowpass, added with the bias. Up, it drives itself harder: more clipping, more folds, more top. Down, it holds itself back: a rounder clip and fewer folds. The loop never sounds on its own: when the input stops, it dies away.' },
     CHARACTER,
     { id: 'tone', name: 'Tone', min: 200, max: 20000, default: 20000, unit: 'Hz', curve: 'exp', group: 'Out' },
     { id: 'mix', name: 'Mix', min: 0, max: 1, default: 1, group: 'Out' },
     { id: 'output', name: 'Output', min: -24, max: 24, default: 0, unit: 'dB', group: 'Out' },
     { id: 'oversample', name: 'Oversample', default: 1, options: ['1x', '2x', '4x'], rate: 'k', group: 'Out',
       description: 'Runs the curve at a higher rate, so harmonics above the audible range are filtered off rather than folding back down.' },
-    { id: 'autogain', name: 'Auto Gain', min: 0, max: 1, default: 1, ui: 'toggle', rate: 'k', group: 'Out',
-      description: 'Holds the level steady as the drive goes up, so turning it up is a change of shape rather than of volume.' },
+    { id: 'autogain', name: 'Auto Gain', min: 0, max: 1, default: 0, ui: 'toggle', rate: 'k', group: 'Out',
+      description: 'Holds the level steady as the drive goes up, so turning it up is a change of shape rather than of volume. Off, more drive is louder as well.' },
   ],
   figures: [
     {
@@ -97,6 +115,19 @@ class Channel {
     this.tone = new OnePole(sampleRate);
     this.scratch = new Float64Array(maxBlock);
     this.dry = new Float64Array(maxBlock);
+    // What the Feedback loop brings back round: the curve's output through the loop's DC blocker
+    // and lowpass, the blocker at the rate the curve runs at.
+    this.fed = 0;
+    this.sampleRate = sampleRate;
+    this.loopRate = sampleRate;
+    this.loopDc = new DcBlocker(sampleRate, LOOP_DC_HZ);
+  }
+
+  /** The loop's DC blocker at the rate the curve runs at, which the oversampling sets. */
+  loopAt(rate) {
+    if (rate === this.loopRate) return;
+    this.loopRate = rate;
+    this.loopDc = new DcBlocker(rate, LOOP_DC_HZ);
   }
 
   /**
@@ -112,6 +143,8 @@ class Channel {
     this.over.reset();
     this.dc.reset();
     this.tone.reset();
+    this.fed = 0;
+    this.loopDc.reset();
   }
 
   ensure(count) {
@@ -148,11 +181,17 @@ export class DistortProcessor {
     // The loudest input sample of the last block, for the picture: where on the curve the signal
     // is. Read before the drive, on the curve's own input axis.
     this.peak = 0;
+    // The Feedback loop's state, for the channel the curve is playing (see Channel.fed).
+    this.loop = { fed: 0, dc: null };
+    // Where the loop's scaling stands (see process), or -1 with the loop closed.
+    this.loopScale = -1;
+    this.sampleRate = sampleRate;
   }
 
   reset() {
     for (const c of this.channels) c.reset();
     this.comp = -1;
+    this.loopScale = -1;
   }
 
   /** Keeps a drawn curve in a mode slot, for the mode control to pick. */
@@ -200,7 +239,17 @@ export class DistortProcessor {
     const extraAtStart = extraAt(count - 1);
     const driveEnd = driveMoving ? driveGain[count - 1] : driveStill;
     const table = mode >= named ? (this.tables[mode] ?? null) : null;
-    const compTo = autogain ? autoGainFor(mode, driveEnd, biasAtStart, extraAtStart, table) : 1;
+    // The loop is open for the block if the knob is off zero anywhere in it. Closed, none of the
+    // code below that feeds it runs, so a device at no Feedback is the device without one.
+    const feedbackMoving = isMoving(params.feedback);
+    const feedbackAt = (i) => Math.min(1, Math.max(-1, at(params.feedback, i)));
+    const feeding = feedbackMoving || feedbackAt(0) !== 0;
+    const feedbackEnd = feedbackAt(count - 1);
+    // The loop's lowpass at the rate the curve runs at.
+    const loopA = loopCoefficient(this.sampleRate * factor);
+    const compTo = !autogain ? 1
+      : feeding ? autoGainFor(mode, driveEnd, biasAtStart, extraAtStart, table, AUTO_GAIN_LEVEL, feedbackEnd)
+        : autoGainFor(mode, driveEnd, biasAtStart, extraAtStart, table);
     if (this.comp < 0) this.comp = compTo;
     // A different curve from last block's - another mode, or a drawn one redrawn into its slot -
     // fades in rather than cutting over. Its gain is set outright, and the outgoing curve keeps its
@@ -221,8 +270,12 @@ export class DistortProcessor {
     // even Chebyshev harmonic needs one - it maps silence to minus one - and so does a drawn curve,
     // which may not pass through zero.
     const chebyN = chebyHarmonic(extraAtStart);
-    const needsDc = (ASYMMETRIC[mode] ?? true) || biasAtStart !== 0
-      || (mode === SHAPER_INDEX.cheby && chebyN % 2 === 0);
+    // And any curve with the loop open: through a lopsided curve the loop walks off center, and a
+    // curve steep enough at zero can be latched by it to one side and held there.
+    // A moving Bias keeps it in too: an lfo on it lands on exactly 0 at a block's start now and
+    // then, and switching the blocker out for that block was a low bump ten milliseconds long.
+    const needsDc = (ASYMMETRIC[mode] ?? true) || biasAtStart !== 0 || isMoving(params.bias)
+      || (mode === SHAPER_INDEX.cheby && chebyN % 2 === 0) || feeding;
     // The blocker runs on every sample, and its OUTPUT fades in and out as the
     // curve needs it. Switched in cold, it came back from wherever it had last been and stepped by
     // the offset it was tracking; warm and faded, it lands without a click.
@@ -250,6 +303,54 @@ export class DistortProcessor {
       const gainFrom = this.comp;
       const gainStep = (compTo - gainFrom) / Math.max(1, count);
       const gained = (v, i) => now(v, i) * (gainFrom + gainStep * i);
+      if (feeding) {
+        // The same, with the loop: what the curve put out last time round, before the gain, comes
+        // back scaled by the knob. Through a change of curve it is the blend of the two that comes
+        // back, as it is the blend that is heard.
+        // The knob is scaled by the steepest the curve gets this block - at both ends of it, and
+        // the outgoing curve's too through a change - so the loop's gain stays under one.
+        const loop = this.loop;
+        const fromFollows = from ? characterStep(from.mode, from.character) === null : false;
+        let steepest = Math.max(
+          loopSlope(mode, driveAt(0), extraAt(0), table),
+          loopSlope(mode, driveEnd, extraAtStart, table));
+        if (from) {
+          steepest = Math.max(steepest,
+            loopSlope(from.mode, driveAt(0), fromFollows ? extraAt(0) : from.character, from.table),
+            loopSlope(from.mode, driveEnd, fromFollows ? extraAtStart : from.character, from.table));
+        }
+        // Reached along a ramp from where the last block left it, like the auto gain: a change of
+        // curve changes the steepest, and stepped, the feed jumped with it - a click at the switch and
+        // another as the fade ended, louder the steeper the curve left. Down it goes within the
+        // block, since a steeper curve is already fading in; up it goes no faster than a fade, a
+        // block's share of the way at a time, since nothing is waiting on it.
+        const scaleTo = LOOP_MARGIN / steepest;
+        const scaleFrom = this.loopScale < 0 ? scaleTo : this.loopScale;
+        const scaleEnd = scaleTo <= scaleFrom ? scaleTo : scaleFrom + (scaleTo - scaleFrom) * Math.min(1, count / fadeLen);
+        const scaleStep = (scaleEnd - scaleFrom) / Math.max(1, count);
+        this.loopScaleTo = scaleEnd;
+        const straight = loopsStraight(mode);
+        const straightWas = from ? loopsStraight(from.mode) : false;
+        return (v, i) => {
+          const feed = feedbackAt(i) * (scaleFrom + scaleStep * i) * loop.fed;
+          const drive = driveAt(i);
+          const bias = at(params.bias, i);
+          const y = shape(v, mode, drive, bias, extraAt(i), table, feed);
+          const back = straight ? clamp1(v * drive + bias + feed) : y;
+          const gain = gainFrom + gainStep * i;
+          if (!from) {
+            loop.fed += loopA * (loop.dc.next(back) - loop.fed);
+            return y * gain;
+          }
+          const t = Math.min(1, (done + i) / fadeLen);
+          const character = fromFollows ? extraAt(i) : from.character;
+          const yWas = shape(v, from.mode, drive, bias, character, from.table, feed);
+          const backWas = straightWas ? clamp1(v * drive + bias + feed) : yWas;
+          loop.fed += loopA * (loop.dc.next(backWas + (back - backWas) * t) - loop.fed);
+          const was = yWas * from.comp;
+          return was + (y * gain - was) * t;
+        };
+      }
       return from
         ? (v, i) => {
           const t = Math.min(1, (done + i) / fadeLen);
@@ -276,7 +377,13 @@ export class DistortProcessor {
         if (a > peak) peak = a;
       }
       c.over.setFactor(factor);
+      // The loop's state is the channel's own: the curve is shared, its history is not.
+      this.loop.fed = feeding ? c.fed : 0;
+      c.loopAt(this.sampleRate * factor);
+      if (!feeding) c.loopDc.reset();
+      this.loop.dc = c.loopDc;
       c.over.process(c.dry, c.scratch, count, curve);
+      c.fed = this.loop.fed;
 
       for (let i = 0; i < count; i++) {
         let wet = c.scratch[i];
@@ -294,6 +401,7 @@ export class DistortProcessor {
     }
     // After both channels, so the pair are corrected by the same ramp and fade the same way.
     this.comp = compTo;
+    this.loopScale = feeding ? this.loopScaleTo : -1;
     if (this.fadeLeft > 0) this.fadeLeft = Math.max(0, this.fadeLeft - count);
     if (dcStep !== 0) this.dcMix = Math.min(1, Math.max(0, dcFrom + dcStep * count));
     this.peak = Number.isFinite(peak) ? Math.min(1, peak) : 0;

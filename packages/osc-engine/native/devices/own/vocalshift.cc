@@ -9,6 +9,7 @@
 #include <cstdint>
 
 #include "own/pd-own.h"
+#include "own/dsp/yin.h"
 #include "pd-own-ids.h"
 
 namespace pd_VocalShift {
@@ -20,8 +21,6 @@ using namespace pd_own;
 constexpr double kLatencySec = 0.05;
 constexpr int kDecimate = 4;
 constexpr int64_t kHop = 256;
-constexpr double kYinThreshold = 0.15;
-constexpr double kYinVoiced = 0.35;
 constexpr double kMaxPitchHz = 1000;
 /** The rings at 192 kHz, the highest rate this is sized for. */
 constexpr int kCapacity = 65536;
@@ -32,6 +31,7 @@ struct Device : pd_own::Device<ids::kCount> {
   double acc[2][kCapacity] = {};
   double ds[kCapacity / kDecimate] = {};
   double cm[kMaxLags + 1] = {};
+  double win[2 * kMaxLags] = {};
   int64_t delay = 0;
   int64_t maxPeriod = 0;
   int64_t minPeriod = 0;
@@ -123,55 +123,11 @@ struct Device : pd_own::Device<ids::kCount> {
 
   /** The pitch period of the latest input, in samples, or the unpitched grain where there is none. */
   void detect() {
-    const int64_t L = lags;
-    const int64_t W = L;
-    const int64_t base = m - 2 * L;
-    double energy = 0;
-    for (int64_t j = 0; j < 2 * L; ++j) {
-      const double v = ds[(base + j) & dsMask];
-      energy += v * v;
-    }
-    if (energy < 1e-8 * 2 * L) {
+    const int64_t lo = std::max<int64_t>(2, static_cast<int64_t>(std::floor(static_cast<double>(minPeriod) / kDecimate)));
+    const double exact = yinLag(ds, dsMask, m, lags, lo, cm, win);
+    if (exact < 0) {
       period = static_cast<double>(unvoiced);
       return;
-    }
-    cm[0] = 1;
-    double running = 0;
-    for (int64_t tau = 1; tau <= L; ++tau) {
-      double d = 0;
-      for (int64_t j = 0; j < W; ++j) {
-        const double diff = ds[(base + j) & dsMask] - ds[(base + j + tau) & dsMask];
-        d += diff * diff;
-      }
-      running += d;
-      cm[tau] = running > 0 ? (d * static_cast<double>(tau)) / running : 1;
-    }
-    const int64_t lo = std::max<int64_t>(2, static_cast<int64_t>(std::floor(static_cast<double>(minPeriod) / kDecimate)));
-    int64_t tau = -1;
-    for (int64_t t = lo; t <= L; ++t) {
-      if (cm[t] < kYinThreshold) {
-        while (t + 1 <= L && cm[t + 1] < cm[t]) t += 1;
-        tau = t;
-        break;
-      }
-    }
-    if (tau < 0) {
-      int64_t best = lo;
-      for (int64_t t = lo + 1; t <= L; ++t) if (cm[t] < cm[best]) best = t;
-      if (!(cm[best] < kYinVoiced)) {
-        period = static_cast<double>(unvoiced);
-        return;
-      }
-      tau = best;
-    }
-    // Between lags: the bottom of the parabola through the dip and its neighbors.
-    double exact = static_cast<double>(tau);
-    if (tau > 1 && tau < L) {
-      const double a = cm[tau - 1];
-      const double b = cm[tau];
-      const double c = cm[tau + 1];
-      const double den = a - 2 * b + c;
-      if (den > 0) exact = static_cast<double>(tau) + std::max(-1.0, std::min(1.0, (0.5 * (a - c)) / den));
     }
     period = std::max(static_cast<double>(minPeriod), std::min(static_cast<double>(maxPeriod), exact * kDecimate));
   }

@@ -1,4 +1,5 @@
-// The Resonator effect: narrow, ringing band-passes on every note of a scale, or on held notes.
+// The Resonator effect: ringing band-passes on every note of a scale in a four-octave window, or
+// on held notes.
 //
 // Translated from web-engine/src/devices/resonator.mjs, which says what it is tuned to and how;
 // the picture its levels are read from is own/dsp/filterbank.h. A note lands on its own sample:
@@ -6,12 +7,15 @@
 //
 // Everything that has a count - the notes of the scale in range, the notes held - is grown in the
 // work round, AHEAD of being needed, so the desktop plays what the browser plays: a scale's room is
-// made when its table arrives (before the control that selects it is due), with a period to spare
-// for any shift, and held notes ask for more room while half of theirs is still free. Room for 128
-// held notes (every MIDI key) is made before the device plays.
+// made when its table arrives (before the control that selects it is due), for its notes across
+// the whole audible range, so any Shift and any Octaves fit, and held notes ask for more room
+// while half of theirs is still free. Room for 128 held notes (every MIDI key) is made before the
+// device plays.
 //
 // The filter over the bands (Cutoff, Resonance, Slope, Filter mode) is BandBank::filter, worked out
-// whenever the bands are tuned.
+// whenever the bands are tuned, and Even is BandBank::evenOut with it. Filter mode also says where
+// Shape's levels go (sustain: the bands' inputs, choke: their outputs); Tilt and Ring tilt slope
+// across the window; what the bands put out is soft-clipped before Mix (resonator.mjs).
 //
 // Drift's lines are read where the device is, in samples played (`played`): the browser's
 // frames plus the sample a note lands on, which is where the host cuts the block here.
@@ -33,8 +37,79 @@ constexpr double kLn2 = 0.6931471805599453;
 constexpr int kFirstNotes = 128;
 /** How many new points a second a band's drift line takes. */
 constexpr double kDriftRate = 0.5;
+/** The window a scale's bands are laid in, as MIDI notes before Shift: C2 up to (not including) C6. */
+constexpr double kWindowMiddle = 60;
+constexpr double kOctavesLeast = 1;
+constexpr double kOctavesMost = 10;
+/** The note whose band rings for Decay: middle C. */
+constexpr double kRingNote = 60;
+/** The shortest Decay, where every band's Q is 1. */
+constexpr double kDecayLeast = 0.05;
 
-inline double audiblePos(double freq) { return std::log2(freq / kAudibleLow) / std::log2(kAudibleHigh / kAudibleLow); }
+/** Where the soft clip on what the bands put out starts to bend. */
+constexpr double kClipFrom = 0.7;
+
+/** Where a band at `freq` sits in the window at a Shift, 0..1, held to its ends (see resonator.mjs). */
+inline double windowPos(double freq, double lo, double width) {
+  const double v = (69 + 12 * std::log2(freq / 440) - lo) / width;
+  return v < 0 ? 0 : (v > 1 ? 1 : v);
+}
+
+/** Tilt's gain at `pos` in the window: `tilt` dB from its bottom to its top, 0 dB at its middle. */
+inline double tiltGain(double tilt, double pos) { return std::pow(10.0, (tilt * (pos - 0.5)) / 20); }
+
+/** What the bands put out, bent towards full scale from kClipFrom up and never past it. */
+inline double resonatorSoftClip(double x) {
+  const double a = x < 0 ? -x : x;
+  if (a <= kClipFrom) return x;
+  const double y = kClipFrom + (1 - kClipFrom) * std::tanh((a - kClipFrom) / (1 - kClipFrom));
+  return x < 0 ? -y : y;
+}
+
+/** The Q every band has at a Decay (see resonator.mjs). */
+inline double decayQ(double decay) {
+  return 1 + (kFbPi * pitchHz(kRingNote) * std::fmax(0.0, decay - kDecayLeast)) / kLn1000;
+}
+
+/** A band's damping (1/Q): the Decay's Q, Ring tilt sloping it across the window (`pos` 0..1). */
+inline double bandDamping(double q, double ringtilt, double pos) {
+  return 1 / (q * std::pow(4.0, ringtilt * (2 * pos - 1)));
+}
+
+/** How much more of the spectrum a scale's band is given than its own (see resonator.mjs). */
+inline double windowLift(double width) { return std::log(kAudibleHigh / kAudibleLow) / ((width * kLn2) / 12); }
+
+/** The audible range as MIDI notes: 20 Hz and 20 kHz. */
+inline double audibleLowNote() { return 69 + 12 * std::log2(kAudibleLow / 440); }
+inline double audibleHighNote() { return 69 + 12 * std::log2(kAudibleHigh / 440); }
+
+/** The window at a Shift and an Octaves: [lo, hi) as MIDI notes and its width (see resonator.mjs). */
+inline void bandWindow(double shift, double octaves, double& lo, double& hi, double& width) {
+  const double half = 6 * std::fmin(kOctavesMost, std::fmax(kOctavesLeast, octaves));
+  const double aLo = audibleLowNote();
+  const double aHi = audibleHighNote();
+  if (2 * half >= aHi - aLo) {
+    lo = aLo;
+    hi = aHi;
+    width = aHi - aLo;
+    return;
+  }
+  lo = (kWindowMiddle - half) + shift;
+  hi = (kWindowMiddle + half) + shift;
+  if (lo < aLo) {
+    hi += aLo - lo;
+    lo = aLo;
+  } else if (hi > aHi) {
+    lo -= hi - aHi;
+    hi = aHi;
+  }
+  width = 2 * half;
+}
+
+/** The share of the spectrum a scale's band is given, from its own `dln` and damping `k`. */
+inline double bandShare(double lift, double dln, double k) {
+  return lift * dln * std::fmin(1.0, (2 * dln) / (kFbPi * k));
+}
 
 inline double spreadSign(double x) {
   const double v = x * kPhi;
@@ -74,9 +149,10 @@ struct Device : pd_own::Device<ids::kCount, 2> {
     sampleRate = sr;
     bpm = 120;
     played = 0;
-    // Room for the tuning it starts on (every semitone) at any shift, and for every MIDI key held.
+    // Room for the tuning it starts on (every semitone) at any Shift and Octaves, and for every
+    // MIDI key held.
     const int cells = scaleRoom(nullptr);
-    field.cells.reserve(cells + 1);
+    field.reserve(cells);
     scale.reserve(cells);
     bank.bands.reserve(cells > kFirstNotes ? cells : kFirstNotes);
     levels.slots.reserve(2, [](ListRef&) {});
@@ -98,9 +174,8 @@ struct Device : pd_own::Device<ids::kCount, 2> {
   }
 
   /**
-   * The cells a scale can need: its notes in the audible range at the shift there is now, and one
-   * period's worth more, which is as many as any other shift can add - a window over a scale that
-   * repeats every period holds at most that many more or fewer of its notes.
+   * The cells a scale can need: its notes across the whole audible range, which every window lies
+   * inside whatever Shift and Octaves are, and one period's worth more to spare.
    */
   int scaleRoom(const ListRef* table) {
     const bool given = table && table->count >= 3;
@@ -109,8 +184,9 @@ struct Device : pd_own::Device<ids::kCount, 2> {
     const int count = given ? table->count - 2 : 12;
     if (!(period > 0) || count <= 0) return 0;
     auto interval = [&](int i) -> double { return given ? static_cast<double>(table->table[2 + i]) : static_cast<double>(i); };
-    const double pLo = 69 + 12 * std::log2(kAudibleLow / 440);
-    const double pHi = 69 + 12 * std::log2(std::fmin(kAudibleHigh, sampleRate * 0.5) / 440);
+    // Every window lies inside the audible range, so room for its notes is room for any.
+    const double pLo = audibleLowNote();
+    const double pHi = audibleHighNote();
     double lowest = interval(0);
     for (int i = 1; i < count; ++i) if (interval(i) < lowest) lowest = interval(i);
     const double base = root + p[ids::shift];
@@ -177,8 +253,8 @@ struct Device : pd_own::Device<ids::kCount, 2> {
     return slot >= 1 ? scales.at(slot) : nullptr;
   }
 
-  /** The scale's notes across the audible range, shifted: the cells, lowest first. */
-  void layScale(const ListRef* table, double shift) {
+  /** The scale's notes in the window, shifted: the cells, lowest first. */
+  void layScale(const ListRef* table, double shift, double pLo, double pHi) {
     double root = 0;
     double period = 12;
     int count = 12;
@@ -189,8 +265,6 @@ struct Device : pd_own::Device<ids::kCount, 2> {
       count = table->count - 2;
     }
     auto interval = [&](int i) -> double { return given ? static_cast<double>(table->table[2 + i]) : static_cast<double>(i); };
-    const double pLo = 69 + 12 * std::log2(kAudibleLow / 440);
-    const double pHi = 69 + 12 * std::log2(std::fmin(kAudibleHigh, sampleRate * 0.5) / 440);
     double* P = scale.a[pitch];
     double* S = scale.a[step];
     const int cap = scale.cap;
@@ -237,26 +311,28 @@ struct Device : pd_own::Device<ids::kCount, 2> {
 
   bool pd_work_wanted() {
     // The room this block's settings want: the scale's notes in range and a band for each.
-    layScale(scaleTable(), p[ids::shift]);
-    // Whatever the scale in force can need at any shift (see scaleRoom).
+    double lo, hi, width;
+    bandWindow(p[ids::shift], p[ids::octaves], lo, hi, width);
+    layScale(scaleTable(), p[ids::shift], lo, hi);
+    // Whatever the scale in force can need at any shift and width (see scaleRoom).
     askRoom(scaleRoom(scaleTable()));
     const bool a = scale.wanted();
-    const bool b = field.cells.wanted();
+    const bool b = field.wanted();
     const bool c = bank.bands.wanted();
     const bool d = levels.slots.wanted();
     const bool e = scales.slots.wanted();
     return a || b || c || d || e;
   }
   void pd_work() {
-    scale.build(); field.cells.build(); bank.bands.build();
+    scale.build(); field.build(); bank.bands.build();
     levels.slots.build([](ListRef&) {}); scales.slots.build([](ListRef&) {});
   }
   void pd_work_done() {
-    scale.install(); field.cells.install(); bank.bands.install();
+    scale.install(); field.install(); bank.bands.install();
     levels.slots.install(); scales.slots.install();
   }
   void pd_work_release() {
-    scale.release(); field.cells.release(); bank.bands.release();
+    scale.release(); field.release(); bank.bands.release();
     levels.slots.release(); scales.slots.release();
   }
 
@@ -274,20 +350,23 @@ struct Device : pd_own::Device<ids::kCount, 2> {
     const double shift = p[ids::shift];
     const double tilt = p[ids::tilt];
     const double spread = clamp(p[ids::spread], 0.0, 1.0);
-    const double decay = p[ids::decay];
+    const double q = decayQ(p[ids::decay]);
     const double drift = clamp(p[ids::drift], 0.0, 1.0);
     const double ringtilt = clamp(p[ids::ringtilt], -1.0, 1.0);
     const double along = (static_cast<double>(played) / sr) * kDriftRate;
     const int levelsSlot = jsRoundInt(p[ids::levels]);
     const ListRef* lv = levelsSlot >= 1 ? levels.at(levelsSlot) : nullptr;
-    layScale(scaleTable(), shift);
+    double lo, hi, width;
+    bandWindow(shift, p[ids::octaves], lo, hi, width);
+    layScale(scaleTable(), shift, lo, hi);
     int n = cellCount;
     if (n > field.room()) n = field.room();
     cellCount = n;
-    const int mode = static_cast<int>(clamp(jsRound(p[ids::mode]), 0.0, 2.0));
+    const int mode = static_cast<int>(clamp(jsRound(p[ids::mode]), 0.0, 3.0));
     field.setup(n, sr, mode, p[ids::scroll], p[ids::where], p[ids::wavespeed], p[ids::damping], p[ids::stereo]);
     double* X = bank.A(BandBank::x);
     double* AMP = bank.A(BandBank::amp);
+    double* FEED = bank.A(BandBank::feed);
     if (noteRouted) {
       const double* N = bank.A(BandBank::note);
       const double* V = bank.A(BandBank::vel);
@@ -298,19 +377,19 @@ struct Device : pd_own::Device<ids::kCount, 2> {
         const double pt = N[i] + shift;
         const double sign = spreadSign(N[i]);
         const double freq = pitchHz(pt + spread * sign * 0.5);
-        const double ring = decay * std::pow(4.0, ringtilt * (2 * audiblePos(freq) - 1));
+        const double wpos = windowPos(freq, lo, width);
+        const double k = bandDamping(q, ringtilt, wpos);
         double fl = freq;
         double fr = freq;
         if (drift > 0) {
           fl = pitchHz(pt + spread * sign * 0.5 + drift * driftLine(N[i], 0, along) * 0.5);
           fr = pitchHz(pt + spread * sign * 0.5 + drift * driftLine(N[i], 1, along) * 0.5);
         }
-        bank.tune(i, fl, kLn1000 / (kFbPi * fl * ring), dln, spread * sign, sr, fr, kLn1000 / (kFbPi * fr * ring));
+        bank.tune(i, fl, k, dln, spread * sign, sr, fr, k);
         X[i] = cellOf(pt);
         const double pos = n > 0 ? (X[i] + 0.5) / n : 0.5;
-        AMP[i] = H[i] != 0
-          ? listLevel(lv, pos) * std::pow(10.0, (tilt * (audiblePos(freq) - 0.5)) / 20) * V[i]
-          : 0;
+        AMP[i] = listLevel(lv, pos) * tiltGain(tilt, wpos);
+        FEED[i] = H[i] != 0 ? V[i] : 0;
       }
       weigh();
       return;
@@ -320,13 +399,15 @@ struct Device : pd_own::Device<ids::kCount, 2> {
     const double* P = scale.a[pitch];
     const double* S = scale.a[step];
     const double dln = ((layPeriod / layCount) * kLn2) / 12;
+    const double lift = windowLift(width);
     for (int i = 0; i < n; ++i) {
       const double sign = spreadSign(S[i]);
       const double up = i < n - 1 ? P[i + 1] - P[i] : (i > 0 ? P[i] - P[i - 1] : 0);
       const double down = i > 0 ? P[i] - P[i - 1] : up;
       const double half = (sign > 0 ? up : down) / 2;
       const double freq = pitchHz(P[i] + spread * sign * half);
-      const double ring = decay * std::pow(4.0, ringtilt * (2 * audiblePos(freq) - 1));
+      const double wpos = windowPos(freq, lo, width);
+      const double k = bandDamping(q, ringtilt, wpos);
       double fl = freq;
       double fr = freq;
       if (drift > 0) {
@@ -335,17 +416,19 @@ struct Device : pd_own::Device<ids::kCount, 2> {
         fl = pitchHz(P[i] + spread * sign * half + (drift * dl * (dl > 0 ? up : down)) / 2);
         fr = pitchHz(P[i] + spread * sign * half + (drift * dr * (dr > 0 ? up : down)) / 2);
       }
-      bank.tune(i, fl, kLn1000 / (kFbPi * fl * ring), dln, spread * sign, sr, fr, kLn1000 / (kFbPi * fr * ring));
+      bank.tune(i, fl, k, bandShare(lift, dln, k), spread * sign, sr, fr, k);
       X[i] = i;
-      AMP[i] = listLevel(lv, (i + 0.5) / n) * std::pow(10.0, (tilt * (audiblePos(freq) - 0.5)) / 20);
+      AMP[i] = listLevel(lv, (i + 0.5) / n) * tiltGain(tilt, wpos);
+      FEED[i] = 1;
     }
     weigh();
   }
 
-  /** The filter's weights for the bands just tuned. */
+  /** The filter's weights for the bands just tuned, and Even. */
   void weigh() {
     const bool choke = jsRoundInt(p[ids::filtermode]) == 1;
     bank.filter(p[ids::cutoff], p[ids::resonance], p[ids::slope], choke, sampleRate);
+    bank.evenOut(p[ids::even], sampleRate);
   }
 
   void pd_process(int frames) {
@@ -362,8 +445,8 @@ struct Device : pd_own::Device<ids::kCount, 2> {
       const double xr = inr[i];
       bank.run(field, xl, xr, out);
       const double mix = ctl(ids::mix, i);
-      outl[i] = static_cast<float>(xl + (out[0] - xl) * mix);
-      outr[i] = static_cast<float>(xr + (out[1] - xr) * mix);
+      outl[i] = static_cast<float>(xl + (resonatorSoftClip(out[0]) - xl) * mix);
+      outr[i] = static_cast<float>(xr + (resonatorSoftClip(out[1]) - xr) * mix);
     }
     played += frames;
     if (!field.playable() || !bank.playable()) reset();

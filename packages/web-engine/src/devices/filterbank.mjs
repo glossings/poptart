@@ -1,5 +1,5 @@
 // The Filterbank effect: band-passes spread evenly across the spectrum, each band's level driven every
-// sample by a moving picture - Shape scrolled across the bank, or rippling across it.
+// sample by a moving picture - Shape scrolled across the bank, rippling across it, or random.
 //
 // The bands divide the range from Low to High into equal shares on a log scale, one band at the
 // middle of each. Width is a band's bandwidth as a share of that spacing: at 1 the bands just meet
@@ -27,7 +27,7 @@ export function shapeParams() {
     { id: 'shape', name: 'Shape', min: 0, max: 1, default: 1, group: 'Shape',
       description: 'The level the bands are driven by. Patch a signal onto it - an lfo, noise, a drawn curve, a MIDI control, audio - and the mode spreads it across the bands.' },
     { id: 'mode', name: 'Mode', default: 0, options: [...BANK_MODES], rate: 'k', group: 'Shape',
-      description: 'Scroll moves Shape across the bands as it changes, each band showing it a step later. Ripple strikes the band at Where with Shape and lets the ripples spread, bounce off the ends and die away. Random moves each band on a smooth random line of its own, under Shape.' },
+      description: 'Scroll moves Shape across the bands as it changes, each band showing it a step later. Ripple strikes the band at Where with Shape and lets the ripples spread, bounce off the ends and die away. Random moves each band on a smooth random line of its own, under Shape. Step jumps each band to a new random level and holds it - mostly low, now and then near the top - so single bands plink out one after another.' },
     { id: 'scroll', name: 'Scroll', min: -64, max: 64, default: 8, curve: 'sym', curveExp: 2, rate: 'k', group: 'Shape',
       active: { param: 'mode', is: 'scroll' },
       description: 'How fast Shape travels across the bands, in bands per second. Negative runs from the top down.' },
@@ -42,13 +42,13 @@ export function shapeParams() {
       description: 'How much of a ripple is lost as it travels. At 0 ripples bounce between the ends for ever; at 1 they spread out without traveling.' },
     { id: 'rate', name: 'Rate', min: 0.05, max: 40, default: 4, unit: 'Hz', curve: 'exp', group: 'Shape',
       active: { param: 'sync', is: 'free' },
-      description: 'How many times a second each band\'s random line takes a new point.' },
+      description: 'How many times a second each band\'s random line takes a new point, or each band steps to a new level.' },
     { id: 'sync', name: 'Sync', default: 0, options: [...SYNC_OPTIONS], rate: 'k', group: 'Shape',
-      active: { param: 'mode', is: 'random' },
+      active: { param: 'mode', is: ['random', 'step'] },
       description: 'A division of the beat overrides the rate and follows the tempo.' },
     { id: 'depth', name: 'Depth', min: 0, max: 1, default: 1, group: 'Shape',
-      active: { param: 'mode', is: 'random' },
-      description: 'How far each band\'s random line swings. At 0 every band sits at Shape\'s level; at 1 each moves between silence and Shape\'s level.' },
+      active: { param: 'mode', is: ['random', 'step'] },
+      description: 'How far each band\'s random line swings, or its steps jump. At 0 every band sits at Shape\'s level; at 1 each moves between silence and Shape\'s level.' },
     { id: 'stereo', name: 'Stereo', min: 0, max: 1, default: 0, rate: 'k', group: 'Shape',
       description: 'How far the right side moves towards a mirror image of the left: scrolling the other way, struck at the mirror of Where, or on random lines of its own.' },
     { id: 'levels', name: 'Levels', default: 0, options: ['flat'], takes: 'list', saved: false, rate: 'k', group: 'Shape',
@@ -87,7 +87,7 @@ export const FILTERBANK = defineDevice({
   version: 1,
   license: 'AGPL-3.0-only',
   processor: 'poptart-filterbank',
-  description: 'A filter bank: band-passes spread evenly across the spectrum, each band\'s level moved every sample by Shape - scrolled across the bands, rippling across them, or under a random line of each band\'s own - and by a pattern of levels.',
+  description: 'A filter bank: band-passes spread evenly across the spectrum, each band\'s level moved every sample by Shape - scrolled across the bands, rippling across them, under a random line of each band\'s own or stepping at random - and by a pattern of levels.',
   channels: { in: 2, out: 2 },
   params: [
     ...shapeParams(),

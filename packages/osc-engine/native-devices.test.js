@@ -977,6 +977,20 @@ test('a sync list saved at version 1 reads as the browser reads it, after 1/32T 
   }
 });
 
+test('a Drum state saved at version 1 reads as the browser reads it, with Drop Time and FM Decay from the old rule', async () => {
+  const { DEVICES } = await import('../web-engine/src/catalog.mjs');
+  const { migrateState } = await import('../web-engine/src/descriptor.mjs');
+  const device = nativeDevice('Drum');
+  const web = DEVICES.find((d) => d.id === 'Drum');
+  assert.strictEqual(device.version, 2, 'Drum is version 2');
+  for (const params of [{}, { decay: 1.09, drop: 0.5, fm: 0.19, fmratio: 1, filterdecay: 0.2 }, { decay: 0.18, fm: 0.4, fmratio: 2.71, filterdecay: 0.05 },
+    { decay: 0.3, fmratio: 0.36 }, { Decay: 0.5, 'Filter Decay': 0.9, 'FM Ratio': 1.5 }, { decay: 0.3, droptime: 0.2, fmdecay: 1, fmsnap: 1 }]) {
+    const want = migrateState(web, { device: 'Drum', version: 1, params }).params;
+    const got = migrateDeviceState(device, { device: 'Drum', version: 1, params });
+    for (const k of ['droptime', 'fmdecay', 'fmsnap']) assert.strictEqual(got[k], want[k], `${JSON.stringify(params)}: ${k}`);
+  }
+});
+
 test('the presets a device ships are the same strings on the desktop as in the browser', async () => {
   const { shippedPresets: browser } = await import(path.join(__dirname, '..', 'web-engine', 'src', 'catalog.mjs'));
   const desktop = shippedPresets();

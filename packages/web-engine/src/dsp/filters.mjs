@@ -14,6 +14,8 @@
 // corner sat well above the number on the knob with the slope collapsed under it.
 
 import { ANALOG_MODELS, ANALOG_MORPHING, AnalogFilter } from './analog.mjs';
+import { NOTCH_COUNT, NOTCH_DEPTH, NOTCH_TABLE_POINTS, notchDamping, notchMakeupFor, notchRatio } from './notch-shape.mjs';
+import { NOTCH_LOSS_TABLE } from './notch-tables.mjs';
 
 /**
  * Every response the filter offers, in panel order.
@@ -26,7 +28,7 @@ import { ANALOG_MODELS, ANALOG_MORPHING, AnalogFilter } from './analog.mjs';
  *
  * The three after the ladder are the responses that are not a slope at all. Each is an ordinary
  * textbook structure - a comb is a delay summed with itself, an allpass cascade is what every
- * phaser is built from, a formant bank is three bandpasses at the resonances of a vowel - and
+ * phaser is built from, a formant bank is five bandpasses at the resonances of a vowel - and
  * they are here because a filter with only the four classical shapes is the one part of this
  * synth with nothing to discover in it.
  *
@@ -43,18 +45,27 @@ export const FILTER_MODES = Object.freeze([
   'bandpass', 'bandpass 24',
   'notch', 'peak',
   'ladder',
-  'comb', 'allpass', 'formant',
+  'comb', 'allpass', 'formant', 'notches',
   ...ANALOG_MODELS.filter((name) => name !== 'ladder'),
 ]);
 
 /** For each mode, the circuit model it runs, or -1 for the modes that are not one. */
 const ANALOG_OF_MODE = Object.freeze(FILTER_MODES.map((name) => ANALOG_MODELS.indexOf(name)));
 
-/** The modes the Drive control reaches: every circuit model, and nothing else. */
-export const DRIVEN_MODES = Object.freeze(FILTER_MODES.filter((name) => ANALOG_MODELS.includes(name)));
+/**
+ * The modes the Drive control reaches: every circuit model, and the formant bank, whose peaks
+ * saturate as they ring.
+ */
+export const DRIVEN_MODES = Object.freeze(FILTER_MODES.filter((name) => ANALOG_MODELS.includes(name) || name === 'formant' || name === 'notches'));
 
-/** The modes the Morph control reaches: the circuit models that are multimodes. */
-export const MORPHING_MODES = Object.freeze([...ANALOG_MORPHING]);
+/**
+ * The modes the Morph control reaches: the circuit models that are multimodes, the formant bank,
+ * where it is the vowel's place from back to front, and the notch bank, where it is the spacing.
+ */
+export const MORPHING_MODES = Object.freeze([...ANALOG_MORPHING, 'formant', 'notches']);
+
+/** The modes the Open control reaches: the formant bank, where it is closed to open. */
+export const OPENING_MODES = Object.freeze(['formant']);
 
 /** What each mode is made of, which is what MultiFilter switches on. */
 const MODE = Object.freeze(Object.fromEntries(FILTER_MODES.map((name, i) => [name, i])));
@@ -66,14 +77,135 @@ const CASCADED = new Set([
   FILTER_MODES.indexOf('bandpass 24'),
 ]);
 
-/** The five vowels the formant mode sweeps through, as the first three resonances of each. */
-const FORMANTS = Object.freeze([
-  [270, 2290, 3010],   // ee
-  [530, 1840, 2480],   // eh
-  [730, 1090, 2440],   // ah
-  [570, 840, 2410],    // oh
-  [300, 870, 2240],    // oo
-]);
+/**
+ * The vowel plane the formant mode moves over: six vowels at the corners and edges of the vowel
+ * chart, back to front across (Morph) and closed to open down (Open). Each is five peaks - the
+ * resonances of a voice - as frequency, bandwidth and level.
+ *
+ * Frequencies and bandwidths of the first three are the vowel targets of Klatt, "Software for a
+ * cascade/parallel formant synthesizer", JASA 67(3), 1980, Table II (the steady part of each:
+ * the target of [iy] and [uw], the onset of [ow] and the rest). The fourth and fifth are the same
+ * paper's typical values (Table I: 3300 Hz at 250, 3750 Hz at 200), which barely move from vowel
+ * to vowel. The levels are what that paper's cascade branch - the five resonators in series, each
+ * unity at DC - gives each peak with those numbers, in decibels against the first: a vocal tract's
+ * own balance, so the higher peaks of a back vowel are as faint as a voice makes them and the
+ * second peak of `ah`, sitting close to the first, is the loudest.
+ */
+const FORMANT_VOWELS = Object.freeze({
+  oo: { hz: [320, 900, 2200, 3300, 3750], bw: [65, 110, 140, 250, 200], db: [0, -11.1, -29.9, -44.4, -52.0] },
+  ee: { hz: [290, 2070, 2960, 3300, 3750], bw: [60, 200, 400, 250, 200], db: [0, -14.6, -15.3, -13.8, -25.6] },
+  oh: { hz: [540, 1100, 2300, 3300, 3750], bw: [80, 70, 70, 250, 200], db: [0, -1.9, -15.0, -34.5, -42.4] },
+  eh: { hz: [530, 1680, 2500, 3300, 3750], bw: [60, 90, 200, 250, 200], db: [0, -4.6, -14.5, -23.6, -32.5] },
+  ah: { hz: [700, 1220, 2600, 3300, 3750], bw: [130, 70, 160, 250, 200], db: [0, 3.5, -14.4, -22.6, -31.6] },
+  ae: { hz: [620, 1660, 2430, 3300, 3750], bw: [70, 150, 320, 250, 200], db: [0, -6.6, -16.6, -23.0, -31.6] },
+});
+
+/** How many peaks a vowel has. */
+const FORMANT_PEAKS = 5;
+
+/**
+ * The plane as rows from closed to open, each row back then front, with the levels as gains: a
+ * point on it is the bilinear blend of the four vowels round it.
+ */
+export const VOWEL_GRID = Object.freeze([
+  ['oo', 'ee'],
+  ['oh', 'eh'],
+  ['ah', 'ae'],
+].map((row) => row.map((name) => Object.freeze({
+  name,
+  hz: FORMANT_VOWELS[name].hz,
+  bw: FORMANT_VOWELS[name].bw,
+  gain: FORMANT_VOWELS[name].db.map((db) => Math.pow(10, db / 20)),
+}))));
+
+/**
+ * Where Cutoff leaves the peaks where the table puts them, which is an adult voice: the knob's
+ * default. Every decade of Cutoff away from it moves every peak a third of a decade, so the
+ * knob's 20 Hz to 20 kHz is the voice's peaks from about a fifth of where they are to about twice.
+ */
+export const FORMANT_NEUTRAL_HZ = 2000;
+const FORMANT_TOP_HZ = 20000;
+
+/**
+ * The level the bank is trimmed to: what a saw through any vowel comes out at, before Drive.
+ * Chosen so the `vowel` preset comes out about as loud as the three-peak bank it replaced.
+ */
+const FORMANT_LEVEL = 0.11;
+
+/**
+ * Where each peak's state saturates, in units of that peak's own level in the trimmed bank: a
+ * full-scale sound at Drive one stays well under it (a saw at half scale comes out within about a
+ * tenth of the linear bank), and Drive at eight pushes every peak into it, which is the growl
+ * and what keeps a driven, ringing vowel bounded.
+ */
+const FORMANT_HEADROOM = 6;
+
+/** The narrowest a peak gets, as damping (one over its Q): a breath short of ringing forever. */
+const FORMANT_MIN_DAMPING = 0.002;
+
+// THE NOTCH BANK's shape - its count, Morph's spacing, Resonance's width and depth, the loudness
+// makeup - is in notch-shape.mjs, and its two tables in the generated notch-tables.mjs.
+
+/**
+ * Where a notch stops, as a share of the sample rate: above the first number it is faded out, gone
+ * by the second, and never tuned past it - so a notch swept to the top leaves rather than folding
+ * back down or bunching up against Nyquist.
+ */
+const NOTCH_FADE_FROM = 0.4;
+const NOTCH_TOP = 0.45;
+
+/**
+ * Where each notch's band state saturates, as the input level at its frequency that reaches it: a
+ * full-scale sound at Drive one is clean, Drive at eight pushes a loud harmonic well into it.
+ */
+const NOTCH_HEADROOM = 8;
+
+/**
+ * RESONANCE GRAB. Each notch narrows as its own band gets loud: with the band's level `e` (as a
+ * share of the headroom, so 0..1 by construction) over this threshold, the section's sharpness
+ * q = 1 - k/2 rises by G·q(1 - q)·(e - t)/e, where G is how far Drive is past one, over its range.
+ * That is k' = k(1 - G·q·(e - t)/e): never below k·k/2, never above k, zero change at Drive one
+ * and none on the widest notch (q = 0). A notch that tightens as a harmonic sits in it rings
+ * longer and fills its state, which then saturates - the growl, bounded by the saturation.
+ */
+const NOTCH_GRAB_THRESHOLD = 0.05;
+const NOTCH_GRAB_DRIVE_RANGE = 7;
+
+/**
+ * The saturation on each notch's band state: exactly linear up to half its limit, then bending
+ * smoothly over to the limit. Linear rather than merely close to it below the knee because the
+ * state sits in a high-Q loop: a curve as gentle as softClip's, a part in ten thousand at the
+ * levels a clean sound reaches, was enough to fill a sixty-decibel notch to thirty.
+ */
+const NOTCH_KNEE = 0.5;
+export function notchSaturate(x) {
+  const a = x < 0 ? -x : x;
+  if (a <= NOTCH_KNEE) return x;
+  const t = (a - NOTCH_KNEE) / (1 - NOTCH_KNEE);
+  const y = NOTCH_KNEE + ((1 - NOTCH_KNEE) * t) / (1 + t);
+  return x < 0 ? -y : y;
+}
+
+/**
+ * The power the whole bank takes out of a sound with the same level in every octave, over the
+ * logarithm of frequency, read bilinearly from NOTCH_LOSS_TABLE (rows Resonance, columns Morph),
+ * which build/notch-tables.mjs works out. Independent of Cutoff: moving the bank in a log shift
+ * moves its losses with it.
+ */
+export function notchLossAt(r, m) {
+  const n = NOTCH_TABLE_POINTS;
+  const y = Math.min(1, Math.max(0, r)) * (n - 1);
+  const x = Math.min(1, Math.max(0, m)) * (n - 1);
+  const row = Math.min(n - 2, Math.floor(y));
+  const col = Math.min(n - 2, Math.floor(x));
+  const fy = y - row;
+  const fx = x - col;
+  const t = NOTCH_LOSS_TABLE;
+  const top = t[row * n + col] + (t[row * n + col + 1] - t[row * n + col]) * fx;
+  const bottom = t[(row + 1) * n + col] + (t[(row + 1) * n + col + 1] - t[(row + 1) * n + col]) * fx;
+  return top + (bottom - top) * fy;
+}
+
 
 const MIN_CUTOFF_HZ = 20;
 
@@ -113,10 +245,17 @@ export class Svf {
    * asked for an impossible cutoff should sit at the top of its range rather than produce NaN.
    */
   setCutoff(hz, resonance) {
+    this.setDamping(hz, 2 - 1.98 * Math.min(1, Math.max(0, resonance)));
+  }
+
+  /**
+   * Tunes to a frequency and a damping `k` (one over the Q) directly, for a caller that knows the
+   * bandwidth it wants rather than a place on the resonance knob. The same clamp as setCutoff.
+   */
+  setDamping(hz, k) {
     const nyquist = this.sampleRate * 0.5;
     const f = Math.min(nyquist * 0.99, Math.max(MIN_CUTOFF_HZ, hz));
     const g = Math.tan((Math.PI * f) / this.sampleRate);
-    const k = 2 - 1.98 * Math.min(1, Math.max(0, resonance));
     this.g = g;
     this.k = k;
     this.a1 = 1 / (1 + g * (g + k));
@@ -363,9 +502,24 @@ export class MultiFilter {
     this.combFb = 0;
     this.allpass = Array.from({ length: ALLPASS_STAGES }, () => new Allpass1());
     this.apGain = 0;
-    // Three bandpasses for the formant mode, and the mix that picks the vowel.
-    this.formant = [new Svf(sampleRate), new Svf(sampleRate), new Svf(sampleRate)];
-    this.formantGain = new Float64Array(3);
+    // Five bandpasses for the formant mode: what each is mixed in at (sign, level and trim), how
+    // far its state can swing before it saturates, the level into them, and where on the vowel
+    // plane they are.
+    this.formant = Array.from({ length: FORMANT_PEAKS }, () => new Svf(sampleRate));
+    this.formantGain = new Float64Array(FORMANT_PEAKS);
+    this.formantLimit = new Float64Array(FORMANT_PEAKS).fill(1);
+    this.formantDrive = 1;
+    this.front = 0;
+    this.openness = 0.5;
+    // The notch bank: six notch sections, each one's depth (0..1, a full notch at one, faded at
+    // the top), the saturation limit of its band state, the makeup gain, the drive into them and
+    // how hard they grab.
+    this.notches = Array.from({ length: NOTCH_COUNT }, () => new Svf(sampleRate));
+    this.notchDepth = new Float64Array(NOTCH_COUNT);
+    this.notchLimit = 1;
+    this.notchMakeup = 1;
+    this.notchGain = 1;
+    this.notchGrab = 0;
     // Anti-resonance (see DIP_RESONANCE): the notch's bandpass and how deep it goes, and the sign
     // the comb's and the allpass's copies are summed with.
     this.dip = new Svf(sampleRate);
@@ -383,13 +537,26 @@ export class MultiFilter {
     this.combAt = 0;
     for (const a of this.allpass) a.reset();
     for (const f of this.formant) f.reset();
+    for (const f of this.notches) f.reset();
     this.dip.reset();
   }
 
-  set drive(value) { this.analog.setDrive(value); }
+  set drive(value) {
+    this.analog.setDrive(value);
+    this.formantDrive = Math.max(0, value);
+  }
 
-  /** The circuit models' multimode response, 0..1 (see AnalogFilter#setMorph). */
-  set morph(value) { this.analog.setMorph(value); }
+  /**
+   * The circuit models' multimode response, 0..1 (see AnalogFilter#setMorph), and the formant
+   * bank's vowel from back (0) to front (1). Read at tuning time, like the cutoff.
+   */
+  set morph(value) {
+    this.analog.setMorph(value);
+    this.front = Math.min(1, Math.max(0, value));
+  }
+
+  /** The formant bank's vowel from closed (0) to open (1). Read at tuning time. */
+  set open(value) { this.openness = Math.min(1, Math.max(0, value)); }
 
   /** Tunes whichever structure the mode uses. Cheap for the ones it does not. */
   setCutoff(hz, resonance, mode) {
@@ -399,7 +566,7 @@ export class MultiFilter {
     const nyquist = this.sampleRate * 0.5;
     const f = Math.min(nyquist * 0.49, Math.max(MIN_CUTOFF_HZ, hz));
     const turns = mode === MODE.comb || mode === MODE.allpass;
-    const dips = !turns && mode !== MODE.notch && mode !== MODE.formant;
+    const dips = !turns && mode !== MODE.notch && mode !== MODE.formant && mode !== MODE.notches;
     this._setDip(dips ? anti : 0, f);
     this.combMix = 1 - 2 * (turns ? anti : 0);
     this.apMix = this.combMix;
@@ -435,23 +602,12 @@ export class MultiFilter {
         this.apGain = Math.min(1, Math.max(0, resonance)) * 0.7;
         return;
       }
-      case MODE.formant: {
-        // The cutoff sweeps THROUGH the vowels rather than moving one of them: the five are laid
-        // out across the range and the two either side of the position are blended.
-        const at = (Math.log(f / MIN_CUTOFF_HZ) / Math.log((nyquist * 0.49) / MIN_CUTOFF_HZ)) * (FORMANTS.length - 1);
-        const lo = Math.min(FORMANTS.length - 1, Math.max(0, Math.floor(at)));
-        const hi = Math.min(FORMANTS.length - 1, lo + 1);
-        const mix = at - lo;
-        // Narrower as the resonance goes up, which is what makes a vowel read as a vowel.
-        const q = 0.35 + 0.6 * Math.min(1, Math.max(0, resonance));
-        for (let i = 0; i < 3; i++) {
-          const center = FORMANTS[lo][i] + (FORMANTS[hi][i] - FORMANTS[lo][i]) * mix;
-          this.formant[i].setCutoff(center, q);
-          // The higher resonances are quieter in a real vowel, or the bank sounds like a whistle.
-          this.formantGain[i] = i === 0 ? 1 : i === 1 ? 0.5 : 0.25;
-        }
+      case MODE.formant:
+        this._setFormant(hz, resonance);
         return;
-      }
+      case MODE.notches:
+        this._setNotches(hz, resonance);
+        return;
       default: {
         this.svf[0].setCutoff(f, resonance);
         // THE SECOND SECTION OF A CASCADE TAKES NO RESONANCE.
@@ -465,6 +621,97 @@ export class MultiFilter {
         return;
       }
     }
+  }
+
+  /**
+   * The formant bank at a point on the vowel plane, a mouth size and a resonance.
+   *
+   * Morph and Open pick the point; the four vowels round it are blended bilinearly - frequencies,
+   * bandwidths and levels alike - so any point is a vowel and moving either is a glide. Cutoff
+   * then scales every peak by the same ratio, a bigger or smaller mouth on the same vowel.
+   *
+   * Resonance scales every bandwidth together: eight times the table's at zero, a voice's own
+   * just past the middle, and at the top a thirty-second of it, peaks a few hertz wide that ring
+   * and whistle. Narrower peaks pass less of a broad sound, so the bank is lifted by the square
+   * root of the narrowing, which holds a saw's level while it rings; and it is trimmed by the
+   * level a saw would come out at on this vowel, so the plane plays at one loudness. The peaks are
+   * summed with alternating signs, as a parallel bank of a formant synthesizer is, so the valley
+   * between two neighbors is a valley rather than the notch two in-phase bandpasses cut there.
+   */
+  _setFormant(hz, resonance) {
+    const scale = Math.cbrt(Math.min(FORMANT_TOP_HZ, Math.max(MIN_CUTOFF_HZ, hz)) / FORMANT_NEUTRAL_HZ);
+    const r = Math.min(1, Math.max(0, resonance));
+    const r3 = r * r * r;
+    const narrow = Math.pow(2, 3 - 5 * r - 3 * r3 * r3);
+    const lift = 1 / Math.sqrt(narrow);
+    const x = this.front;
+    const down = this.openness * (VOWEL_GRID.length - 1);
+    const row = Math.min(VOWEL_GRID.length - 2, Math.floor(down));
+    const y = down - row;
+    const a = VOWEL_GRID[row][0];
+    const b = VOWEL_GRID[row][1];
+    const c = VOWEL_GRID[row + 1][0];
+    const d = VOWEL_GRID[row + 1][1];
+    const wa = (1 - x) * (1 - y);
+    const wb = x * (1 - y);
+    const wc = (1 - x) * y;
+    const wd = x * y;
+    let power = 0;
+    for (let i = 0; i < FORMANT_PEAKS; i++) {
+      const center = wa * a.hz[i] + wb * b.hz[i] + wc * c.hz[i] + wd * d.hz[i];
+      const width = wa * a.bw[i] + wb * b.bw[i] + wc * c.bw[i] + wd * d.bw[i];
+      const level = wa * a.gain[i] + wb * b.gain[i] + wc * c.gain[i] + wd * d.gain[i];
+      // A saw's power through a peak of unit height: its bandwidth over its frequency squared.
+      power += (level * level * width) / (center * center);
+      const k = Math.min(2, Math.max(FORMANT_MIN_DAMPING, (width * narrow) / center));
+      this.formant[i].setDamping(center * scale, k);
+      this.formantGain[i] = (i & 1 ? -level : level) * lift;
+    }
+    const trim = FORMANT_LEVEL / Math.sqrt(power);
+    for (let i = 0; i < FORMANT_PEAKS; i++) {
+      this.formantGain[i] *= trim;
+      // The state saturates where this peak's output reaches its share of the headroom.
+      this.formantLimit[i] = FORMANT_HEADROOM / (this.formant[i].k * lift * trim);
+    }
+  }
+
+  /**
+   * The notch bank at a cutoff and a resonance, spaced by Morph (see NOTCH_COUNT).
+   *
+   * Every notch is NOTCH_DEPTH_DB deep and shares one damping from Resonance. The bank is lifted
+   * back by what it takes out of a sound level in every octave, held over NOTCH_BAND: the power it
+   * removes there is notchLossAt (exact for the analog prototype, overlaps and all), scaled down by
+   * however much of the bank's depth is faded at the top, and the lift is one over the square root
+   * of what is left. So a narrow bank and a wide one play at about one level, and so does the
+   * cluster closing up or spreading out, up to NOTCH_MAX_MAKEUP: a wide bank an octave apart takes
+   * out more than that can give back, and is quieter.
+   */
+  _setNotches(hz, resonance) {
+    const r = Math.min(1, Math.max(0, resonance));
+    const k = notchDamping(r);
+    const depth = NOTCH_DEPTH;
+    const ratio = notchRatio(this.front);
+    const sr = this.sampleRate;
+    const top = sr * NOTCH_TOP;
+    const fadeFrom = sr * NOTCH_FADE_FROM;
+    let f = Math.max(MIN_CUTOFF_HZ, hz);
+    let kept = 0;
+    for (let i = 0; i < NOTCH_COUNT; i++) {
+      const fade = f <= fadeFrom ? 1 : f >= top ? 0 : (top - f) / (top - fadeFrom);
+      const d = depth * fade;
+      this.notchDepth[i] = d;
+      kept += d * (2 - d);
+      this.notches[i].setDamping(Math.min(top, f), k);
+      f *= ratio;
+    }
+    const loss = (notchLossAt(r, this.front) * kept) / (NOTCH_COUNT * depth * (2 - depth));
+    this.notchMakeup = notchMakeupFor(loss);
+    // Drive is the level INTO the bank and is taken back off at its output: what it changes is how
+    // hard the bands saturate and grab, not how loud the passband is. A bank of notches passes most
+    // of a sound untouched, so a drive left on its output would be a volume knob eight times over.
+    this.notchGain = this.notchMakeup / Math.max(1, this.formantDrive);
+    this.notchLimit = NOTCH_HEADROOM / k;
+    this.notchGrab = Math.min(1, Math.max(0, (this.formantDrive - 1) / NOTCH_GRAB_DRIVE_RANGE));
   }
 
   /** The anti-resonance's notch: `depth` 0..1 at `hz`. Starts from rest whenever it comes in. */
@@ -491,10 +738,22 @@ export class MultiFilter {
     this.combFb = other.combFb;
     for (let i = 0; i < ALLPASS_STAGES; i++) this.allpass[i].a = other.allpass[i].a;
     this.apGain = other.apGain;
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < FORMANT_PEAKS; i++) {
       this.formant[i].follow(other.formant[i]);
       this.formantGain[i] = other.formantGain[i];
+      this.formantLimit[i] = other.formantLimit[i];
     }
+    this.formantDrive = other.formantDrive;
+    this.front = other.front;
+    this.openness = other.openness;
+    for (let i = 0; i < NOTCH_COUNT; i++) {
+      this.notches[i].follow(other.notches[i]);
+      this.notchDepth[i] = other.notchDepth[i];
+    }
+    this.notchLimit = other.notchLimit;
+    this.notchMakeup = other.notchMakeup;
+    this.notchGain = other.notchGain;
+    this.notchGrab = other.notchGrab;
   }
 
   /** Reads the comb line `len` samples back, interpolated, so a swept pitch glides. */
@@ -555,9 +814,55 @@ export class MultiFilter {
         return (x + y * this.apMix) * 0.5;
       }
       case MODE.formant: {
+        // Drive is the level into the peaks, and each peak's first integrator - the one that
+        // holds its ringing - saturates at its limit, so a driven or ringing vowel growls and
+        // compresses rather than climbing without end.
+        const u = x * this.formantDrive;
         let y = 0;
-        for (let i = 0; i < 3; i++) y += this.formant[i].next(x, 2) * this.formantGain[i];
-        return y * 1.4;
+        for (let i = 0; i < FORMANT_PEAKS; i++) {
+          const f = this.formant[i];
+          const v3 = u - f.ic2;
+          const v1 = f.a1 * f.ic1 + f.a2 * v3;
+          const v2 = f.ic2 + f.a2 * f.ic1 + f.a3 * v3;
+          const limit = this.formantLimit[i];
+          f.ic1 = limit * softClip((2 * v1 - f.ic1) / limit);
+          f.ic2 = 2 * v2 - f.ic2;
+          y += v1 * f.k * this.formantGain[i];
+        }
+        return y;
+      }
+      case MODE.notches: {
+        // Each section takes out its band - u - d·k·bp, a notch d of the way to a full one - from
+        // what the one below left. The band state saturates at the limit, and with Drive past one
+        // a loud band narrows its own notch (NOTCH_GRAB_THRESHOLD), retuned here per sample from
+        // the state as the last sample left it.
+        let u = x * this.formantDrive;
+        const limit = this.notchLimit;
+        const grab = this.notchGrab;
+        for (let i = 0; i < NOTCH_COUNT; i++) {
+          const f = this.notches[i];
+          let k = f.k;
+          let a1 = f.a1;
+          let a2 = f.a2;
+          let a3 = f.a3;
+          if (grab > 0) {
+            const e = Math.abs(f.ic1) / limit;
+            if (e > NOTCH_GRAB_THRESHOLD) {
+              k *= 1 - grab * (1 - 0.5 * k) * ((e - NOTCH_GRAB_THRESHOLD) / e);
+              const g = f.g;
+              a1 = 1 / (1 + g * (g + k));
+              a2 = g * a1;
+              a3 = g * a2;
+            }
+          }
+          const v3 = u - f.ic2;
+          const v1 = a1 * f.ic1 + a2 * v3;
+          const v2 = f.ic2 + a2 * f.ic1 + a3 * v3;
+          f.ic1 = limit * notchSaturate((2 * v1 - f.ic1) / limit);
+          f.ic2 = 2 * v2 - f.ic2;
+          u -= this.notchDepth[i] * k * v1;
+        }
+        return u * this.notchGain;
       }
       case MODE.highpass:
         return this.svf[0].next(x, 1);

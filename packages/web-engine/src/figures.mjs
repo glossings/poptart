@@ -23,7 +23,8 @@ import { curveShape } from './dsp/adsr.mjs';
 import { gainComputer } from './devices/compressor.mjs';
 import { drawnWindow, grainWindow } from './devices/granular.mjs';
 import { BIQUAD_TYPES, biquadMagnitude, biquadSections, sectionCoefficients } from './dsp/biquad.mjs';
-import { DRIVEN_MODES, FILTER_MODES, MultiFilter } from './dsp/filters.mjs';
+import { FILTER_MODES, MultiFilter } from './dsp/filters.mjs';
+import { ANALOG_MODELS } from './dsp/analog.mjs';
 import { fillUnison } from './dsp/oscillator.mjs';
 import { WARP_MODES, crossModOf, warpPhase } from './dsp/warp.mjs';
 import { SHAPER_MODES, autoGainFor, harmonicsOf, shape } from './dsp/shapers.mjs';
@@ -142,7 +143,7 @@ export function subsumedParams(descriptor) {
 }
 
 function figureData(descriptor, figure, values, opts) {
-  const { sampleRate = NOMINAL_RATE, tables = null, modulated = new Map(), extras = null, waves = null, shapes = null, report = null } = opts;
+  const { sampleRate = NOMINAL_RATE, tables = null, modulated = new Map(), extras = null, waves = null, shapes = null, lists = null, report = null } = opts;
   // The tempo the device is running at, for a picture on the beat grid. A panel built with no
   // engine behind it draws at the engine's own default.
   const bpm = Number.isFinite(opts.bpm) && opts.bpm > 0 ? opts.bpm : NOMINAL_BPM;
@@ -199,7 +200,7 @@ function figureData(descriptor, figure, values, opts) {
     case 'echoes': return { ...common, ...echoesFigure(read, bpm) };
     case 'repeats': return { ...common, ...repeatsFigure(read, bpm) };
     case 'chirps': return { ...common, ...chirpsFigure(read, sampleRate) };
-    case 'cloud': return { ...common, ...cloudFigure(read, bpm) };
+    case 'cloud': return { ...common, ...cloudFigure(read, bpm, listIn(lists, figure, 'scale', read)) };
     case 'tailmap': return { ...common, ...tailMapFigure(read, sampleRate) };
     case 'sweep': return { ...common, ...sweepFigure(figure, read, descriptor, bpm, report) };
     case 'duck': return { ...common, ...duckFigure(read, bpm, report) };
@@ -368,21 +369,36 @@ function responseFigure(read, sampleRate, descriptor) {
   const resonance = Math.min(1, Math.max(descriptor?.id === ANALOG.id ? 0 : -1, read('resonance') ?? 0));
   const modeName = FILTER_MODES[mode] ?? FILTER_MODES[0];
   const morph = read('morph') ?? 0;
+  const open = read('open') ?? 0.5;
 
   // ONE REAL FILTER, TUNED. Every coefficient below is read off it rather than recomputed here:
   // the prewarp, the resonance mapping, the cutoff clamps, the comb's delay length, the vowel
-  // the formant bank blended to. A mode this does not know how to evaluate would draw the wrong
+  // the vowel the formant bank is on. A mode this does not know how to evaluate would draw the wrong
   // picture, which is why `transfer` covers all of them and the test walks the whole list.
   const filter = new MultiFilter(sampleRate);
   filter.morph = morph;
+  filter.open = open;
   filter.setCutoff(cutoff, resonance, mode);
 
   const { lowHz, highHz } = RESPONSE_RANGE;
   const top = Math.min(highHz, sampleRate * 0.5);
   const points = new Array(RESPONSE_POINTS);
+  const step = Math.pow(top / lowHz, 1 / (RESPONSE_POINTS - 1));
+  const holes = holesOf(filter, modeName, sampleRate);
   for (let i = 0; i < RESPONSE_POINTS; i++) {
     const hz = lowHz * Math.pow(top / lowHz, i / (RESPONSE_POINTS - 1));
-    points[i] = { hz, db: toDb(cAbs(transfer(filter, modeName, hz, sampleRate)), RESPONSE_RANGE) };
+    let mag = cAbs(transfer(filter, modeName, hz, sampleRate));
+    // EACH POINT STANDS FOR ITS SPAN, NOT ITS ONE FREQUENCY. A deep, narrow hole between two points
+    // was drawn as deep as wherever the nearer point happened to land on its slope, so moving the
+    // cutoff a hair slid the hole across the grid and its bottom jumped from frame to frame - the
+    // flicker at the bottom of the notches. A hole whose center falls in this point's half-step
+    // either side is evaluated at its center, and the point takes the lowest of the two.
+    const lo = hz / Math.sqrt(step);
+    const hi = hz * Math.sqrt(step);
+    for (const at of holes) {
+      if (at >= lo && at < hi) mag = Math.min(mag, cAbs(transfer(filter, modeName, at, sampleRate)));
+    }
+    points[i] = { hz, db: toDb(mag, RESPONSE_RANGE) };
   }
 
   // Where the corner is, for the line the panel draws through it: the frequency the filter took,
@@ -448,7 +464,7 @@ function transfer(filter, modeName, hz, sampleRate) {
 
 function transferRaw(filter, modeName, hz, sampleRate) {
   // The circuit models answer for themselves, from the equations they run.
-  if (DRIVEN_MODES.includes(modeName)) return filter.analog.transfer(hz);
+  if (ANALOG_MODELS.includes(modeName)) return filter.analog.transfer(hz);
   const omega = (2 * Math.PI * hz) / sampleRate;
   const t = Math.tan((Math.PI * hz) / sampleRate);
   const svf = filter.svf[0];
@@ -504,21 +520,49 @@ function transferRaw(filter, modeName, hz, sampleRate) {
       return cScale(cAdd(ONE, cScale(cDiv(chain, loop), filter.apMix)), 0.5);
     }
     case 'formant': {
+      // The five peaks, each normalized to its own height and mixed in at its signed gain, as
+      // the bank sums them. Drive's saturation is left out, as it is for the circuits.
       let sum = { re: 0, im: 0 };
-      for (let i = 0; i < 3; i++) {
+      for (let i = 0; i < filter.formant.length; i++) {
         const band = filter.formant[i];
-        sum = cAdd(sum, cScale(svfResponse(t / band.g, band.k, 'bandpass'), filter.formantGain[i]));
+        sum = cAdd(sum, cScale(svfResponse(t / band.g, band.k, 'bandpass'), band.k * filter.formantGain[i]));
       }
-      return cScale(sum, 1.4);
+      return sum;
+    }
+    case 'notches': {
+      // Six notches in series, each the signal less d·k times its band, then the makeup. The
+      // grab and the saturation are Drive's nonlinearity and are left out, as they are above.
+      let h = { re: filter.notchMakeup, im: 0 };
+      for (let i = 0; i < filter.notches.length; i++) {
+        const section = filter.notches[i];
+        const band = svfResponse(t / section.g, section.k, 'bandpass');
+        h = cMul(h, cAdd(ONE, cScale(band, -filter.notchDepth[i] * section.k)));
+      }
+      return h;
     }
     default:
       return svfResponse(w, k, 'lowpass');
   }
 }
 
+/**
+ * Where the tuned filter has a hole - a notch's center, the anti-resonance's - as frequencies the
+ * picture has to land on exactly rather than between its points (see responseFigure).
+ */
+function holesOf(filter, modeName, sampleRate) {
+  const centerOf = (svf) => (Math.atan(svf.g) * sampleRate) / Math.PI;
+  const holes = [];
+  if (filter.dipDepth > 0) holes.push(centerOf(filter.dip));
+  if (modeName === 'notch') holes.push(centerOf(filter.svf[0]));
+  if (modeName === 'notches') {
+    filter.notches.forEach((section, i) => { if (filter.notchDepth[i] > 0) holes.push(centerOf(section)); });
+  }
+  return holes;
+}
+
 /** The frequency the tuned filter is actually pointing at, for the line drawn through it. */
 function cornerOf(filter, modeName, cutoff, sampleRate) {
-  if (DRIVEN_MODES.includes(modeName)) return filter.analog.tuned;
+  if (ANALOG_MODELS.includes(modeName)) return filter.analog.tuned;
   switch (modeName) {
     case 'lowpass 6':
     case 'highpass 6':
@@ -532,8 +576,11 @@ function cornerOf(filter, modeName, cutoff, sampleRate) {
       return (Math.atan((1 + a) / (1 - a)) * sampleRate) / Math.PI;
     }
     case 'formant':
-      // The bank has three; the line marks the one that carries the vowel.
+      // The bank has five; the line marks the first, which the vowel's height moves.
       return (Math.atan(filter.formant[0].g) * sampleRate) / Math.PI;
+    case 'notches':
+      // The lowest notch, which is the one Cutoff names.
+      return (Math.atan(filter.notches[0].g) * sampleRate) / Math.PI;
     default:
       return (Math.atan(filter.svf[0].g) * sampleRate) / Math.PI;
   }
@@ -1245,21 +1292,35 @@ const CLOUD_RANGE = Object.freeze({ lowSt: -36, highSt: 36 });
  * grainEchoCloud): the grains of each repeat over time and pitch. The time is the synced one
  * when Sync names a division, as the processor reads it.
  */
-function cloudFigure(read, bpm) {
+function cloudFigure(read, bpm, scale = null) {
   const sync = Math.round(read('sync') ?? 0);
   const time = Math.min(GRAINECHO_TIME_MAX, syncedSeconds(sync, bpm, read('time') ?? 0.25));
   const pitch = read('pitch') ?? 0;
   const cloud = grainEchoCloud({
     time,
     size: read('size') ?? 80,
+    randomsize: read('randomsize') ?? 0,
     density: read('density') ?? 20,
     pitch,
     random: read('random') ?? 0,
+    scale,
     spray: read('spray') ?? 0.2,
     feedback: read('feedback') ?? 0.3,
     spread: read('spread') ?? 0.5,
   });
   return { ...cloud, range: CLOUD_RANGE, time, pitch, synced: !isFree(sync) };
+}
+
+/**
+ * The list a control that takes one is pointed at, as the engine handed it to the device: `lists`
+ * is by control id, then option slot (the engines' deviceState and deviceSlot). Null for none.
+ */
+function listIn(lists, figure, role, read) {
+  const id = figure.params[role];
+  if (!id || !lists?.[id]) return null;
+  const slot = Math.round(read(role) ?? 0);
+  const list = slot >= 1 ? lists[id][slot] : null;
+  return Array.isArray(list) || ArrayBuffer.isView(list) ? list : null;
 }
 
 /** The longest delay the grain processor reads back (its GRAIN_MAX_SEC, with its margin). */

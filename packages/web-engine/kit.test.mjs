@@ -76,7 +76,8 @@ const maxDiff = (a, b) => a.reduce((m, v, i) => Math.max(m, Math.abs(v - b[i])),
 test('the fields are the Drum\'s sound controls and a level, in the agreed order, each in the Drum\'s range', () => {
   assert.deepEqual([...KIT_FIELDS], [
     'pitch', 'material', 'edge', 'decay', 'ring', 'drop', 'click', 'noise', 'noisetone', 'noiselength',
-    'noisetail', 'stutter', 'fm', 'fmratio', 'cutoff', 'resonance', 'filtersweep', 'filterdecay', 'drive', 'level',
+    'noisetail', 'stutter', 'fm', 'fmratio', 'cutoff', 'resonance', 'filtersweep', 'filterdecay', 'drive',
+    'droptime', 'fmdecay', 'fmsnap', 'fmfeedback', 'fmnoise', 'fm2', 'fm2ratio', 'algorithm', 'level',
   ]);
   KIT_FIELDS.forEach((id, f) => {
     const p = DRUM.params.find((one) => one.id === id);
@@ -172,10 +173,13 @@ test('with Spread and Drift at zero, every sound is the Drum struck with it, to 
 test('a Sounds list sets each sound value by value, in the agreed order', () => {
   // Every sound set, sound 3 to something of its own.
   const values = KIT_SOUNDS.flatMap((s) => [...s]);
-  const mine = [12, 0.3, 0.6, 0.5, 0.4, 3, 0.7, 0.4, 2000, 0.1, 0.2, 0.3, 0.2, 2, 3000, 0.4, 12, 0.05, 0.3, 1];
-  values.splice(2 * 20, 20, ...mine);
+  const mine = [12, 0.3, 0.6, 0.5, 0.4, 3, 0.7, 0.4, 2000, 0.1, 0.2, 0.3, 0.2, 2.3, 3000, 0.4, 12, 0.05, 0.3,
+    0.02, 0.15, 0, 0.3, 0.4, 0.5, 3.5, 2, 1];
+  const n = KIT_FIELDS.length;
+  assert.equal(mine.length, n);
+  values.splice(2 * n, n, ...mine);
   const table = list(values);
-  for (let f = 0; f < 20; f++) assert.equal(kitValue(table, 2, f), Math.fround(mine[f]), KIT_FIELDS[f]);
+  for (let f = 0; f < n; f++) assert.equal(kitValue(table, 2, f), Math.fround(mine[f]), KIT_FIELDS[f]);
   const kit = renderKit({ ...STILL, level: 0.5 }, { table, hits: [{ at: 0, note: 60, velocity: 1 }] }).L;
   const drum = renderDrum(mine.map(Math.fround), 0.5).L;
   assert.ok(same(kit, drum), `the listed sound differs from the Drum by ${maxDiff(kit, drum)}`);
@@ -183,7 +187,8 @@ test('a Sounds list sets each sound value by value, in the agreed order', () => 
 
 test('a short list sets what it reaches and leaves the rest of the kit as it was', () => {
   // Sound 1 whole, and the first four fields of sound 2.
-  const values = [5, 0.9, 0.1, 0.3, 0.2, 1, 0.5, 0.2, 4000, 0.05, 0, 0, 0, 1, 20000, 0, 0, 0.2, 0, 1, 7, 0.4, 0.5, 0.2];
+  const values = [5, 0.9, 0.1, 0.3, 0.2, 1, 0.5, 0.2, 4000, 0.05, 0, 0, 0, 1, 20000, 0, 0, 0.2, 0, 0.036, 0.2, 1, 0, 0, 0, 1, 0, 1, 7, 0.4, 0.5, 0.2];
+  assert.equal(values.length, KIT_FIELDS.length + 4);
   const table = list(values);
   assert.equal(kitValue(table, 0, 0), 5);
   assert.equal(kitValue(table, 1, 3), Math.fround(0.2));
@@ -307,4 +312,22 @@ test('two hits on the same sample can be two different sounds', () => {
   // seeded one step on; compare levels, not samples.
   assert.ok(peak(both) > Math.max(peak(one), peak(other)) * 0.9);
   assert.ok(!same(both, one) && !same(both, other));
+});
+
+test('Spread and Drift stretch Drop Time as far as they stretch Decay', () => {
+  // Struck with what the hit carried: the ratio of Drop Time to Decay is the sound's own.
+  const kit = new KitSynth(SR);
+  kit.setParams({ ...KIT_DEFAULTS, spread: 1, drift: 1 });
+  const seen = [];
+  const noteOn = kit.voices[0].constructor.prototype.noteOn;
+  for (const v of kit.voices) v.noteOn = function (note, velocity, seed, h, sample, gain) { seen.push({ ...h }); return noteOn.call(this, note, velocity, seed, h, sample, gain); };
+  for (let s = 0; s < 8; s++) kit.queueNoteOn(36 + 12 * s, 1, s * 3);
+  kit.process(new Float32Array(BLOCK), new Float32Array(BLOCK), BLOCK);
+  assert.equal(seen.length, 8);
+  seen.forEach((h, s) => {
+    const stored = KIT_SOUNDS[s];
+    const want = stored[KIT_FIELDS.indexOf('droptime')] / stored[KIT_FIELDS.indexOf('decay')];
+    assert.ok(Math.abs(h.droptime / h.decay - want) < 1e-9, `sound ${s + 1}: Drop Time moved with Decay`);
+    assert.notEqual(h.decay, stored[KIT_FIELDS.indexOf('decay')], `sound ${s + 1}: Spread moved Decay`);
+  });
 });

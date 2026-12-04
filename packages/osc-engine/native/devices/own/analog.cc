@@ -331,6 +331,7 @@ struct Voice {
         const double semis = c.ctl(ids::keytrack, j) * (nt - kTrackNote) + amount * fenv;
         filter.setDrive(c.ctl(ids::drive, j));
         filter.setMorph(c.ctl(ids::morph, j));
+        filter.setOpen(c.ctl(ids::open, j));
         filter.setCutoff(c.ctl(ids::cutoff, j) * cut * std::pow(2.0, semis / 12), c.ctl(ids::resonance, j), mode);
         y = filter.next(x, mode);
 

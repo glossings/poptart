@@ -351,7 +351,7 @@ const API_DOCS = {
     kind: 'method',
     sig: 'bands(freqs, ...branches)',
     desc: 'Splits the signal into bands at the given frequencies in Hz, one branch per band.',
-    eg: '.bands([250], (low) => low, (high) => high.fx("Distort"))',
+    eg: '.bands([250], (low) => low, (high) => high.fx("Distort").param("Auto Gain", 1))',
   },
   bsend: { kind: 'method', sig: 'bsend(name, amount)', desc: 'Sends the track\'s output to a named bus and silences its own output.', eg: '.bsend("reverb")' },
   vel: {

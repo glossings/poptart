@@ -382,3 +382,36 @@ test('the built-in kits: eight sounds each, every name a sound, every setting in
     seen.add(key);
   }
 });
+
+test('a setting not written follows the old rule: Drop Time from Decay, FM Decay from Filter Decay, FM Snap off', () => {
+  for (const name of ['rim_2c9', 'bell', 'zip_rvb', 'boom_1a', 'tick']) {
+    for (const decay of [1, 0.4, 2.5, 40]) {
+      const list = kitSoundsList([name], { decay });
+      const s = Object.fromEntries(KIT_FIELDS.map((k) => [k, at(list, 0, k)]));
+      assert.ok(Math.abs(s.droptime - 0.12 * s.decay) < 1e-12, `${name} x${decay}: Drop Time is 0.12 of the Decay it plays with`);
+      assert.equal(s.fmdecay, s.filterdecay, `${name} x${decay}: FM Decay is its Filter Decay`);
+      assert.equal(s.fmsnap, 0);
+      assert.deepEqual([s.fmfeedback, s.fmnoise, s.fm2, s.fm2ratio, s.algorithm], [0, 0, 0, 1, 0]);
+    }
+  }
+  // Written, a setting is the sound's own, and the kit's decay scales the written times too.
+  const list = kitSoundsList(['bell'], { overrides: [{ droptime: 0.2, fmdecay: 0.5, fmsnap: 1, algorithm: 'pair', fm2: 0.4 }], decay: 2 });
+  assert.equal(at(list, 0, 'droptime'), 0.4);
+  assert.equal(at(list, 0, 'fmdecay'), 1);
+  assert.equal(at(list, 0, 'fmsnap'), 1);
+  assert.equal(at(list, 0, 'algorithm'), 2, 'an Algorithm by its name');
+  assert.equal(kitSound('bell', { algorithm: 1 }).algorithm, 1, 'or its index');
+  assert.equal(kitSound('bell', { algorithm: 'loop' }).algorithm, 0, 'an unknown name is left out');
+  assert.equal(kitSound('zip', { drop: 40 }).drop, 40, 'Drop reaches 48');
+});
+
+test('the digital kit is FM all through, one sound an octave', () => {
+  const { KIT_PRESETS } = core;
+  const kit = KIT_PRESETS.digital;
+  assert.ok(kit, 'ships digital');
+  assert.ok(kit.sounds.every((s) => (s.settings.fm ?? 0) > 0), 'every sound has FM');
+  const list = kitSoundsList(kit.sounds.map((s) => s.name), { overrides: kit.sounds.map((s) => s.settings) });
+  assert.equal(list.length, KIT_SOUNDS * KIT_FIELDS.length);
+  assert.equal(at(list, 5, 'algorithm'), 2, 'a two-tone blip');
+  assert.equal(at(list, 2, 'fmsnap'), 0, 'a metal hat between the ratios');
+});

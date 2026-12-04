@@ -473,6 +473,42 @@ test('a change of curve is as smooth as the signal around it, at every oversampl
   }
 });
 
+test('a change of curve with the Feedback loop open is as smooth as one with it closed', () => {
+  // The loop is scaled by the steepest the curve gets, so a change of curve changes the scaling:
+  // stepped, the feed jumped with it, a click at the switch thirty times the signal's own steepest
+  // step (harmonics into hard, Feedback -1). It is ramped now, and the loop's state - its lowpass and
+  // its DC blocker - carries through the fade. The switch is made on a block's edge and half way
+  // through a block (taken at the next edge), steep curves into flat ones and back.
+  const block = 128;
+  const tone = new Float64Array(block * 200).map((_, i) => 0.4 * Math.sin((2 * Math.PI * 130.8 * i) / SR));
+  const pairs = [['harmonics', 'fold'], ['fold', 'harmonics'], ['harmonics', 'hard'], ['sine', 'hard'], ['cheby', 'soft'],
+    ['soft', 'cheby'], ['wrap', 'diode'], ['chaos', 'stairs'], ['bitflip', 'tube'], ['westcoast', 'rectify']];
+  for (const [fromName, toName] of pairs) {
+    for (const feedback of [-1, 0, 1]) {
+      for (const oversample of [0, 2]) {
+        for (const midBlock of [false, true]) {
+          const fx = new DistortProcessor(SR, block);
+          const out = new Float32Array(tone.length);
+          const from = SHAPER_INDEX[fromName];
+          const to = SHAPER_INDEX[toName];
+          for (let b = 0; b < 200; b++) {
+            const mode = midBlock && b === 100 ? new Float32Array(block).map((_, i) => (i < 64 ? from : to)) : b < 100 ? from : to;
+            fx.process([tone.subarray(b * block, (b + 1) * block)], [out.subarray(b * block, (b + 1) * block)], block,
+              { ...defaultValues(DISTORT), autogain: 1, drive: 12, feedback, oversample, mode });
+          }
+          const step = (a, z) => { let m = 0; for (let i = a + 1; i < z; i++) m = Math.max(m, Math.abs(out[i] - out[i - 1])); return m; };
+          const S = 100 * block;
+          const steady = Math.max(step(S - 4800, S), step(S + 4800, out.length));
+          const at = step(S, S + 2400);
+          const where = `${fromName} to ${toName}, Feedback ${feedback}, oversample ${oversample}${midBlock ? ', mid-block' : ''}`;
+          assert.ok(at <= steady * 1.75, `${where}: steps ${at.toFixed(4)} against ${steady.toFixed(4)}`);
+          for (const v of out) assert.ok(Number.isFinite(v), `${where}: ${v} came out`);
+        }
+      }
+    }
+  }
+});
+
 /** A sine through Distort for a while; the second half of what comes out. */
 function tail(params, { hz = 220, amplitude = 0.4, blocks = 120, block = 128 } = {}) {
   const count = blocks * block;
@@ -490,18 +526,15 @@ test('harmonics is as loud as what goes in at every drive, not 12 dB under it', 
   // It was: its even terms put an offset on the curve that the level correction counted as
   // loudness and the DC blocker then removed.
   for (const drive of [0, 12, 24, 40]) {
-    const db = levelDb(tail({ mode: SHAPER_INDEX.harmonics, drive }));
+    const db = levelDb(tail({ mode: SHAPER_INDEX.harmonics, drive, autogain: 1 }));
     assert.ok(Math.abs(db) < 4, `harmonics at ${drive} dB of drive came out ${db.toFixed(1)} dB from the input`);
   }
 });
 
 test('with the auto gain on, every curve comes out within 6 dB of what goes in at a track\'s level', () => {
-  // The harmonic blend is left out: on a quiet signal its odd terms all but cancel the
-  // fundamental, and there is too little left to bring up (its own test is above).
   for (const [mode, name] of SHAPER_MODES.entries()) {
-    if (mode === SHAPER_INDEX.harmonics) continue;
     for (const drive of [0, 12, 24, 40]) {
-      const db = levelDb(tail({ mode, drive }, { amplitude: TRACK_LEVEL }));
+      const db = levelDb(tail({ mode, drive, autogain: 1 }, { amplitude: TRACK_LEVEL }));
       assert.ok(Math.abs(db) < 6, `${name} at ${drive} dB of drive came out ${db.toFixed(1)} dB from the input`);
     }
   }
@@ -516,7 +549,7 @@ test('the auto gain depends on the drive and not on the signal: a hit after sile
     const input = new Float32Array(count).map((_, i) => (i < SR ? 0 : amplitude * Math.sin((2 * Math.PI * 220 * (i - SR)) / SR)));
     const fx = new DistortProcessor(SR, block);
     const out = new Float32Array(count);
-    const params = { ...defaultValues(DISTORT), mode: SHAPER_INDEX.hard, drive: 30 };
+    const params = { ...defaultValues(DISTORT), mode: SHAPER_INDEX.hard, drive: 30, autogain: 1 };
     for (let at = 0; at < count; at += block) fx.process([input.subarray(at, at + block)], [out.subarray(at, at + block)], block, params);
     const window = (from) => rms(out.subarray(from, from + SR / 100));
     return { first: window(SR), settled: window(SR + SR / 4), out };
@@ -626,4 +659,266 @@ test('turning Character on cheby does not pop, even on silence', () => {
     }
     assert.ok(worst < 0.01, `at ${amplitude}, a step of ${worst.toFixed(4)} while the knob turned`);
   }
+});
+
+// ---- Feedback ---------------------------------------------------------------------------------
+
+test('at no Feedback the loop is not there: the curves and the device are what they were, to the bit', () => {
+  // Every curve with nothing fed back is the curve called without the loop, signed zeros and all.
+  for (const [mode, name] of SHAPER_MODES.entries()) {
+    for (const x of [-1.5, -0.3, -0, 0, 0.2, 0.9, 1.7]) {
+      for (const bias of [0, 0.25]) {
+        assert.ok(Object.is(shape(x, mode, 4, bias, 0.3, null, 0), shape(x, mode, 4, bias, 0.3)), `${name} at ${x} moved`);
+      }
+    }
+    assert.ok(Object.is(autoGainFor(mode, 4, 0.1, 0.3, null, TRACK_LEVEL, 0), autoGainFor(mode, 4, 0.1, 0.3)), `${name}'s correction moved`);
+  }
+  // And the device at 0 plays exactly what it plays for a song saved before there was a Feedback.
+  const input = sine(101, 0.5, 2048);
+  const without = (params) => {
+    const fx = new DistortProcessor(SR, 128);
+    const out = new Float32Array(2048);
+    const full = { ...defaultValues(DISTORT), ...params };
+    delete full.feedback;
+    for (let at = 0; at < 2048; at += 128) fx.process([input.subarray(at, at + 128)], [out.subarray(at, at + 128)], 128, full);
+    return out;
+  };
+  const settings = [{}, ...Object.values(DISTORT.presets), ...SHAPER_MODES.map((_, mode) => ({ mode, drive: 20, bias: 0.2, oversample: 2 }))];
+  for (const params of settings) {
+    const a = run({ ...params, feedback: 0 }, input, 2048);
+    const b = without(params);
+    for (let i = 0; i < a.length; i++) assert.ok(Object.is(a[i], b[i]), `${JSON.stringify(params)}: sample ${i} is ${a[i]}, not ${b[i]}`);
+  }
+});
+
+test('Feedback never runs away: every curve, any drive, either way, on a sine and on noise', () => {
+  // Every curve is bounded - none puts out more than two - and the loop's gain is kept under one, so
+  // the output stays a number in range: under four with the auto gain off (two, and the DC blocker's
+  // swing back from it), under eight with it on (a Chebyshev square law is boosted at a track's
+  // level and then driven harder; it reaches 3.7 at no Feedback).
+  const count = 2048;
+  let seed = 3;
+  const noise = new Float32Array(count).map(() => {
+    seed = (seed * 1103515245 + 12345) >>> 0;
+    return (seed / 4294967296 - 0.5);
+  });
+  const inputs = { sine: sine(37, 0.5, count), noise };
+  for (const [what, input] of Object.entries(inputs)) {
+    for (const [mode, name] of SHAPER_MODES.entries()) {
+      for (const drive of [0, 12, 24, 48]) {
+        for (const feedback of [-1, -0.5, 0.5, 1]) {
+          for (const oversample of [0, 2]) {
+            for (const autogain of [0, 1]) {
+              const out = run({ mode, drive, feedback, oversample, autogain }, input, count);
+              for (let i = 0; i < out.length; i++) {
+                assert.ok(Number.isFinite(out[i]) && Math.abs(out[i]) < (autogain ? 8 : 4),
+                  `${name} on ${what} at ${drive} dB, Feedback ${feedback}, oversample ${oversample}, auto gain ${autogain}: sample ${i} was ${out[i]}`);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+});
+
+test('with Feedback the output has no offset, however lopsided the loop', () => {
+  // A loop through an asymmetric curve walks off center, and one round a curve steeper than a
+  // straight line latches to one side; the DC blocker is in whenever the loop is open.
+  const count = SR;
+  let seed = 5;
+  const noise = new Float32Array(count).map(() => {
+    seed = (seed * 1103515245 + 12345) >>> 0;
+    return (seed / 4294967296 - 0.5);
+  });
+  const inputs = { sine: new Float32Array(count).map((_, i) => 0.5 * Math.sin((2 * Math.PI * 110 * i) / SR)), noise };
+  for (const [what, input] of Object.entries(inputs)) {
+    for (const [mode, name] of SHAPER_MODES.entries()) {
+      for (const feedback of [-1, 1]) {
+        for (const drive of [0, 24]) {
+          const out = run({ mode, drive, feedback, bias: 0.3, autogain: 0 }, input, count);
+          const settled = out.subarray(count / 2);
+          const mean = settled.reduce((a, v) => a + v, 0) / settled.length;
+          assert.ok(Math.abs(mean) < 0.005, `${name} on ${what} at ${drive} dB, Feedback ${feedback}: an offset of ${mean.toFixed(4)}`);
+        }
+      }
+    }
+  }
+});
+
+test('Feedback up and Feedback down are different sounds', () => {
+  // Up, the curve drives itself harder; down, it holds itself back. On the soft clip that is more
+  // and less distortion than with no loop; on the triangle fold, more and fewer folds.
+  const input = sine(37, 0.5);
+  const distortion = (params) => {
+    const { amp } = harmonicsOf(run({ autogain: 0, ...params }, input));
+    let over = 0;
+    for (let k = 2; k * 37 < amp.length; k++) over += amp[k * 37] ** 2;
+    return Math.sqrt(over) / amp[37];
+  };
+  for (const name of ['soft', 'hard', 'fold', 'sine']) {
+    const mode = SHAPER_INDEX[name];
+    const down = distortion({ mode, drive: 12, feedback: -0.5 });
+    const none = distortion({ mode, drive: 12, feedback: 0 });
+    const up = distortion({ mode, drive: 12, feedback: 0.5 });
+    assert.ok(down < none && none < up, `${name}: harmonics against the fundamental ${down.toFixed(3)} down, ${none.toFixed(3)} at 0, ${up.toFixed(3)} up`);
+  }
+});
+
+test('the auto gain holds the level as Feedback moves, on every curve', () => {
+  // The probe is played through the loop as the device plays it, so the correction follows the knob.
+  // One exception, the curve and not the loop: stairs at no drive, where Feedback down keeps a
+  // track-level signal on the zero tread and nothing comes out to correct.
+  for (const [mode, name] of SHAPER_MODES.entries()) {
+    for (const drive of [0, 12, 24, 40]) {
+      if (mode === SHAPER_INDEX.stairs && drive === 0) continue;
+      for (const feedback of [-1, -0.5, 0.5, 1]) {
+        for (const oversample of [0, 2]) {
+          const db = levelDb(tail({ mode, drive, feedback, oversample, autogain: 1 }, { amplitude: TRACK_LEVEL }));
+          assert.ok(Math.abs(db) < 1.5, `${name} at ${drive} dB, Feedback ${feedback}, oversample ${oversample}, came out ${db.toFixed(1)} dB from the input`);
+        }
+      }
+    }
+  }
+});
+
+test('a Bias does not pin the loop against the curve\'s ceiling', () => {
+  // Fed round a loop near a gain of one, an offset comes back ten times over: a Bias of 0.5 at full
+  // Feedback held a hard clip, a fold or a Chebyshev curve at its ceiling, and nothing came out. The
+  // loop blocks DC on what it brings back, so with a Bias the level is where it is with no loop.
+  // Left out are the settings where the Bias alone already parks the signal somewhere flat - the
+  // diode's lowered ceiling, rectify's flat side, harmonics on a stationary point - and stairs at no
+  // drive (see above).
+  for (const [mode, name] of SHAPER_MODES.entries()) {
+    if ([SHAPER_INDEX.diode, SHAPER_INDEX.rectify, SHAPER_INDEX.harmonics].includes(mode)) continue;
+    for (const drive of [0, 12, 24]) {
+      if (mode === SHAPER_INDEX.stairs && drive === 0) continue;
+      for (const bias of [-0.5, 0.5]) {
+        const still = levelDb(tail({ mode, drive, bias, autogain: 1 }, { amplitude: TRACK_LEVEL }));
+        for (const feedback of [-1, 1]) {
+          const db = levelDb(tail({ mode, drive, bias, feedback, autogain: 1 }, { amplitude: TRACK_LEVEL }));
+          assert.ok(Math.abs(db - still) < 1.5, `${name} at ${drive} dB, Bias ${bias}, Feedback ${feedback}: ${db.toFixed(1)} dB against ${still.toFixed(1)} with no loop`);
+        }
+      }
+    }
+  }
+});
+
+test('harmonics holds within a decibel at a track\'s level, at every drive, character and Feedback', () => {
+  // Its odd terms used to eat the fundamental of a quiet signal (T_3 is -3t near zero), so the auto
+  // gain hit its ceiling and harmonics came out 11 dB under the input at a track's level. They are
+  // turned to add to the note now, and the correction it needs stays under three.
+  for (let drive = 0; drive <= 48; drive += 6) {
+    for (const character of [0, 0.5, 1]) {
+      for (const feedback of [-1, 0, 1]) {
+        const db = levelDb(tail({ mode: SHAPER_INDEX.harmonics, drive, character, feedback, autogain: 1 }, { amplitude: TRACK_LEVEL }));
+        assert.ok(Math.abs(db) < 1.5, `harmonics at ${drive} dB, character ${character}, Feedback ${feedback}: ${db.toFixed(2)} dB`);
+      }
+    }
+    assert.ok(autoGainFor(SHAPER_INDEX.harmonics, Math.pow(10, drive / 20), 0, 0.5) < 3, `harmonics at ${drive} dB asked for more than a threefold correction`);
+  }
+  // And bounded: a full-scale sine comes out under two at every drive, corrected.
+  for (let drive = 0; drive <= 48; drive += 6) {
+    const out = run({ mode: SHAPER_INDEX.harmonics, drive, autogain: 1 }, sine(101, 1));
+    assert.ok(peak(out) < 2, `harmonics at ${drive} dB peaked at ${peak(out).toFixed(2)}`);
+  }
+});
+
+test('Auto Gain is off unless asked for, and every preset asks for it', () => {
+  assert.equal(findParam(DISTORT, 'autogain').default, 0);
+  for (const [name, preset] of Object.entries(DISTORT.presets)) assert.equal(preset.autogain, 1, `${name} was made with the auto gain on`);
+  const input = sine(101, TRACK_LEVEL);
+  const off = rms(run({ mode: SHAPER_INDEX.soft, drive: 24 }, input));
+  const on = rms(run({ mode: SHAPER_INDEX.soft, drive: 24, autogain: 1 }, input));
+  assert.ok(off > on * 3, `by default more drive should be louder: ${off.toFixed(3)} off, ${on.toFixed(3)} on`);
+});
+
+test('the loop dies away once the input stops, on every curve at every setting', () => {
+  // The loop's gain is under one, so what it holds is fixed by the input alone: no rattle at the
+  // Nyquist rate, no ring, nothing held up. What is left after the input stops is the DC blocker
+  // letting go of the offset the curve had while it played, as at no Feedback, and the loop's own
+  // blocker letting go of what it held: under -40 dB from 50 ms, under -75 dB from 100 ms.
+  const block = 128;
+  const on = Math.round((0.2 * SR) / block) * block;
+  const count = on + Math.round((0.15 * SR) / block) * block;
+  let seed = 9;
+  const inputs = {
+    sine: new Float32Array(count).map((_, i) => (i < on ? 0.5 * Math.sin((2 * Math.PI * 220 * i) / SR) : 0)),
+    noise: new Float32Array(count).map((_, i) => {
+      seed = (seed * 1103515245 + 12345) >>> 0;
+      return i < on ? seed / 4294967296 - 0.5 : 0;
+    }),
+  };
+  const level = (out, fromMs, toMs) => rms(out.subarray(on + (fromMs * SR) / 1000, on + (toMs * SR) / 1000));
+  for (const [what, input] of Object.entries(inputs)) {
+    for (const [mode, name] of SHAPER_MODES.entries()) {
+      for (const drive of [0, 12, 24, 48]) {
+        for (const feedback of [-1, 1]) {
+          for (const oversample of [0, 1, 2]) {
+            for (const bias of [0, 0.3]) {
+              const out = run({ mode, drive, feedback, oversample, bias }, input, count, block);
+              const at50 = level(out, 50, 100);
+              const at100 = level(out, 100, 150);
+              const where = `${name} on ${what} at ${drive} dB, Feedback ${feedback}, oversample ${oversample}, bias ${bias}`;
+              assert.ok(at50 < 0.01, `${where}: ${at50.toExponential(1)} rms 50 ms after the input stopped`);
+              assert.ok(at100 < 2e-4, `${where}: ${at100.toExponential(1)} rms 100 ms after the input stopped`);
+            }
+          }
+        }
+      }
+    }
+  }
+});
+
+test('a loop round a curve steeper than a straight line does not latch: a quiet signal still comes through', () => {
+  // Fed back whole, sine and cheby at full Feedback held themselves at one side, and a signal at a
+  // track's level could not move them: the output was a constant, which the DC blocker took away.
+  for (const name of ['sine', 'cheby', 'westcoast']) {
+    const mode = SHAPER_INDEX[name];
+    for (const feedback of [-1, 1]) {
+      for (const amplitude of [0.02, TRACK_LEVEL]) {
+        const db = levelDb(tail({ mode, drive: 0, feedback, autogain: 0 }, { amplitude }));
+        const still = levelDb(tail({ mode, drive: 0, autogain: 0 }, { amplitude }));
+        assert.ok(Number.isFinite(db), `${name} at Feedback ${feedback}, ${amplitude}: nothing came out`);
+        // Not held: no quieter than 12 dB under what no Feedback gives (Feedback up is louder - at
+        // full it is the loop's gain of ten around the curve's own slope).
+        assert.ok(db > still - 12, `${name} at Feedback ${feedback}, ${amplitude}: ${db.toFixed(1)} dB against ${still.toFixed(1)} at no Feedback`);
+      }
+    }
+  }
+});
+
+test('a NaN arriving from upstream does not stay in the Feedback loop for good', () => {
+  const fx = new DistortProcessor(SR, 128);
+  const params = { ...defaultValues(DISTORT), feedback: 0.7 };
+  const out = new Float32Array(128);
+  fx.process([new Float32Array(128).fill(NaN)], [out], 128, params);
+  const clean = new Float32Array(128).map((_, i) => Math.sin(i * 0.2) * 0.5);
+  fx.process([clean], [out], 128, params);
+  fx.process([clean], [out], 128, params);
+  for (let i = 0; i < 128; i++) assert.ok(Number.isFinite(out[i]), `sample ${i} was still ${out[i]}`);
+});
+
+test('a moving Bias that lands on exactly 0 at a block\'s start keeps the DC blocker in', () => {
+  // An lfo on Bias crosses zero on a block boundary now and then. Read only at the block's start,
+  // that block switched the blocker out and faded it back: a low bump ten milliseconds long.
+  const block = 128;
+  const blocks = 60;
+  const input = sine(101, 0.3, block * blocks);
+  const render = (start) => {
+    const fx = new DistortProcessor(SR, block);
+    const out = new Float32Array(block * blocks);
+    for (let b = 0; b < blocks; b++) {
+      // A slow swing that is exactly `start` at the first sample of block 30.
+      const bias = new Float32Array(block).map((_, i) => 0.4 * Math.sin((b * block + i - 30 * block) * 0.0005));
+      if (b === 30) bias[0] = start;
+      fx.process([input.subarray(b * block, (b + 1) * block)], [out.subarray(b * block, (b + 1) * block)], block, { ...defaultValues(DISTORT), mode: SHAPER_INDEX.soft, drive: 12, bias });
+    }
+    return out;
+  };
+  const exact = render(0);
+  const near = render(1e-9);
+  let worst = 0;
+  for (let i = 0; i < exact.length; i++) worst = Math.max(worst, Math.abs(exact[i] - near[i]));
+  assert.ok(worst < 1e-6, `a Bias of exactly 0 at a block's start moved the output by ${worst.toExponential(2)}`);
 });

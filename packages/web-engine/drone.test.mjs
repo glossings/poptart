@@ -87,7 +87,7 @@ test('the controls are the approved ones, in their groups', () => {
     'Shape', 'Stack', 'Chord', 'Detune', 'Drift', 'Sub',
     'Cross', 'Ring', 'Feedback', 'Env > FM',
     'Attack', 'Release',
-    'Filter Type', 'Cutoff', 'Resonance', 'Drive',
+    'Filter Type', 'Cutoff', 'Resonance', 'Drive', 'Morph', 'Open',
     'Noise', 'Noise Width',
     'Motion', 'Motion Rate',
     'Delay Mode', 'Delay Time', 'Delay Feedback', 'Delay Tone', 'Delay Mod', 'Delay Mix',

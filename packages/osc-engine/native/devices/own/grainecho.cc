@@ -6,9 +6,19 @@
 // overlap and DC-blocked before they are heard or fed back, and what is heard is lifted by as
 // much as the grains canceled. Freeze stops the writing and stands the write head still, so the
 // grains go on reading what the buffer caught.
+//
+// Scale moves each grain's transposition onto the nearest step of a scale, counted from its root
+// (the lower step when two are as near); the scale arrives as a list in an option slot, as the
+// Resonator's does. Random Size varies each grain's length evenly on a log scale, from
+// Size / (1 + 3r) to Size * (1 + 3r), with one more draw made only when it is above 0, and the
+// grains are divided by as much as their deeper overlap is louder. Follow Pitch snaps the note
+// a grain lands on instead, from YIN's pitch (dsp/yin.h, VocalShift's) of the buffer where it
+// starts reading, falling back to the interval where there is none. Both are the browser's own rules: see grainecho.mjs's header.
 
 #include "own/pd-own.h"
 #include "own/dsp/sync.h"
+#include "own/dsp/filterbank.h"
+#include "own/dsp/yin.h"
 #include "pd-own-ids.h"
 
 namespace pd_GrainEcho {
@@ -28,6 +38,50 @@ constexpr double kMatchMax = 32.0;
 constexpr double kFreezeSec = 0.01;
 /** Four seconds at 96 kHz. Above that rate the buffer stops growing and the delay is shorter. */
 constexpr int kCapacity = 384000;
+/** How far Random Size reaches: at 1, a grain is from a quarter of Size to four times it. */
+constexpr double kSizeReach = 3.0;
+/** Follow Pitch's tracker: samples averaged into one, how often it measures, and its range. */
+constexpr int kFollowDecimate = 4;
+constexpr double kFollowHopSec = 0.01;
+constexpr double kFollowLowHz = 50;
+constexpr double kFollowHighHz = 1500;
+/** A pitch is only trusted under this aperiodicity (YIN's dip): stricter than VocalShift. */
+constexpr double kFollowVoiced = 0.2;
+/** Room for the tracker up to a rate of 204.8 kHz, and for a measurement per hop of the buffer. */
+constexpr int kFollowMaxLags = 1024;
+constexpr int kFollowRing = 4096;
+constexpr int kFollowMaxHops = 1024;
+
+/** A transposition moved to the nearest step of a scale [root, period, interval...] (snapToScale). */
+inline double snapToScale(double st, const ListRef* table) {
+  if (!table || !table->table || table->count < 3) return st;
+  const double period = table->table[1];
+  if (!(period > 0)) return st;
+  double best = st;
+  double dist = INFINITY;
+  for (int i = 2; i < table->count; ++i) {
+    const double step = table->table[i];
+    const double pt = step + std::floor((st - step) / period + 0.5) * period;
+    const double d = std::fabs(pt - st);
+    if (d < dist || (d == dist && pt < best)) { best = pt; dist = d; }
+  }
+  return best;
+}
+
+/** How far a grain's length may stray either way at Random Size `r`, as a ratio. */
+inline double sizeReach(double r) { return 1 + kSizeReach * r; }
+
+/** The mean length of grains drawn at Random Size `r`, as a share of Size: exactly 1 at 0. */
+inline double sizeMean(double r) {
+  if (!(r > 0)) return 1;
+  const double a = sizeReach(r);
+  return (a - 1 / a) / (2 * std::log(a));
+}
+
+/** How loud Hann grains overlapping `o` deep are, as power (overlapPower in grainecho.mjs). */
+inline double overlapPower(double o) { return 0.375 * o + 0.25 * o * o; }
+
+inline double unit(double v) { return v < 0 ? 0 : (v > 1 ? 1 : v); }
 
 /** One grain: where it reads, how far through it is, its rate and pan. */
 struct DelayGrain {
@@ -55,6 +109,17 @@ struct Device : pd_own::Device<ids::kCount> {
   double heard = 0, whole = 0;
   double hold = 0;       // how far the writing is stopped (Freeze), 0..1
   double holdStep = 1;
+  ListSlots scales;
+  // Follow Pitch (see grainecho.mjs).
+  double fRing[kFollowRing] = { 0 };
+  double fCm[kFollowMaxLags + 1] = { 0 };
+  double fWin[2 * kFollowMaxLags] = { 0 };
+  double pitchAt[kFollowMaxHops] = { 0 };
+  int64_t fLags = 0, fLo = 2, fMask = 0, fM = 0;
+  double fSum = 0;
+  int fPhase = 0;
+  int hop = 1, hopPhase = 0;
+  double lastPitch = 0;
 
   void pd_init(double sr) {
     sampleRate = sr;
@@ -72,6 +137,77 @@ struct Device : pd_own::Device<ids::kCount> {
     heard = 0; whole = 0;
     hold = 0;
     holdStep = 1.0 / (kFreezeSec * sr);
+    scales.slots.reserve(2, [](ListRef&) {});
+    fLags = static_cast<int64_t>(std::floor(sr / kFollowLowHz / kFollowDecimate));
+    if (fLags > kFollowMaxLags) fLags = kFollowMaxLags;
+    fLo = std::max<int64_t>(2, static_cast<int64_t>(std::floor(std::ceil(sr / kFollowHighHz) / kFollowDecimate)));
+    int64_t ring = 256;
+    while (ring < 4 * fLags) ring *= 2;
+    fMask = ring - 1;
+    for (auto& v : fRing) v = 0;
+    for (auto& v : pitchAt) v = 0;
+    fM = 0; fSum = 0; fPhase = 0;
+    hop = std::max(1, static_cast<int>(jsRound(kFollowHopSec * sr)));
+    while (static_cast<int>(std::ceil(static_cast<double>(size) / hop)) > kFollowMaxHops) hop += 1;
+    hopPhase = 0;
+    lastPitch = 0;
+  }
+
+  /** One written frame into the tracker, and a measurement every hop. */
+  void follow(double l, double r) {
+    fSum += (l + r) * 0.5;
+    if (++fPhase == kFollowDecimate) {
+      fRing[fM & fMask] = fSum / kFollowDecimate;
+      fM += 1;
+      fSum = 0;
+      fPhase = 0;
+    }
+    if (++hopPhase == hop) {
+      hopPhase = 0;
+      const double exact = yinLag(fRing, fMask, fM, fLags, fLo, fCm, fWin, kFollowVoiced);
+      const double period = exact < 0 ? 0 : exact * kFollowDecimate;
+      // Kept where the window it measured is centered: half of it behind the head.
+      const int64_t center = (static_cast<int64_t>(write) - fLags * kFollowDecimate + static_cast<int64_t>(size) * 4) % size;
+      pitchAt[center / hop] = period;
+      lastPitch = period;
+    }
+  }
+
+  /** The pitch period measured `back` samples behind the write head, or 0 for none. */
+  double pitchBack(double back) {
+    if (back < static_cast<double>(fLags * kFollowDecimate)) return lastPitch;
+    const int64_t d = std::min<int64_t>(size - 1, static_cast<int64_t>(std::floor(back)));
+    return pitchAt[((write - d + size) % size) / hop];
+  }
+
+  /** The nearest pitch period with one within `reach` of `back` either way, or 0 (pitchNear). */
+  double pitchNear(double back, double reach) {
+    const int64_t steps = static_cast<int64_t>(std::floor(reach / hop));
+    for (int64_t k = 0; k <= steps; ++k) {
+      const double later = pitchBack(std::fmax(0.0, back - static_cast<double>(k * hop)));
+      if (later > 0) return later;
+      const double earlier = pitchBack(back + static_cast<double>(k * hop));
+      if (earlier > 0) return earlier;
+    }
+    return 0;
+  }
+
+  /** A scale for the Scale control's option slot. */
+  bool pd_shape(int param, int slot, const float* table, int count) {
+    if (param != ids::scale || !table || count <= 0) return true;
+    return scales.put(slot, table, count);
+  }
+
+  bool pd_work_wanted() { return scales.slots.wanted(); }
+  void pd_work() { scales.slots.build([](ListRef&) {}); }
+  void pd_work_done() { scales.slots.install(); }
+  void pd_work_release() { scales.slots.release(); }
+
+  /** The scale the grains snap to this block - the one the Scale control points at - or none. */
+  const ListRef* scaleInForce() {
+    const int slot = jsRoundInt(p[ids::scale]);
+    const ListRef* table = slot >= 1 ? scales.at(slot) : nullptr;
+    return table && table->count >= 3 ? table : nullptr;
   }
 
   void pd_transport(double tempo, double seconds) { (void)seconds; bpm = tempo; }
@@ -94,6 +230,8 @@ struct Device : pd_own::Device<ids::kCount> {
     float* outr = outR();
 
     const double holdTo = p[ids::freeze] >= 0.5 ? 1.0 : 0.0;
+    const ListRef* scaleNow = scaleInForce();
+    const bool following = scaleNow != nullptr && p[ids::followpitch] >= 0.5;
     for (int i = 0; i < frames; ++i) {
       const double l = inl[i];
       const double r = inr[i];
@@ -115,9 +253,24 @@ struct Device : pd_own::Device<ids::kCount> {
               std::fmin(kGrainMaxSec * 0.9, syncedSeconds(sync, bpm, ctl(ids::time, i)));
           const double spray = ctl(ids::spray, i) * time * (random() * 2 - 1);
           const double back = std::fmax(0.001, time + spray) * sampleRate;
-          double len = std::fmax(32.0, jsRound(ctl(ids::size, i) * 0.001 * sampleRate));
-          const double rate =
-              std::pow(2.0, (ctl(ids::pitch, i) + ctl(ids::random, i) * (random() * 2 - 1)) / 12.0);
+          // Varied only when asked, so at 0 the grains draw exactly what they always have.
+          const double rs = unit(ctl(ids::randomsize, i));
+          const double vary = rs > 0 ? std::pow(sizeReach(rs), random() * 2 - 1) : 1.0;
+          double len = std::fmax(32.0, jsRound(ctl(ids::size, i) * vary * 0.001 * sampleRate));
+          const double offset = ctl(ids::pitch, i) + ctl(ids::random, i) * (random() * 2 - 1);
+          double st = offset;
+          if (scaleNow) {
+            // Following, the note it lands on is snapped, from the pitch where it is centered.
+            const double period = following ? pitchNear(back, len * 0.5) : 0;
+            const double root = scaleNow->table[0];
+            if (period > 0) {
+              const double heard = 69 + 12 * std::log2(sampleRate / (period * 440));
+              st = snapToScale(heard + offset - root, scaleNow) + root - heard;
+            } else {
+              st = snapToScale(offset, scaleNow);
+            }
+          }
+          const double rate = std::pow(2.0, st / 12.0);
           // A grain read faster than time passes gains on the write head by (rate - 1) samples a
           // sample, and one read slower falls behind. It has to stay inside the recorded audio
           // for its whole life; one too long to fit either way is shortened.
@@ -165,7 +318,10 @@ struct Device : pd_own::Device<ids::kCount> {
         if (++g.at >= g.len) g.on = false;
       }
       // Two Hann windows overlapping half way sum to one; more than that is brought back to it.
-      const double overlap = std::fmin(kMaxGrains, ctl(ids::size, i) * 0.001 * ctl(ids::density, i));
+      // Grains of varied length overlap as the mean length's would.
+      const double even = std::fmin(kMaxGrains, ctl(ids::size, i) * 0.001 * ctl(ids::density, i));
+      const double mean = sizeMean(unit(ctl(ids::randomsize, i)));
+      const double overlap = std::fmin(kMaxGrains, even * mean);
       // That holds while the grains read the same place, as at no pitch and no spray. Read from
       // places drifting apart - any pitch does that - they partly cancel, and the more overlap,
       // the more is lost. So what is heard is lifted back to the level the grains would have
@@ -174,7 +330,9 @@ struct Device : pd_own::Device<ids::kCount> {
       heard = matchK * heard + (1 - matchK) * wetMono * wetMono;
       whole = matchK * whole + (1 - matchK) * wSum * wPow;
       const double lift = std::fmin(kMatchMax, std::fmax(1.0, std::sqrt((whole + 1e-12) / (heard + 1e-12))));
-      const double norm = 1 / std::fmax(1.0, overlap * 0.5);
+      // Varied grains overlap deeper, and are brought down by as much as that is louder.
+      const double deeper = overlap > even ? std::sqrt(overlapPower(overlap) / overlapPower(even)) : 1.0;
+      const double norm = 1 / (std::fmax(1.0, even * 0.5) * deeper);
       const double rawL = wetL * norm;
       const double rawR = wetR * norm;
       wetL = rawL - dcInL + dcK * dcOutL;
@@ -197,6 +355,7 @@ struct Device : pd_own::Device<ids::kCount> {
         bufL[write] = static_cast<float>(wl);
         bufR[write] = static_cast<float>(wr);
         write = (write + 1) % size;
+        if (following) follow(wl, wr);
       }
       const double mix = ctl(ids::mix, i);
       outl[i] = static_cast<float>(l + (wetL * lift - l) * mix);

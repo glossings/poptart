@@ -1066,7 +1066,7 @@ export class Sig {
    * lowest up (so N frequencies take N + 1 functions), and sums them back - a band left alone is
    * passed through, and bands nobody touches sum back to the input:
    *
-   *   drums: s("break").bands([250, 2500], (low) => low, (mid) => mid.fx("Distort").param("Drive", 0.6), (high) => high)
+   *   drums: s("break").bands([250, 2500], (low) => low, (mid) => mid.fx("Distort").param("Drive", 0.6).param("Auto Gain", 1), (high) => high)
    *
    * The crossovers are Linkwitz-Riley, the DJ isolator's kind. They are the engine's, not the
    * chain's: they take no slot number, so the devices in the bands number as if the .bands() were

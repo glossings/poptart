@@ -182,3 +182,25 @@ test('the drawn corner is where the filter put it, not where the knob was set', 
   const ordinary = curveFor('lowpass', { cutoff: 2000 });
   assert.ok(Math.abs(ordinary.corner - 2000) < 60, `and is where it was asked otherwise: ${ordinary.corner.toFixed(0)} Hz`);
 });
+
+// --- the vowel's controls, wherever the filter is -------------------------------------------------
+//
+// The formant mode reads Morph and Open on every device that runs the Filter's filter, so every
+// one of them has to show both on that mode: a hidden control that still shapes the sound is one
+// nobody can find. And a control shown on a mode has to be read there.
+
+test('every device with the Filter\'s modes shows Morph and Open on formant, and only Open there', async () => {
+  const { ANALOG } = await import('./src/devices/analog.mjs');
+  const { DRONE } = await import('./src/devices/drone.mjs');
+  for (const [device, modeId] of [[FILTER, 'mode'], [ANALOG, 'filter.type'], [DRONE, 'filter.type']]) {
+    const options = device.params.find((p) => p.id === modeId).options;
+    for (const id of ['morph', 'open', 'drive']) {
+      const param = device.params.find((p) => p.id === id);
+      assert.ok(param, `${device.id} has ${id}`);
+      assert.equal(param.active.param, modeId);
+      assert.ok(param.active.is.map((m) => (typeof m === 'number' ? options[m] : m)).includes('formant'), `${device.id}: ${id} is shown on formant`);
+    }
+    const open = device.params.find((p) => p.id === 'open');
+    assert.deepEqual(open.active.is.map((m) => (typeof m === 'number' ? options[m] : m)), ['formant'], `${device.id}: Open is shown on formant alone`);
+  }
+});

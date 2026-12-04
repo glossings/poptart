@@ -156,6 +156,24 @@ function migrateDeviceState(device, doc) {
       }
     }
   }
+  if (device.id === 'Drum' && from < 2) {
+    // v2 gave the Drop and the FM times of their own (drum.mjs's migrateDrum): before it the Drop
+    // fell over 0.12 of Decay and the FM over Filter Decay, and FM Ratio was never snapped.
+    const num = (k, d) => {
+      const v = Number(params[k] ?? params[deviceParam(device, k)?.name]);
+      return Number.isFinite(v) ? v : d;
+    };
+    const missing = (k) => params[k] === undefined && params[deviceParam(device, k)?.name] === undefined;
+    if (missing('droptime')) params.droptime = Math.min(2, Math.max(0.001, 0.12 * num('decay', 0.4)));
+    if (missing('fmdecay')) params.fmdecay = num('filterdecay', 0.2);
+    if (missing('fmsnap')) {
+      const ratio = num('fmratio', 1);
+      const snaps = [0.25, 0.5, 1, 2, 3, 4, 5, 6, 7, 8];
+      let i = 0;
+      while (i < snaps.length - 1 && ratio * ratio >= snaps[i] * snaps[i + 1]) i++;
+      params.fmsnap = snaps[i] === ratio ? 1 : 0;
+    }
+  }
   if (device.id === 'FreqShift' && from < 2) {
     // v1 had an unsigned Freq and an up/down/split Direction; v2 has a signed Freq and a Wide
     // switch (split = the right channel the other way).
