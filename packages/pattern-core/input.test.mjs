@@ -289,3 +289,59 @@ test('a sidechain inject survives its plugin changing', () => {
   assert.equal(callsTo('injectAudio').length, 1, 'same slot, same source: the aux bus is the track synth\'s');
   assert.equal(callsTo('clearAudioInject').length, 0);
 });
+
+// The written name is not the route: `audio("low")` reads the track labeled low while there is
+// one, and the bus called low once that track is renamed away. The engine says what a name
+// resolves to now (audioSourceRef), and a route whose answer changed is wired again - an unchanged
+// one still is not.
+function resolvingEngine(answer) {
+  const { engine, callsTo } = mockEngine();
+  const target = new Proxy(engine, {
+    get: (t, p) => (p === 'audioSourceRef' ? (_tid, name) => answer(name) : t[p]),
+  });
+  return { engine: target, callsTo };
+}
+
+test('a head audio input is re-sent when its name resolves to something else', () => {
+  let lowIsTrack = true;
+  const { engine, callsTo } = resolvingEngine((name) => (name === 'low' && lowIsTrack ? '#4' : name));
+  const sch = new Scheduler(engine, { trackId: '#11' });
+  sch.setPattern(audio('low'));
+  sch.setPattern(audio('low'));
+  assert.equal(callsTo('setInputSource').length, 1, 'still the track: nothing to re-wire');
+  lowIsTrack = false; // low: renamed to bass:
+  sch.setPattern(audio('low'));
+  assert.equal(callsTo('setInputSource').length, 2, 'now the bus called low: wired again');
+  assert.equal(callsTo('setInputSource')[1].args[2], 'low');
+  sch.setPattern(audio('low'));
+  assert.equal(callsTo('setInputSource').length, 2);
+});
+
+test('a sidechain inject is re-sent when its name resolves to something else', () => {
+  let kick = '#2';
+  const { engine, callsTo } = resolvingEngine((name) => (name === 'kick' ? kick : name));
+  const sch = new Scheduler(engine, { trackId: '#3' });
+  const ducked = note('c2*8').synth('Serum 2').fx('Pro-C 2').audio('kick');
+  sch.setPattern(ducked);
+  sch.setPattern(ducked);
+  assert.equal(callsTo('injectAudio').length, 1);
+  kick = 'kick';
+  sch.setPattern(ducked);
+  assert.equal(callsTo('injectAudio').length, 2);
+});
+
+test('an audio source patched onto a control is re-sent when its name resolves elsewhere', () => {
+  let mod = '#5';
+  const { engine, callsTo } = resolvingEngine((name) => (name === 'mod' ? mod : name));
+  const sch = new Scheduler(engine, { trackId: '#6' });
+  const pat = () => note('c3').synth('Serum 2').param('Osc 1 Phase', audio('mod'));
+  sch.setPattern(pat());
+  sch.setPattern(pat());
+  const sent = () => callsTo('setParamExpr').length;
+  assert.equal(sent(), 1);
+  mod = 'mod';
+  sch.setPattern(pat());
+  assert.equal(sent(), 2);
+  sch.setPattern(pat());
+  assert.equal(sent(), 2);
+});

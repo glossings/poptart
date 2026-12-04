@@ -141,10 +141,15 @@ function install(E) {
     return e?.stepped?.has(leaf[0]) ? 0 : E.LEAF_RAMP_SEC;
   };
 
-  E.rampTo = (track, rampKey, slot, target, value) => {
+  E.rampTo = (track, rampKey, slot, target, value, step = false) => {
     const r = track.ramps.get(rampKey);
-    const time = E.leafRampTime(track, slot, String(rampKey).slice(`slot${slot}_`.length));
+    // A stepped control (a choice, a switch, one a device reads when a hit starts - see
+    // native-devices.js's isStepped) is set outright at its time.
+    const time = step ? 0 : E.leafRampTime(track, slot, String(rampKey).slice(`slot${slot}_`.length));
     const timeArgs = time == null ? [] : ['time', time];
+    // A control a hand has taken in a plugin's window is not the poll's until Node hands it back
+    // (see takeHand).
+    if (track.hands?.has(rampKey)) return;
     if (r == null) {
       const bus = Bus.control(S, 1);
       const syn = Synth.new(S, 'poptart_ramp', ['out', bus.index, 'target', value, ...timeArgs], track.group, 'addToHead');
@@ -177,6 +182,56 @@ function install(E) {
     for (const k of [...track.ramps.keys()]) if (track.ramps.get(k).slot === slot) E.dropRamp(key, track, k);
   };
 
+  // A program about to land in one of poptart's own devices (a preset, a `{ state }`). The program
+  // moves every control nothing drives (the device controller's readProgram) and puts the driven
+  // ones back on their buses. A control set from outside the pattern - turned in the device's
+  // window, or pointed at a file picked for it - is not driven, but the set went out through rampTo
+  // like any polled value, so its ramp is still mapped onto it: the load would map it straight back
+  // onto that ramp, still writing the old value, and no preset would ever move it again (a Click
+  // Sample kept playing under every preset while the panel said "none"). So those ramps go first,
+  // and their controls are set where they were: the program then moves them like any other, and one
+  // it does not name stays put. A ramp the pattern polls (held for it - see /poptart/holdParam)
+  // stays, as does an expression's input. poptart.scd's dropHandRamps, rule for rule.
+  E.dropHandRamps = (key, track, slot) => {
+    const ctl = track.controllers.get(slot);
+    for (const k of [...track.ramps.keys()]) {
+      const r = track.ramps.get(k);
+      if (r.slot === slot && Number.isInteger(r.index) && track.resting.get(k) == null) {
+        E.dropRamp(key, track, k);
+        ctl?.set(r.index, r.target);
+      }
+    }
+  };
+
+  // A parameter moved in the plugin's own window that the code sets with a steady value: the ramp
+  // mapped onto it would put the code's value straight back, so it is unmapped and dropped, and the
+  // poll is shut out of it (rampTo) until Node hands it back with /poptart/releaseHands - which it
+  // does on the next evaluation, of code the editor has by then rewritten to say the new value. A
+  // pattern is left mapped: it is the pattern's. Answers the keys taken. poptart.scd's takeHand.
+  E.takeHand = (key, track, slot, index) => {
+    const taken = [];
+    for (const k of [...track.ramps.keys()]) {
+      const r = track.ramps.get(k);
+      if (r.slot === slot && r.index === index && track.steady?.has(k)) {
+        track.hands?.add(k);
+        E.dropRamp(key, track, k);
+        taken.push(k);
+      }
+    }
+    if (taken.length) track.controllers.get(slot)?.unmap(index);
+    return taken;
+  };
+
+  // Node hands back controls a hand took in a plugin's window (see takeHand): one, by slot and
+  // name, or with neither every one on the track - an evaluation, whose code now says what the hand
+  // left. Nothing is re-mapped here: the next poll makes a fresh ramp at the code's value and maps it.
+  E.on('/poptart/releaseHands', (msg) => {
+    const track = E.tracks.get(String(msg[1]));
+    if (!E.isTrack(track) || !track.hands) return;
+    if (msg.length >= 4) track.hands.delete(`slot${isInt(msg[2])}_${String(msg[3])}`);
+    else track.hands.clear();
+  });
+
   // --- polled values ---------------------------------------------------------------------------
 
   E.on('/poptart/setParam', (msg) => {
@@ -185,6 +240,7 @@ function install(E) {
     const paramName = String(msg[3]);
     const value = Number(msg[4]);
     const latency = Number(msg[5]);
+    const step = Math.trunc(Number(msg[6] ?? 0)) === 1;
     const track = E.tracks.get(key);
     if (!E.isTrack(track)) return;
     const rampKey = `slot${slot}_${paramName}`;
@@ -219,7 +275,9 @@ function install(E) {
       // parameter; values are normalized 0..1.
       E.bundleNow(latency, () => {
         const target = E.paramTarget(track, slot, paramName);
-        if (target != null) E.rampTo(track, rampKey, slot, target, Math.min(1, Math.max(0, value)));
+        // A plugin's parameter is 0..1. One of our own devices (`audio`) takes an open control
+        // past 1 - a file loaded past a convolver's built-in spaces - and clamps the rest itself.
+        if (target != null) E.rampTo(track, rampKey, slot, target, target.audio === true ? Math.max(0, value) : Math.min(1, Math.max(0, value)), step);
       });
     }
   });
@@ -232,10 +290,16 @@ function install(E) {
     const key = String(msg[1]);
     const slot = isInt(msg[2]);
     const paramName = String(msg[3]);
+    const steady = Math.trunc(Number(msg[4] ?? 0)) === 1;
     const track = E.tracks.get(key);
     if (!E.isTrack(track) || slot < 0) return;
     const ctl = track.controllers.get(slot);
     const rampKey = `slot${slot}_${paramName}`;
+    // Whether a hand in the plugin's window may take it (see takeHand): only a setting may.
+    if (track.steady) {
+      if (steady) track.steady.add(rampKey);
+      else { track.steady.delete(rampKey); track.hands?.delete(rampKey); }
+    }
     if (ctl != null && ctl.info != null && track.resting.get(rampKey) == null) {
       const index = E.resolveParamIndex(ctl.info, paramName);
       if (index != null) {
@@ -260,6 +324,8 @@ function install(E) {
     const rampKey = `slot${slot}_${paramName}`;
     const resting = track.resting.get(rampKey);
     track.resting.delete(rampKey);
+    track.steady?.delete(rampKey);
+    track.hands?.delete(rampKey);
     if (E.exprLeaf(paramName) != null || (ctl != null && ctl.info != null)) {
       E.bundleNow(latency, () => {
         const target = E.paramTarget(track, slot, paramName);

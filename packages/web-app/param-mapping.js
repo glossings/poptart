@@ -129,6 +129,13 @@ class MappedEngine {
     return id;
   }
 
+  // What an audio source name goes down as right now - the scheduler diffs its routes on this, so
+  // `audio("low")` is wired again when the track labeled low is renamed or gone and the name now
+  // means the bus called low. `intoChain` false: a source patched onto a control (see setParamExpr).
+  audioSourceRef(trackId, name, intoChain = true) {
+    return this._trackRef(name, trackId, intoChain);
+  }
+
   // A midi("name") track source: a track when some track has that label (track-first), and
   // otherwise a MIDI input - `midi("KeyStep")` with no track called KeyStep is the keyboard. The
   // engine only takes a device on its explicit "dev:" form, so a bare name no track answers to
@@ -351,6 +358,7 @@ class MappedEngine {
   enableOsc(...a) { return this.engine.enableOsc(...a); }
   setMidiNotes(...a) { return this.engine.setMidiNotes(...a); }
   clearMidiNotes(...a) { return this.engine.clearMidiNotes(...a); }
+  setPadKeys(...a) { return this.engine.setPadKeys?.(...a); }
   setTrackRunning(...a) { return this.engine.setTrackRunning?.(...a); }
   hush(...a) { return this.engine.hush(...a); }
   // character()'s settings (see pattern-core's character.mjs), sent by the host after an evaluation.

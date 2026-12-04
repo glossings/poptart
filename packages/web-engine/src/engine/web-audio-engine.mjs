@@ -147,6 +147,20 @@ export function spareListSlot(held, first, now) {
 }
 
 /**
+ * The lists a slot's controls hold (see _loadListParam), by control id then option slot, each as
+ * its numbers: what a figure tuned to one reads. Null when there are none.
+ */
+export function heldLists(lists) {
+  if (!lists) return null;
+  const out = {};
+  for (const [id, held] of Object.entries(lists)) {
+    out[id] = {};
+    for (const [ref, index] of held.byRef) out[id][index] = ref === '' ? [] : ref.split(',').map(Number);
+  }
+  return out;
+}
+
+/**
  * Reversed copies of sample buffers, so a negative speed plays backwards.
  *
  * A buffer source cannot do this itself. The spec allows a negative playbackRate, but no browser
@@ -293,7 +307,7 @@ export class WebAudioEngine {
     // into an effect that takes notes. See midi-routes.mjs, which has the desktop's rules.
     this.midiRoutes = new MidiRoutes({
       deliver: (on, trackId, slot, note, velocity, atTime) => this._deliverRouted(on, trackId, slot, note, velocity, atTime),
-      resolve: (name) => this.resolveTrack?.(name) ?? name,
+      resolve: (name, caller) => this.resolveTrack?.(name, caller) ?? name,
     });
     this.bpm = DEFAULT_BPM;
     this.trackTempo = new Map();    // trackId -> { bpm, anchorSec } for a deck on a clock of its own
@@ -2126,6 +2140,8 @@ export class WebAudioEngine {
    * Installs the label-to-track-id lookup. The host knows which id it gave each label and this
    * engine does not, so every routing name a pattern carries - `audio("kick")`, a group reading
    * its members, a signal patched onto a parameter - passes through here on its way to a node.
+   * `fn(label, callerId)` is told which track is asking, so a name is looked up in that track's
+   * deck first, as the desktop's resolver does.
    */
   setTrackResolver(fn) {
     this.resolveTrack = typeof fn === 'function' ? fn : null;
@@ -2137,19 +2153,37 @@ export class WebAudioEngine {
    * A bare name is a TRACK first and a bus second, which is the same order the desktop resolves
    * in: somebody who has written a track called `kick` means that track.
    */
-  _sourceNode(name, reader = null) {
+  _sourceNode(name, reader = null, caller = reader) {
     const text = String(name ?? '');
     if (text.startsWith('bus:')) return this._bus(text.slice(4));
     if (text.startsWith('dev:')) return null;         // a hardware input; see setInputSource
     const explicit = text.startsWith('track:');
     const bare = explicit ? text.slice(6) : text;
     // The id the host gave that label, or the name itself - which is what a test that made its
-    // tracks by hand passes, and what a host with no resolver leaves it as.
-    const id = this.resolveTrack?.(bare) ?? bare;
+    // tracks by hand passes, and what a host with no resolver leaves it as. `caller` is the track
+    // reading, so the host can look in its deck first: deck b's audio("kick") is deck b's kick.
+    const id = this.resolveTrack?.(bare, caller) ?? bare;
     const found = this.tracks.has(id) ? id : this.tracks.has(bare) ? bare : null;
     // A track reading its own name means the bus of that name, as on the desktop.
     if (found != null && found !== reader) return this.tracks.get(found).panner;
     return explicit && found == null ? null : this.buses.get(bare) ?? null;
+  }
+
+  /**
+   * What a routing name stands for right now - a track's id, or the name left as it was for a
+   * bus - as the desktop's engine wrapper says it. The scheduler diffs its routes on this rather
+   * than on the written name, so `audio("low")` is wired again once the track labeled low is
+   * renamed or gone and the name means the bus called low. `intoChain` false is a source patched
+   * onto a control, where a track naming itself means itself (see _routeSource).
+   */
+  audioSourceRef(trackId, name, intoChain = true) {
+    const text = String(name ?? '');
+    if (!this.resolveTrack || text.startsWith('bus:') || text.startsWith('dev:')) return name;
+    const explicit = text.startsWith('track:');
+    const bare = explicit ? text.slice(6) : text;
+    const id = this.resolveTrack(bare, trackId) ?? bare;
+    if (explicit) return `track:${id}`;
+    return intoChain && id === trackId ? `bus:${bare}` : id;
   }
 
   /**
@@ -2160,7 +2194,7 @@ export class WebAudioEngine {
    */
   _routeSource(key, name) {
     const [kind, reader] = key.split('|');
-    return this._sourceNode(name, kind === 'expr' ? null : reader);
+    return this._sourceNode(name, kind === 'expr' ? null : reader, reader);
   }
 
   /** The vertex a source node is in the route graph: a track's output or a bus. */
@@ -2309,7 +2343,7 @@ export class WebAudioEngine {
       // `midi("KeyStep")` with no track called KeyStep is the keyboard.
       const text = String(name);
       const bare = !/^(dev|track|bus):/.test(text);
-      const src = bare && (this.resolveTrack?.(text) ?? text) === text && !this.tracks.has(text) ? `dev:${text}` : text;
+      const src = bare && (this.resolveTrack?.(text, trackId) ?? text) === text && !this.tracks.has(text) ? `dev:${text}` : text;
       this.midiRoutes.add(src, trackId, 0, { transpose, pcs: scalePcs, noteMap, channel, call: 'midi' });
       if (src.startsWith('dev:')) this.onMidiWanted?.();
       return;
@@ -2495,6 +2529,11 @@ export class WebAudioEngine {
   setMidiNotes(trackId, device, channel = 0, scalePcs = null, transpose = 0, noteMap = null) {
     this.midiRoutes.add(`dev:${device}`, trackId, 0, { transpose, pcs: scalePcs, noteMap, channel, call: 'midikeys' });
     this.onMidiWanted?.();
+  }
+
+  /** A grid controller poptart drives: its pads are one track's keys, or none's (see MidiRoutes#padKeys). */
+  setPadKeys(device, trackId = '', table = null) {
+    this.midiRoutes.padKeys(device, trackId, table ? Array.from(table, Number) : null);
   }
 
   clearMidiNotes(trackId) {
@@ -2758,6 +2797,8 @@ export class WebAudioEngine {
       // from stock nodes - whatever it synthesized for itself (a convolver's impulse).
       waves: (filled.waves || filled.built.outlines) ? { ...filled.built.outlines, ...filled.waves } : null,
       shapes: filled.shapes ?? null,
+      // The lists a pattern handed over (a scale), by control and slot, as the device holds them.
+      lists: heldLists(filled.lists),
     };
   }
 

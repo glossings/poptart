@@ -174,7 +174,22 @@ export function createEvaluator({ patternCore, engine, transport, prebakeDefs = 
   // LABEL somebody typed - audio("kick"), a group reading its members, a signal patched onto a
   // parameter. Handing it the lookup is what makes those names resolve; without it they warn
   // about a name that is plainly in the buffer. (The desktop does this in its engine wrapper.)
-  engine.setTrackResolver?.((label) => trackIds.get(label) ?? label);
+  //
+  // Only a label in the code now answers: one renamed away, or deleted with its track kept warm
+  // for its return, names nothing, and `audio("low")` then reads the bus called low - as on the
+  // desktop (its routableTrack). The desk's own tracks ('#song', '#fx') are in no buffer.
+  const bufferKeys = { a: new Set(), b: new Set() }; // the track keys each deck's code had at its last eval
+  const routable = (key) => key.includes('#') || bufferKeys[deckOfKey(key)]?.has(key);
+  const routableId = (key) => (routable(key) ? trackIds.get(key) : null);
+  // A name read from inside a deck means that deck's track first - deck b's audio("kick") is deck
+  // b's kick - then the plain label: a deliberate cross-deck reference. As the desktop resolves.
+  engine.setTrackResolver?.((label, callerId) => {
+    let caller = null;
+    if (callerId != null) for (const [key, id] of trackIds) if (id === callerId) { caller = key; break; }
+    const at = caller ? caller.indexOf(':') : -1;
+    const scoped = at > 0 ? routableId(caller.slice(0, at + 1) + label) : null;
+    return scoped ?? routableId(label) ?? label;
+  });
   const hlTracks = new Map();          // key -> { sig, start, end, clock }
   const eventLog = [];
   let nextTrackNum = 1;
@@ -223,9 +238,10 @@ export function createEvaluator({ patternCore, engine, transport, prebakeDefs = 
 
   // `level` 'warn' for a line about the code that went differently than it reads (the editor's
   // status line shows it); without one it is for the developer console only.
-  const say = (line, level) => {
+  // `detail` is more for the developer console, under the line (see the editor's logLine).
+  const say = (line, level, detail = null) => {
     eventLog.push(line);
-    if (log) log(line, level);
+    if (log) log(line, level, detail);
   };
 
   /**
@@ -601,6 +617,7 @@ export function createEvaluator({ patternCore, engine, transport, prebakeDefs = 
     const names = d.monitorPicker.names(built, (label) => schedulers.has(cuedKey(label)));
     const keyOf = (b) => keyOfBlock(names.nameOf(b));
     const keyOfLabel = new Map(built.map((b) => [b.label, keyOf(b)]));
+    bufferKeys[deck] = new Set(built.map(keyOf));
     const active = built.filter((b) => !isMuted(b) && (!anySolo || isSoloed(b)) && !names.shadowed.has(b));
     for (const { from, to } of names.handed.map((label) => ({ from: cuedKey(label), to: keyOfBlock(label) }))) {
       if (!active.some((b) => keyOf(b) === to)) continue;
@@ -666,6 +683,17 @@ export function createEvaluator({ patternCore, engine, transport, prebakeDefs = 
       desk?.applyTo?.(key);
       if (starting) toStart.push(sch);
       else sch.start(scheduleFrom);
+    }
+
+    // A bare name read as audio that is both a track label and a bus something sends to reads the
+    // track - said once, with how to choose (see pattern-core's bus-shadow.mjs). As on the desktop.
+    d.busShadows ??= patternCore.busShadowWarner();
+    for (const w of patternCore.evalBusShadows(d.busShadows, {
+      blocks: built,
+      readsOf: (b) => (active.includes(b) ? schedulers.get(keyOf(b))?.audioReads : null),
+      groups: routed.groups,
+    })) {
+      say(w.text, 'warn', w.detail);
     }
 
     for (const k of [...hlTracks.keys()]) if (deckOfKey(k) === deck) hlTracks.delete(k);

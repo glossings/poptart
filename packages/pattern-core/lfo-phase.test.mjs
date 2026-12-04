@@ -142,3 +142,39 @@ test('a re-eval keeps a swapped shape counting from its swap', () => {
   const since = transport.cycleAt(args[4]) - 1; // still counted from the swap at cycle 1
   assert.ok(Math.abs(args[3] - (((since * 2) % 1) + 1) % 1) < 1e-9);
 });
+
+test('an lfo added mid-play starts at the grid\'s phase, so its first anchor finds it already there', () => {
+  // A modulator the engine creates starts at the phase it is sent and runs from that moment. Sent
+  // the pattern's own phase offset instead, an LFO added half a minute in ran from zero until the
+  // first anchor snapped it to the grid a lookahead later - a jump on every eval that added one.
+  const cps = 0.5;
+  const rate = 0.3;
+  const state = { now: 100 };
+  const calls = [];
+  const engine = new Proxy({ getTime: () => state.now }, {
+    get: (o, p) => (p in o ? o[p] : (...args) => { calls.push({ method: p, args }); }),
+  });
+  const sch = new Scheduler(engine, { trackId: 't', cps });
+  sch.setPattern(note('c').synth('X'));
+  sch.start(0);
+  clearInterval(sch._timer);
+  for (; state.now < 131.7; state.now += 0.03) sch._tick();
+  const born = state.now;
+  sch.setPattern(withLfo(sine(rate).range(0.3, 0.7)));
+  const sent = calls.find((c) => c.method === 'setParamLFO').args[3];
+  for (const until = state.now + 0.3; state.now < until; state.now += 0.03) sch._tick();
+  const [anchor] = calls.filter((c) => c.method === 'anchorParamLFO').map((c) => c.args);
+  // Where the engine's LFO has got to by the anchor, from the phase it was born at...
+  const reached = (((sent.phaseCycles + (anchor[4] - born) * sent.rateHz) % 1) + 1) % 1;
+  // ...is where the anchor puts it.
+  const gap = Math.min(Math.abs(reached - anchor[3]), 1 - Math.abs(reached - anchor[3]));
+  assert.ok(gap < 1e-6, `the anchor moves the new LFO ${gap.toFixed(4)} turns (born at ${sent.phaseCycles}, anchored to ${anchor[3]})`);
+});
+
+test('a note-gated lfo is still sent its own phase offset, which each note restarts it from', () => {
+  const { engine, argsTo } = mockEngine(100);
+  const sch = new Scheduler(engine, { trackId: 't', cps: 0.5 });
+  sch.setPattern(withLfo(lfo('pluck', { rate: 0.25, phase: 0.1, mode: 'retrigger' })));
+  const [args] = argsTo('setParamLFO');
+  assert.equal(args[3].phaseCycles, 0.1);
+});

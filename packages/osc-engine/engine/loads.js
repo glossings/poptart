@@ -191,6 +191,7 @@ function install(E) {
       // Every gesture goes to Node - conf writes it into the code, and the header's capture keeps
       // it either way. Deaf to our own loads for the same reason as above.
       if (!ours()) {
+        E.takeHand?.(key, track, slot, index);
         const p = ctl.info?.parameters?.[index];
         if (p) E.tell('/poptart/paramAutomated', key, slot, String(p.name), index, Number(value));
       }

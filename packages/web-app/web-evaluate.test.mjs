@@ -125,6 +125,69 @@ test('a scheduler survives re-evaluation, so editing one track does not cut its 
   shutdown(rig);
 });
 
+test('audio("low") reads the bus called low once no track is labeled low any more', () => {
+  // A track labeled low wins over the bus of that name while it is there. Renamed away (its
+  // track kept warm under the old key) the name means the bus again, and the reader is re-wired
+  // to it: the kick feeding that bus is heard again.
+  const rig = makeRig();
+  try {
+    const kick = 'kick: s("bd*4").bsend("low")';
+    const reader = 'lowBus: audio("low")';
+    rig.evaluator.evaluate(`low: s("hh*8")\n\n${kick}\n\n${reader}`);
+    const head = () => rig.engine.tracks.get(rig.evaluator.trackIds.get('lowBus'))._headSource;
+    const lowTrack = rig.engine.tracks.get(rig.evaluator.trackIds.get('low'));
+    // Compared as booleans: a failed equal of two audio graphs would try to print both.
+    assert.ok(head() === lowTrack.panner, 'a track labeled low comes first');
+    rig.evaluator.evaluate(`bass: s("hh*8").bsend("low")\n\n${kick}\n\n${reader}`);
+    assert.ok(rig.engine.buses.get('low'), 'the kick feeds the bus called low');
+    assert.ok(head() === rig.engine.buses.get('low'), 'the reader follows the name to the bus');
+    rig.evaluator.evaluate(`low: s("hh*8")\n\n${kick}\n\n${reader}`);
+    assert.ok(head() === lowTrack.panner, 'and back to the track when the label returns');
+  } finally {
+    shutdown(rig);
+  }
+});
+
+test('a name that is a track and a bus being sent to is said once, with how to choose', () => {
+  const lines = [];
+  const rig = makeRig();
+  const evaluator = createEvaluator({ patternCore, engine: rig.engine, transport: rig.transport, log: (line, level, detail) => lines.push({ line, level, detail }) });
+  try {
+    const trap = 'low: s("hh*8")\n\nkick: s("bd*4").bsend("low")\n\nlowBus: audio("low")';
+    evaluator.evaluate(trap);
+    const said = lines.filter((l) => l.level === 'warn' && l.line.includes('reads the track'));
+    assert.deepEqual(said.map((l) => l.line), ['[lowBus] audio("low") reads the track low, not the bus low']);
+    assert.match(said[0].detail, /audio\("bus:low"\) reads the bus/);
+    lines.length = 0;
+    evaluator.evaluate(trap);
+    assert.equal(lines.filter((l) => l.line.includes('reads the track')).length, 0, 'once, not on every evaluation');
+  } finally {
+    for (const sch of evaluator.schedulers.values()) sch.stop();
+    shutdown(rig);
+  }
+});
+
+test('on deck b, audio("kick") reads deck b\'s own kick first, as on the desktop', () => {
+  const rig = makeRig();
+  try {
+    rig.evaluator.evaluate('kick: s("bd*4")');
+    rig.evaluator.evaluate('kick: s("hh*8")\n\nreader: audio("kick")\n\nnotes: midi("kick").synth("Wavetable")', { deck: 'b' });
+    const track = (key) => rig.engine.tracks.get(rig.evaluator.trackIds.get(key));
+    // Compared as booleans: a failed equal of two audio graphs would try to print both.
+    assert.ok(track('b:reader')._headSource === track('b:kick').panner, 'deck b\'s kick, not deck a\'s');
+    assert.equal(rig.engine.audioSourceRef(rig.evaluator.trackIds.get('b:reader'), 'kick'), rig.evaluator.trackIds.get('b:kick'));
+    const route = rig.engine.midiRoutes.routes.find((r) => r.targetTrackId === rig.evaluator.trackIds.get('b:notes'));
+    assert.ok(route, 'midi("kick") is a route from a track');
+    assert.ok(rig.engine.midiRoutes._fromTrack(route, rig.evaluator.trackIds.get('b:kick')), 'its notes come from deck b\'s kick');
+    assert.ok(!rig.engine.midiRoutes._fromTrack(route, rig.evaluator.trackIds.get('kick')), 'not deck a\'s');
+    // A name deck b has no track for still reaches deck a's: a deliberate cross-deck reference.
+    rig.evaluator.evaluate('reader: audio("kick")', { deck: 'b' });
+    assert.ok(track('b:reader')._headSource === track('kick').panner, 'deck a\'s kick once deck b has none');
+  } finally {
+    shutdown(rig);
+  }
+});
+
 test('a track whose block disappears is stopped and forgotten', () => {
   const rig = makeRig();
   rig.evaluator.evaluate('kick: s("bd*4")\n\nhat: s("hh*8")');

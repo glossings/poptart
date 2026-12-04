@@ -191,6 +191,8 @@ function install(E) {
     const grainPan = Number(msg[25] ?? 0);
     const posLive = Math.trunc(msg[26] ?? 0);
     const windowJson = String(msg[27] ?? '');
+    // How a stretched event is stretched (Sig#stretchmode): 0 the clean_ defs, 1 the warp_ ones.
+    const grainStretch = Math.trunc(msg[28] ?? 0) === 1;
     const arrived = E.elapsed();
     const track = E.tracks.get(key);
     const bufs = E.samplePacks.get(pack);
@@ -203,7 +205,7 @@ function install(E) {
       let synth;
       const defName = sides != null
         ? `poptart_sample_grain_${buf.numChannels === 1 ? 1 : 2}`
-        : `poptart_sample_${warp ? 'warp_' : ''}${loop === 1 ? 'loop_' : ''}${buf.numChannels}`;
+        : `poptart_sample_${warp ? (grainStretch ? 'warp_' : 'clean_') : ''}${loop === 1 ? 'loop_' : ''}${buf.numChannels}`;
       E.heldBy(track, 1);
       let args;
       if (sides != null) {

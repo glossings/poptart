@@ -162,6 +162,15 @@ function claimEngineTrack(label) {
 // same way it has always ignored notes aimed at tracks that don't exist.
 const engineTrack = (label) => trackIds.get(label) ?? label;
 const trackLabel = (id) => trackLabels.get(id) ?? id;
+// The engine id a routing name - audio("low"), .audio("kick"), midi("lead") - reaches, or null
+// when no track goes by that name in the code now. A label renamed away, or deleted with its track
+// kept warm for its return, names nothing: `audio("low")` then reads the bus called low. The
+// desk's own tracks ('#song', '#fx') are never in a buffer and always answer.
+function routableTrack(key) {
+  const id = trackIds.get(key);
+  if (!id) return null;
+  return key.includes('#') || bufferKeys[deckOfKey(key)]?.has(key) ? id : null;
+}
 
 // The two performance decks (see TODO.md). 'a' is the main editor; 'b' is the queued song a mix
 // brings in. A deck-b eval keys its schedulers "b:<label>" (a block label can't contain ':', so
@@ -1447,6 +1456,10 @@ function followTrackRenames(deck, blocks, fresh) {
   }
 }
 const monitorPickerOf = (deck) => (monitorPickers[deck] ??= patternCore.monitorPicker());
+// What each deck has already said about a name that reads a track where a bus is meant (see
+// pattern-core's busShadowWarner): once, until it stops holding.
+const busShadowWarners = { a: null, b: null };
+const busShadowWarnerOf = (deck) => (busShadowWarners[deck] ??= patternCore.busShadowWarner());
 
 /** Put a deck's clock where its state says: sync, the fader's share of its own tempo, the bend. */
 function deckClockApply(deck) {
@@ -4569,10 +4582,10 @@ function wireEngine() {
     const caller = callerTid ? trackLabels.get(callerTid) : null;
     const at = caller ? caller.indexOf(':') : -1;
     if (at > 0) {
-      const scoped = trackIds.get(caller.slice(0, at + 1) + label);
+      const scoped = routableTrack(caller.slice(0, at + 1) + label);
       if (scoped) return scoped;
     }
-    return trackIds.get(label) ?? label;
+    return routableTrack(label) ?? label;
   });
   // Captured plugin programs live in the blob store, not in the code (see blobs.js), so what the
   // scheduler hands the engine is usually a "@id" handle. This is the one place it is turned back
@@ -4664,6 +4677,8 @@ function wireEngine() {
     sendSysex: (device, bytes) => { try { engine?.midiSysexTo?.(device, bytes); } catch { /* engine between restarts */ } },
     // Focus lights the controllers in their programmer mode now (see grid-focus.mjs).
     focusDevices: () => controllerModes?.switched ?? [],
+    // A driven controller's pads, for the engine's MIDI input to play as keys (see widget-lights.mjs's padKeysFor).
+    padKeys: (device, state) => engine?.setPadKeys?.(device, state?.track ?? '', state?.table ?? null),
     // The schedulers' clock, and how long after a note's time it is heard (see widget-lights.mjs).
     now: () => engine?.getTime() ?? Date.now() / 1000,
     latency: () => engine?.outputLatency?.() ?? 0,
@@ -7106,6 +7121,8 @@ async function deviceInSlot(trackLabel, slot) {
     extras: at.files ?? {},
     // The curves drawn onto a control that takes one, as the device reads them.
     shapes: at.shapes ?? null,
+    // The lists a pattern handed over (a scale), by control and slot.
+    lists: at.lists ?? null,
     // The outline of each file it plays (and of a space it synthesizes) as `waves`, and the frames
     // of each table loaded onto it as `tables`, for the pictures of them.
     ...(await deviceSources(kit, descriptor, values, at, { sampleRate: DEVICE_FIGURE_RATE })),
@@ -7121,6 +7138,7 @@ function deviceFigureOpts(state) {
     tables: withLoadedTables(state.kit.tables.sharedBuiltInTables(), state.tables ?? null),
     extras: state.extras,
     shapes: state.shapes ?? null,
+    lists: state.lists ?? null,
     waves: state.waves ?? null,
     sampleRate: DEVICE_FIGURE_RATE,
     // The tempo the track runs at, for a picture on the beat grid: a ducker's dip was drawn at
@@ -8707,6 +8725,16 @@ const routes = {
       else sch.start(scheduleFrom);
     }
 
+    // A bare name read as audio that is both a track label and a bus something sends to reads the
+    // track - said once, with how to choose (see pattern-core's bus-shadow.mjs). As in the browser.
+    for (const w of patternCore.evalBusShadows(busShadowWarnerOf(deck), {
+      blocks: built,
+      readsOf: (b) => (active.includes(b) ? schedulers.get(keyOf(b))?.audioReads : null),
+      groups: routed.groups,
+    })) {
+      eventLogQueue.push({ level: 'warn', text: w.text, detail: w.detail });
+    }
+
     // Any midicc()/midikeys() seen at eval time needs MIDI input running engine-side. The
     // native paths (setParamCC/setMidiNotes) enable it themselves; this covers Tier-1-only
     // use (a cc signal inside arithmetic), whose JS-side sampling needs the /poptart/midiIn
@@ -9079,6 +9107,7 @@ const routes = {
     if (body?.tracks !== undefined) patternCore.setFocusTracks(body?.deck === 'b' ? 'b' : 'a', body.tracks);
     if (body?.focus !== undefined) patternCore.setFocus(body.focus);
     if (body?.knobs) patternCore.setFocusKnobs(body.knobs.deck, body.knobs.at, body.knobs.knobs ?? {}, body.knobs.pool ?? null);
+    if (body?.span) patternCore.setFocusSeqSpan(body.span.deck, body.span.at, body.span.span);
     return { status: 200, body: { ok: true } };
   },
 

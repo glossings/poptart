@@ -239,7 +239,8 @@ const lfoDefName = (shape, audio) => `poptart_lfo_${shape}${audio ? '_ar' : ''}`
 
 function lfoDef(shape, at) {
   return new SynthDef(lfoDefName(shape, at === 'ar'), { out: 0, freq: 1, phase: 0, lo: 0, hi: 1, t_trig: 0 }, (c) => {
-    const ph = wrap(add(Sweep[at](c.t_trig, c.freq), c.phase), 0, 1);
+    // The phase is latched on the trigger rather than added as it stands (see poptart.scd).
+    const ph = wrap(add(Sweep[at](c.t_trig, c.freq), Latch[at](c.phase, add(c.t_trig, Impulse.kr(0)))), 0, 1);
     let uni;
     switch (shape) {
       case 'sine': uni = add(mul(sin(mul(ph, TWO_PI)), 0.5), 0.5); break;
@@ -268,7 +269,7 @@ function shapeLfoDef(at) {
     out: 0, buf: 0, rate: 1, phase: 0, lo: 0, hi: 1, t_trig: 0, envelope: 0, glideSec: 0, glideOn: 0,
   }, (c) => {
     const born = Impulse[at](0);
-    const run = add(Sweep[at](c.t_trig, c.rate), mul(c.phase, sub(1, c.envelope)));
+    const run = add(Sweep[at](c.t_trig, c.rate), mul(Latch[at](c.phase, add(c.t_trig, Impulse.kr(0))), sub(1, c.envelope)));
     const idx = Select[at](c.envelope, [mod(run, 1), min(run, 1)]);
     const frames = BufFrames.kr(c.buf);
     const shaped = add(c.lo, mul(BufRd[at](1, c.buf, mul(idx, max(sub(frames, 1), 0)), 0, 2), sub(c.hi, c.lo)));

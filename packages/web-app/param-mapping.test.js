@@ -45,7 +45,9 @@ test('MappedEngine forwards each scheduler-called method to the underlying engin
   );
   const mapped = new MappedEngine(spyEngine);
 
-  for (const name of schedulerEngineCalls()) {
+  // Answered by the wrapper itself, from the track registry the engine does not have.
+  const answeredHere = ['audioSourceRef'];
+  for (const name of schedulerEngineCalls().filter((n) => !answeredHere.includes(n))) {
     seen.length = 0;
     // getTime is a pure pass-through returning a value; the rest are fire-and-forget. Calling with
     // no/placeholder args is fine - the mapping wrapper tolerates unknown tracks/slots (no spec).
@@ -306,4 +308,18 @@ test('a named parameter on the same plugin still converts its units', () => {
   mapped.setParam('#1', 0, 'Filter 1 Freq', 2000, 0);
   const [, , , , value] = calls.pop();
   assert.ok(value > 0 && value < 1, `a mapped name in Hz has to be normalized, got ${value}`);
+});
+
+test('audioSourceRef says what an audio source goes down as, so a route can be diffed on it', () => {
+  const mapped = new MappedEngine({});
+  assert.equal(mapped.audioSourceRef('#11', 'low'), 'low', 'no resolver: the name as written');
+  const labels = new Map([['low', '#4']]);
+  mapped.setTrackResolver((label) => labels.get(label) ?? label);
+  assert.equal(mapped.audioSourceRef('#11', 'low'), '#4', 'a track labeled low');
+  labels.delete('low'); // renamed away: the bus called low
+  assert.equal(mapped.audioSourceRef('#11', 'low'), 'low');
+  assert.equal(mapped.audioSourceRef('#11', 'bus:low'), 'bus:low');
+  labels.set('fx', '#7');
+  assert.equal(mapped.audioSourceRef('#7', 'fx'), 'bus:fx', 'a track reading its own name reads the bus');
+  assert.equal(mapped.audioSourceRef('#7', 'fx', false), '#7', 'onto a control it means itself');
 });

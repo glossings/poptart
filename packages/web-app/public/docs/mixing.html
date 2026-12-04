@@ -42,7 +42,9 @@ bell: s("pt_keys:1").note("&lt;g4 bb4 c5 d5&gt;*2").pan("-0.6 0.6").postgain(0.3
           <code>.bus("name", amount)</code> sends a track to a named bus, and <code>audio("name")</code>
           plays that bus on another track. <code>.dry(0)</code> silences the track's own output;
           <code>.bsend()</code> does both at once. Both arguments pattern, so
-          <code>.bus("&lt;verb delay&gt;")</code> re-routes as it goes.
+          <code>.bus("&lt;verb delay&gt;")</code> re-routes as it goes. A track with the same name
+          as a bus wins: <code>audio("bus:name")</code> reads the bus and
+          <code>audio("track:name")</code> the track.
         </p>
         <p>
           The send leaves the chain where it is written. After the last device it is the track's

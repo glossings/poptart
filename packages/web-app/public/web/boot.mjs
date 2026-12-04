@@ -297,6 +297,8 @@ export async function boot({
     sendSysex: (device, bytes) => { midi.sendSysex(device, bytes).catch(() => {}); },
     // Focus lights the controllers in their programmer mode now (see pattern-core's grid-focus.mjs).
     focusDevices: () => controllerModes.switched,
+    // A driven controller's pads, for the engine's MIDI input to play as keys (see pattern-core's widget-lights.mjs).
+    padKeys: (device, state) => engine.setPadKeys?.(device, state?.track ?? '', state?.table ?? null),
     now: () => context.currentTime,
     latency: () => (context.baseLatency || 0) + (context.outputLatency || 0),
   });
@@ -355,7 +357,7 @@ export async function boot({
   // Its lines reach the editor as the desktop server's do: a warning on the status line, the rest
   // in the developer console.
   const evaluator = createEvaluator({
-    patternCore, engine, transport, prebakeDefs, log: (line, level) => note({ level: level ?? 'info', text: line }),
+    patternCore, engine, transport, prebakeDefs, log: (line, level, detail) => note({ level: level ?? 'info', text: line, ...(detail ? { detail } : {}) }),
     remotePacks, desk, parse: acorn?.parse ?? null, names: apiNames,
   });
   desk.attach(evaluator);

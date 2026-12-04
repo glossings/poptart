@@ -524,6 +524,8 @@ function install(E) {
         oscs: new Map(), // 'slotN_param' -> same shape as ccs, bound to an OSC address
         ramps: new Map(), // 'slotN_param' -> { synth, bus, index, slot } - polled controls (see rampTo)
         resting: new Map(), // 'slotN_param' -> what the parameter was before the pattern took it
+        steady: new Set(), // 'slotN_param' polled controls the code SETS rather than patterns (see holdParam)
+        hands: new Set(), // 'slotN_param' of those a hand has taken in the plugin's window (see takeHand)
         editWatch: new Map(), // slot -> [listeners] watching for plugin edits
         key, // what Node calls it (see tellTrack)
         held: 0, // active-note count, drives env gates

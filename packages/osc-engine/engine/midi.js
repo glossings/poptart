@@ -18,6 +18,15 @@ function install(E) {
   const S = E.S;
   // defKey -> { kind, fn, num, chan, srcID, free() }: MIDIdef.all.
   E.midiDefs = new Map();
+  // Every controller's latest position this session, by "device name|cc|channel" and, for a binding
+  // on all channels, "device name|cc|0" (the last on any channel). Kept apart from the bindings,
+  // which a stop, a mute or a rebuilt track tears down: a binding made afresh starts where the knob
+  // IS rather than at the bottom of its range (see setParamCC). poptart.scd's midiSawCC.
+  E.midiCCSeen = new Map();
+  E.midiSawCC = (name, num, chan, v) => {
+    E.midiCCSeen.set(`${name}|${num}|${chan}`, v);
+    E.midiCCSeen.set(`${name}|${num}|0`, v);
+  };
   E.midiConnected = new Set();
   E._midiReady = null;
   E._midiIO = E.config.midiIO ?? null;
@@ -133,7 +142,10 @@ function install(E) {
         io.connectAll();
         E.midiConnected = new Set(io.sources().map((s) => s.uid));
         E.midiDef('poptart_cc_forward', 'cc', (val, num, chan, src) => {
-          E.midiNameForUid(src, (name) => E.tell('/poptart/midiIn', name, chan + 1, num, val / 127.0, 'cc'));
+          E.midiNameForUid(src, (name) => {
+            E.midiSawCC(name, num, chan + 1, val / 127);
+            E.tell('/poptart/midiIn', name, chan + 1, num, val / 127.0, 'cc');
+          });
         });
         // NOTES are forwarded too, and the trailing word is which kind of message this is - a cc
         // 7 and a note 7 are different controls and must never bind to each other. Both edges go
@@ -286,8 +298,10 @@ function install(E) {
         existing.bus.set(lo + (existing.last * (hi - lo)));
       } else {
         const bus = Bus.control(S, 1);
-        const entry = { bus, index, lo, hi, last: 0, binding, defKey };
-        bus.set(lo); // hardware position unknown until the knob moves - start at the floor
+        // Where the knob was last seen this session; the floor only for one that has not moved yet.
+        const seen = E.midiCCSeen.get(`${fullName(src)}|${cc}|${channel}`);
+        const entry = { bus, index, lo, hi, last: seen ?? 0, binding, defKey };
+        bus.set(lo + (entry.last * (hi - lo)));
         registerDef(entry);
         E.dropRamp?.(key, track, ccKey);
         target.map(bus);
@@ -357,7 +371,7 @@ function install(E) {
         if (r == null) return;
         if (r.defer) {
           // Raw edge to Node; its answer comes back as /poptart/noteOn and does the playing.
-          E.tell('/poptart/midiNoteIn', key, note, veloc / 127.0, r.on ? 1 : 0);
+          E.tell('/poptart/midiNoteIn', key, r.note ?? note, veloc / 127.0, r.on ? 1 : 0);
           return;
         }
         // Every edge also goes to Node (the note as it sounds) for MIDI record - whether or not
@@ -418,6 +432,22 @@ function install(E) {
   };
 
   E.on('/poptart/clearMidiRoute', (msg) => E.clearMidiRoute(String(msg[1])));
+
+  // A grid controller poptart drives: [device, on, trackId, table]. The worker's input path maps its pads to
+  // the notes of the keys layout on the one track's route and holds every other midikeys() deaf to them (see
+  // ../server/midi-routes.js's padKeys). on 0 hands the device back.
+  E.on('/poptart/padKeys', (msg) => {
+    const device = String(msg[1]);
+    const on = Math.trunc(msg[2]) > 0;
+    const track = String(msg[3] ?? '');
+    const table = on ? String(msg[4] ?? '').split(',').map((x) => Math.trunc(Number(x))) : null;
+    E.fork(async () => {
+      await E.midiEnable();
+      const src = await E.midiSourceFor(device);
+      if (src == null) return;
+      E.midiIO.padKeys(src.uid, on ? { route: `poptart_mk_${track}`, table } : null);
+    });
+  });
 
   E.on('/poptart/injectMidiDevice', (msg) => {
     const targetKey = String(msg[1]);

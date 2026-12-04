@@ -65,7 +65,7 @@ function addTrack(E, key, ctls) {
     head: Synth.basicNew('poptart_head', S, S.nextNodeID()), controllers: new Map(ctls.map((c, i) => [i, c])),
     loaded: new Map(ctls.map((c, i) => [i, c ? 'X' : null]).filter((e) => e[1])), wanted: new Map(),
     nodes: new Map(), wet: new Map(), lfos: new Map(), envs: new Map(), ramps: new Map(), resting: new Map(),
-    taps: new Map(), held: 0, gains: new Map(), xos: new Map(),
+    steady: new Set(), hands: new Set(), taps: new Map(), held: 0, gains: new Map(), xos: new Map(),
   };
   E.tracks.set(key, track);
   return track;
@@ -312,4 +312,82 @@ test('a polled input read only under a smooth() steps; the others keep the 30 ms
   E.rampTo(t1, 'slot0_level', 0, E.paramTarget(t1, 0, 'level', 4), 0.2);
   const plain = sent.filter((m) => m[0] === '/s_new' && m[1] === 'poptart_ramp').at(-1);
   assert.ok(!plain.includes('time'));
+});
+
+// poptart.scd parity: what /poptart/setParam, holdParam, releaseParam and releaseHands do there.
+
+test('a stepped control is set outright: its ramp takes no time', () => {
+  const { E, sent } = engine();
+  addTrack(E, 't', [null, mockCtl(true)]);
+  E.dispatch('/poptart/setParam', ['t', 1, 'cutoff', 0.5, 0, 1]);
+  const born = sent.filter((m) => m[0] === '/s_new' && m[1] === 'poptart_ramp').at(-1);
+  assert.deepStrictEqual(born.slice(born.indexOf('time'), born.indexOf('time') + 2), ['time', 0], 'a stepped control was born gliding');
+  E.dispatch('/poptart/setParam', ['t', 1, 'cutoff', 0.75, 0, 1]);
+  const moved = sent.filter((m) => m[0] === '/n_set').at(-1);
+  assert.deepStrictEqual(moved.slice(moved.indexOf('time'), moved.indexOf('time') + 2), ['time', 0], 'a stepped control glided to its next value');
+  E.dispatch('/poptart/setParam', ['t', 1, 'level', 0.5, 0]);
+  assert.ok(!sent.filter((m) => m[0] === '/s_new' && m[1] === 'poptart_ramp').at(-1).includes('time'), 'an unstepped control keeps the ramp default');
+});
+
+test("one of poptart's own devices takes an open control past 1; a plugin is clipped to 0..1", () => {
+  const { E } = engine();
+  const track = addTrack(E, 't', [null, mockCtl(true), mockCtl(false)]);
+  E.dispatch('/poptart/setParam', ['t', 1, 'cutoff', 2.5, 0, 1]);
+  E.dispatch('/poptart/setParam', ['t', 2, 'cutoff', 2.5, 0]);
+  E.dispatch('/poptart/setParam', ['t', 1, 'level', -1, 0]);
+  assert.strictEqual(track.ramps.get('slot1_cutoff').target, 2.5, 'a file loaded past the built-in options was clipped to the last of them');
+  assert.strictEqual(track.ramps.get('slot2_cutoff').target, 1);
+  assert.strictEqual(track.ramps.get('slot1_level').target, 0);
+});
+
+test('a hand in the window takes a steady control from the poll until Node hands it back', () => {
+  const { E } = engine();
+  const ctl = mockCtl(false);
+  const track = addTrack(E, 't', [null, ctl]);
+  E.dispatch('/poptart/holdParam', ['t', 1, 'Mix', 1]);
+  E.dispatch('/poptart/holdParam', ['t', 1, 'Drive', 0]);
+  E.dispatch('/poptart/setParam', ['t', 1, 'Mix', 0.5, 0]);
+  E.dispatch('/poptart/setParam', ['t', 1, 'Drive', 0.5, 0]);
+  ctl.log.length = 0;
+  // A pattern is left mapped: only a setting the code makes is a hand's to take.
+  assert.deepStrictEqual(E.takeHand('t', track, 1, 1), []);
+  assert.ok(track.ramps.has('slot1_Drive'));
+  assert.deepStrictEqual(E.takeHand('t', track, 1, 7), ['slot1_Mix']);
+  assert.ok(!track.ramps.has('slot1_Mix'), 'the ramp writing the code\'s value stayed');
+  assert.deepStrictEqual(ctl.log, [['unmap', 7]]);
+  // The poll is shut out until the hand is given back.
+  E.dispatch('/poptart/setParam', ['t', 1, 'Mix', 0.6, 0]);
+  assert.ok(!track.ramps.has('slot1_Mix'), 'the poll took the control back from the hand');
+  E.dispatch('/poptart/releaseHands', ['t', 1, 'Mix']);
+  E.dispatch('/poptart/setParam', ['t', 1, 'Mix', 0.6, 0]);
+  assert.strictEqual(track.ramps.get('slot1_Mix')?.target, 0.6, 'a hand given back by name');
+  E.takeHand('t', track, 1, 7);
+  E.dispatch('/poptart/releaseHands', ['t']);
+  assert.strictEqual(track.hands.size, 0, 'an evaluation gives every hand back');
+  // A hold that is no longer steady, and a release, forget it as a setting and as a hand.
+  E.takeHand('t', track, 1, 7);
+  E.dispatch('/poptart/holdParam', ['t', 1, 'Mix', 0]);
+  assert.ok(!track.steady.has('slot1_Mix') && !track.hands.has('slot1_Mix'));
+  E.dispatch('/poptart/holdParam', ['t', 1, 'Mix', 1]);
+  E.dispatch('/poptart/releaseParam', ['t', 1, 'Mix', 0]);
+  assert.ok(!track.steady.has('slot1_Mix'));
+});
+
+test('a gesture in the plugin window takes the hand, and a program we loaded does not', () => {
+  const { E } = engine();
+  const ctl = mockCtl(false);
+  const track = addTrack(E, 't', [null, ctl]);
+  track.editWatch = new Map();
+  ctl.synth = { nodeID: 1000 };
+  ctl.synthIndex = 0;
+  E.watchPluginEdits(track, 't', 1, ctl);
+  E.dispatch('/poptart/holdParam', ['t', 1, 'Mix', 1]);
+  E.dispatch('/poptart/setParam', ['t', 1, 'Mix', 0.5, 0]);
+  E.beginSelfLoad('t_1');
+  ctl.parameterAutomated(7, 0.9);
+  assert.ok(track.ramps.has('slot1_Mix'), 'our own load took the hand');
+  E.endSelfLoad('t_1');
+  E.selfLoads.delete('t_1'); // past the load's tail
+  ctl.parameterAutomated(7, 0.9);
+  assert.ok(track.hands.has('slot1_Mix'), 'a turn in the window did not take the control');
 });

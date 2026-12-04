@@ -143,6 +143,53 @@ test("the native saw, driven by the scheduler's anchors, plays the JS count", as
   assert.ok(worst < 0.01, `the native saw strays ${worst.toFixed(4)} turns from the JS count`);
 });
 
+test('an anchor at the phase the lfo already has is seamless at the sample rate, for a named and a drawn shape', (t) => {
+  // sine(0.3).range(0.3, 0.7) on Distort's Bias at 120 bpm: 0.15 Hz, anchored every few seconds
+  // with the phase the grid says - the phase it is already at. The phase control is a control-rate
+  // input to an audio-rate sum, which interpolates across the block, so the Sweep restarted from
+  // zero while the phase was still sliding over from the last anchor's value: for one block the
+  // bias swept across most of its range and back, and the distortion popped on every anchor.
+  const files = tables([[{ x: 0, y: 0 }, { x: 0.5, y: 1 }, { x: 1, y: 0 }]]);
+  try {
+    const RATE = 0.15;
+    const anchors = [0.18, 4.2, 8.22, 12.24].map((sec) => [sec, (sec * RATE) % 1]);
+    const r = renderNRT([
+      [0, ['/d_recv', bootDef('poptart_lfo_sine_ar')]],
+      [0, ['/d_recv', bootDef('poptart_shape_lfo_ar')]],
+      [0, ['/d_recv', readAr]],
+      [0, ['/b_allocRead', 0, files[0]]],
+      [0, ['/s_new', 'poptart_lfo_sine_ar', 1000, 0, 0, 'out', 20, 'freq', RATE, 'phase', 0, 'lo', 0.3, 'hi', 0.7]],
+      [0, ['/s_new', 'poptart_shape_lfo_ar', 1001, 0, 0, 'out', 22, 'buf', 0, 'rate', RATE, 'phase', 0]],
+      [0, ['/s_new', 't_read_ar', 1100, 1, 0, 'out', 0, 'bus', 20]],
+      [0, ['/s_new', 't_read_ar', 1101, 1, 0, 'out', 1, 'bus', 22]],
+      [0, ['/s_new', 'poptart_lfo_sine_ar', 1002, 0, 0, 'out', 24, 'freq', RATE, 'phase', 0.25]],
+      [0, ['/s_new', 't_read_ar', 1102, 1, 0, 'out', 2, 'bus', 24]],
+      ...anchors.flatMap(([sec, phase]) => [
+        [sec, ['/n_set', 1000, 't_trig', 1, 'phase', phase]],
+        [sec, ['/n_set', 1001, 't_trig', 1, 'phase', phase]],
+      ]),
+    ].map(([tt, m]) => [tt, m.map((v, i) => (i > 0 && typeof v === 'number' && !Number.isInteger(v) ? { type: 'f', value: v } : v))]),
+    { duration: 13, outChannels: 3 });
+    if (!r.data) { t.skip(r.why); return; }
+    // The steepest either shape moves in a sample, with room for rounding: the sine's 0.4 * pi *
+    // rate / SR, the triangle's 2 * rate / SR.
+    const most = [0.4 * Math.PI * RATE / SR, 2 * RATE / SR].map((m) => m * 1.5);
+    for (const ch of [0, 1]) {
+      const what = ch ? 'the drawn shape' : 'the sine';
+      for (const [sec] of anchors) {
+        const at = Math.round(sec * SR);
+        let worst = 0;
+        for (let i = at - BLOCK; i < at + 2 * BLOCK; i++) worst = Math.max(worst, Math.abs(r.at(ch, i) - r.at(ch, i - 1)));
+        assert.ok(worst < most[ch], `${what} jumped ${worst.toFixed(4)} in one sample at the anchor at ${sec} s`);
+      }
+    }
+    // And a shape born at a phase starts there: a quarter turn into the sine is its top.
+    assert.ok(Math.abs(r.at(2, 0) - 1) < 1e-4, `the sine born at phase 0.25 starts at ${r.at(2, 0)}`);
+  } finally {
+    for (const f of files) fs.rmSync(f, { force: true });
+  }
+});
+
 // The trees, as the scheduler sends them.
 const c = (v) => ({ k: 'const', v });
 const inp = (i, rate, source) => ({ k: 'in', i, rate, ...(source ? { source } : {}) });

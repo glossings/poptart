@@ -2581,7 +2581,12 @@ server.waitForBoot {
                 // otherwise the audio clock's ppm-level skew against the note grid accumulates into
                 // audible drift. The unipolar waveforms match pattern-core sampleLfoIR's exactly
                 // (same shapes, same phase origin), so JS and native samplings of a signal agree.
-                var ph = (Sweep.perform(at, t_trig, freq) + phase).wrap(0, 1);
+                // The phase is LATCHED on the trigger (and at birth), not added as it stands: a
+                // control-rate input to an audio-rate sum is interpolated across the block, so at
+                // an anchor the Sweep restarted from zero while the phase was still sliding from
+                // the last anchor's value to this one's - for one block the shape ran from
+                // wherever the old phase put it, a jump across the range of whatever it drove.
+                var ph = (Sweep.perform(at, t_trig, freq) + Latch.perform(at, phase, t_trig + Impulse.kr(0))).wrap(0, 1);
                 var uni = switch(shape,
                     \sine, { (ph * 2pi).sin * 0.5 + 0.5 },
                     \tri, { 1 - ((ph * 2) - 1).abs },
@@ -2609,7 +2614,8 @@ server.waitForBoot {
         SynthDef(if (at == \ar) { \poptart_shape_lfo_ar } { \poptart_shape_lfo },
             { |out, buf, rate = 1, phase = 0, lo = 0, hi = 1, t_trig = 0, envelope = 0, glideSec = 0, glideOn = 0|
             var born = Impulse.perform(at, 0);
-            var run = Sweep.perform(at, t_trig, rate) + (phase * (1 - envelope));
+            // The phase latched on the trigger, as in the shapes above.
+            var run = Sweep.perform(at, t_trig, rate) + (Latch.perform(at, phase, t_trig + Impulse.kr(0)) * (1 - envelope));
             var idx = Select.perform(at, envelope, [run % 1, run.min(1)]);
             var frames = BufFrames.kr(buf);
             var shaped = lo + (BufRd.perform(at, 1, buf, idx * (frames - 1).max(0), 0, 2) * (hi - lo));
@@ -5738,6 +5744,7 @@ OSCdef(\poptartClearParamLFO, { |msg|
 // Node asks for MIDI explicitly when a pattern's only MIDI use is Tier-1 (the native handlers
 // below all enable it themselves).
 {
+var padGates, padNote;
 OSCdef(\poptartMidiInit, { midiEnable.() }, '/poptart/midiInit');
 
 // Connected sources as the "device name" strings midicc()/midikeys() match against, for the
@@ -5946,6 +5953,50 @@ OSCdef(\poptartClearParamOSC, { |msg|
 
 OSCdef(\poptartOscInit, { oscEnable.() }, '/poptart/oscInit');
 
+// A grid controller poptart drives (see pattern-core's grid-focus.mjs): its pads are not keys for every
+// midikeys() on it. padGates maps a source's uid to (route: the one track's key, table: the 128 notes its
+// pad numbers play, -1 for none, held: the pad -> note each held pad began, so its release ends that
+// note whatever the table says by then). padNote is what a route's handler asks first: the note to play
+// from, or nil when the route hears nothing of the message - every route but the picked one, and a
+// message no pad sends. Before the route's own transpose, scale or defer, so a pad is a key like any
+// other of the track. No gate for a source: the note as it came.
+padGates = IdentityDictionary.new;
+padNote = { |src, key, kind, chan, note, veloc|
+    var g = padGates[src], rawKey = (chan * 128) + note, n;
+    if (g.isNil) { note } {
+        if (g[\route] != key) { nil } {
+            case
+            { (kind == \on) and: { veloc > 0 } } {
+                n = g[\table][note];
+                if (n >= 0) { g[\held][rawKey] = n; n } { nil };
+            }
+            { (kind == \off) or: { kind == \on } } { g[\held].removeAt(rawKey) }
+            { kind == \poly } {
+                n = g[\table][note];
+                if (n >= 0) { n } { nil };
+            };
+        };
+    };
+};
+// [device, on, trackId, table]: on 0 hands the device back.
+OSCdef(\poptartPadKeys, { |msg|
+    var device = msg[1].asString, on = msg[2].asInteger > 0, trackKey = msg[3].asString;
+    var src;
+    midiEnable.();
+    src = midiSourceFor.(device);
+    if (src.notNil) {
+        if (on) {
+            padGates[src.uid] = (
+                route: trackKey.asSymbol,
+                table: msg[4].asString.split($,).collect(_.asInteger),
+                held: padGates[src.uid] !? { |g| g[\held] } ?? { Dictionary.new }
+            );
+        } {
+            padGates.removeAt(src.uid);
+        };
+    };
+}, '/poptart/padKeys');
+
 // midikeys(): route a device's live performance stream to the track's instrument. Handlers
 // forward straight to the slot-0 controller's MIDI input - deliberately NOT through the
 // timestamped-bundle path the scheduler uses, since live playing wants "now", not a lookahead
@@ -6013,8 +6064,10 @@ OSCdef(\poptartMidiRoute, { |msg|
                 // exactly these by name (see clearMidiRoute). Kept across a re-registration for
                 // the same reason. Empty in defer mode, where Node holds the same table.
                 sounding = (track[\midiRoute] !? { |r| r[\sounding] }) ?? { IdentityDictionary.new };
-                MIDIdef.noteOn(kOn, { |veloc, note, chan|
-                    var ctl, rawKey = (chan * 128) + note;
+                MIDIdef.noteOn(kOn, { |veloc, note, chan, srcId|
+                    var ctl, rawKey = (chan * 128) + note, mapped = padNote.(srcId, key, \on, chan, note, veloc);
+                    if (mapped.notNil) {
+                    note = mapped;
                     if (defer) {
                         // Raw edge to Node; Node's answer comes back as /poptart/noteOn and does
                         // the playing (and the midiNoteIn record feed, with the mapped pitch).
@@ -6045,9 +6098,12 @@ OSCdef(\poptartMidiRoute, { |msg|
                             };
                         };
                     };
+                    };
                 }, chan: chanArg, srcID: uid);
-                MIDIdef.noteOff(kOff, { |veloc, note, chan|
-                    var ctl, rawKey = (chan * 128) + note;
+                MIDIdef.noteOff(kOff, { |veloc, note, chan, srcId|
+                    var ctl, rawKey = (chan * 128) + note, mapped = padNote.(srcId, key, \off, chan, note, veloc);
+                    if (mapped.notNil) {
+                    note = mapped;
                     if (defer) {
                         nodeAddr.sendMsg("/poptart/midiNoteIn", key.asString, note, veloc / 127.0, 0);
                     } {
@@ -6060,18 +6116,22 @@ OSCdef(\poptartMidiRoute, { |msg|
                             if (track[\held] == 0) { track[\envs].do { |e| e[\synth].set(\gate, 0) } };
                         };
                     };
+                    };
                 }, chan: chanArg, srcID: uid);
-                MIDIdef.bend(kBend, { |val, chan|
-                    track[\controllers][0] !? { |c| c.midi.bend(chan, val) };
+                // Bend, touch and CC are not a driven controller's to send on (its buttons are CCs): only a
+                // source with no gate passes them. Poly pressure follows its pad's note.
+                MIDIdef.bend(kBend, { |val, chan, srcId|
+                    if (padGates[srcId].isNil) { track[\controllers][0] !? { |c| c.midi.bend(chan, val) } };
                 }, chan: chanArg, srcID: uid);
-                MIDIdef.touch(kTouch, { |val, chan|
-                    track[\controllers][0] !? { |c| c.midi.touch(chan, val) };
+                MIDIdef.touch(kTouch, { |val, chan, srcId|
+                    if (padGates[srcId].isNil) { track[\controllers][0] !? { |c| c.midi.touch(chan, val) } };
                 }, chan: chanArg, srcID: uid);
-                MIDIdef.polytouch(kPoly, { |val, note, chan|
-                    track[\controllers][0] !? { |c| c.midi.polyTouch(chan, quantize.(note), val) };
+                MIDIdef.polytouch(kPoly, { |val, note, chan, srcId|
+                    var mapped = padNote.(srcId, key, \poly, chan, note, val);
+                    if (mapped.notNil) { track[\controllers][0] !? { |c| c.midi.polyTouch(chan, quantize.(mapped), val) } };
                 }, chan: chanArg, srcID: uid);
-                MIDIdef.cc(kCc, { |val, num, chan|
-                    track[\controllers][0] !? { |c| c.midi.control(chan, num, val) };
+                MIDIdef.cc(kCc, { |val, num, chan, srcId|
+                    if (padGates[srcId].isNil) { track[\controllers][0] !? { |c| c.midi.control(chan, num, val) } };
                 }, chan: chanArg, srcID: uid);
                 track[\midiRoute] = (keys: [kOn, kOff, kBend, kTouch, kPoly, kCc], sounding: sounding);
                 ("poptart: track " ++ key ++ " playing live from " ++ src.device ++ " " ++ src.name

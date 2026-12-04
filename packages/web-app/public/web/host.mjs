@@ -334,6 +334,8 @@ export function createHost({
     waves: state?.waves ?? null,
     // ...and any curve somebody drew for a control that takes one.
     shapes: state?.shapes ?? null,
+    // ...and the lists a pattern handed over (a scale), for a picture tuned to one.
+    lists: state?.lists ?? null,
     extras: state?.extras ?? null,
     // What the processor says it is doing right now, where it has been asked - the grains a
     // granulator has in the air. Only the live poll has one; a panel being built has not.
@@ -751,6 +753,7 @@ export function createHost({
       if (body?.tracks !== undefined) patternCore.setFocusTracks(body?.deck === 'b' ? 'b' : 'a', body.tracks);
       if (body?.focus !== undefined) patternCore.setFocus(body.focus);
       if (body?.knobs) patternCore.setFocusKnobs(body.knobs.deck, body.knobs.at, body.knobs.knobs ?? {}, body.knobs.pool ?? null);
+      if (body?.span) patternCore.setFocusSeqSpan(body.span.deck, body.span.at, body.span.span);
       return { ok: true };
     },
     // A row option written as a signal, read as the row's pass begins (see widget-host.mjs's option).

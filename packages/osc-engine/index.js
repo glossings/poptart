@@ -1416,12 +1416,17 @@ class OscEngine {
         if (at?.path) (sources ??= {})[index] = { name: ref, path: at.path, table: at.table };
       }
     }
-    // The lists a pattern handed over, named as the browser names them.
+    // The lists a pattern handed over, named as the browser names them - and the lists
+    // themselves, by control and slot, for a figure tuned to one (the browser's deviceState too).
+    let lists = null;
     for (const [held, one] of this._deviceLists) {
       if (!held.startsWith(`${key}|`)) continue;
       const control = held.slice(key.length + 1);
       files[control] = { ...(files[control] ?? {}) };
       for (const [index, label] of one.labels) files[control][index] = label;
+      lists ??= {};
+      lists[control] = {};
+      for (const [ref, index] of one.byRef) lists[control][index] = ref === '' ? [] : ref.split(',').map(Number);
     }
     return {
       id: device.id,
@@ -1432,6 +1437,7 @@ class OscEngine {
       files,
       shapes,
       sources,
+      lists,
     };
   }
 
@@ -3122,6 +3128,17 @@ class OscEngine {
     const latency = Number.isFinite(atTime) ? this._latency(atTime) : 0;
     this._send('/poptart/trackRunning', [trackId, running ? 1 : 0, latency]);
   }
+  /**
+   * A grid controller poptart drives (`device`, as getMidiDestinations() names it): its pads are not
+   * notes for every midikeys() on it. `trackId` is the one route they play - `table` the 128 notes
+   * its pad numbers map to (-1 for none), applied before the route's own pitch ops, so a pad is a
+   * key like any other of that track - and '' leaves every route deaf to the device. `table` null
+   * hands the device back: its routes hear it as they always did. Done in the MIDI input itself.
+   */
+  setPadKeys(device, trackId = '', table = null) {
+    if (!device) return;
+    this._send('/poptart/padKeys', [String(device), table ? 1 : 0, String(trackId ?? ''), table ? table.map((n) => Math.trunc(n)).join(',') : '']);
+  }
   clearMidiNotes(trackId) {
     this._dropDeferRoute(trackId);
     this._direct.heldReset(trackId); // clearMidiRoute zeroes the held count sclang-side too
@@ -3217,6 +3234,11 @@ class OscEngine {
       const [chA, chB] = hwChans ?? [0, 1];
       this._send('/poptart/setAudioInput', [trackId, name, chA, chB]);
     }
+  }
+  // What an audio source name goes down as - which the scheduler diffs its routes on. This engine
+  // takes names as written; the host's wrapper answers with the track id a label resolves to.
+  audioSourceRef(trackId, name) {
+    return name;
   }
   clearInputSource(trackId) {
     this._midiHeadKind.delete(trackId);

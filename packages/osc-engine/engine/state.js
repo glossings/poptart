@@ -102,6 +102,8 @@ function install(E) {
         const track = E.builtTrack(key) ?? await E.awaitTrack(key);
         if (track != null && await E.awaitLoaded(track, slot)) {
           const ctl = track.controllers.get(slot);
+          // A device's controls left on ramps nothing polls take the program too (see dropHandRamps).
+          if (typeof ctl.mapAudio === 'function') E.dropHandRamps?.(key, track, slot);
           // Until a little after it lands, whatever this plugin says about itself is this program
           // arriving, not a pair of hands (see selfLoads).
           E.beginSelfLoad(seqKey);

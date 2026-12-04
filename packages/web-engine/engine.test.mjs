@@ -13,7 +13,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { FakeAudioContext, fakeWorkletFor } from './fake-context.mjs';
-import { catalog } from './src/catalog.mjs';
+import { catalog, shippedPresets } from './src/catalog.mjs';
 import { TRACK_BEND_PARAM } from './src/descriptor.mjs';
 import { WebAudioEngine } from './src/engine/web-audio-engine.mjs';
 import { renderRange, renderShape } from './src/engine/modulators.mjs';
@@ -656,6 +656,29 @@ test('a device state round-trips as its parameter map, in real units', async () 
   engine.setParam('t1', 1, 'Cutoff', 0.1, 0);
   assert.equal(await engine.setPluginState('t1', 1, JSON.stringify({ params: { cutoff } }), 0), true);
   assert.equal(engine.tracks.get('t1').slots.get(1).values.cutoff, cutoff);
+});
+
+test('a file picked onto a Click Sample does not outlast a preset that names none', async () => {
+  const samples = {
+    indexOf: (pack, key) => (pack === 'files' && key === 'long' ? 0 : null),
+    bytes: async () => null,
+    get: (pack, index) => (pack === 'files' && index === 0 ? { buffer: fakeBuffer(4096) } : null),
+  };
+  const { engine } = makeEngine({ samples });
+  engine.createTrack('t1');
+  engine.loadInstrument('t1', 'Kick');
+  engine.setParam('t1', 0, 'Click Sample', 'files:long', 0);
+  const slot = engine.tracks.get('t1').slots.get(0);
+  assert.equal(slot.values.clicksample, 1, 'the file is on the control');
+  const rumble = shippedPresets().find((p) => p.plugin === 'Kick' && p.id === 'rumble').state;
+  assert.equal(await engine.setPluginState('t1', 0, rumble, 0), true);
+  assert.equal(slot.values.clicksample, 0, 'the preset left the file playing');
+  // What the processor reads: a k-rate control is its AudioParam's value where the worklet
+  // declares one, and a message where it does not.
+  const declared = slot.built.node.parameters.get('clicksample');
+  const posted = slot.built.node.messages.filter((m) => m.kind === 'param' && m.id === 'clicksample');
+  assert.equal(declared ? declared.value : posted.at(-1)?.value, 0, 'the processor was not told');
+  assert.deepEqual(JSON.parse(Buffer.from(await engine.getPluginState('t1', 0), 'base64').toString('utf8')).files, {});
 });
 
 test('a looper is never saved recording: Record and Clear stay out of its state, both ways', async () => {

@@ -240,6 +240,35 @@ test('midicc writes its bus from the worker and keeps the knob position for a ra
   assert.equal(server.got.length, 0, 'a cleared knob writes nothing');
 });
 
+test('a knob or fader bound afresh starts where it was last seen this session, not at the floor', async (t) => {
+  const { E, io, told, sent } = rig(t);
+  const track = addTrack(E, 'pad', fakeVst());
+  E.awaitTarget = async () => ({ kind: 'control', index: 4, map() {}, unmap() {} });
+  await E.midiEnable();
+  io.fakeIn(SRC.uid, 0xB0, 74, 127);
+  await until(() => told.some((m) => m.address === '/poptart/midiIn' && m.args[2] === 74));
+  sent.length = 0;
+  E.dispatch('/poptart/setParamCC', ['pad', 1, 'Cutoff', 'fake keys', 74, 0, 0.2, 0.6]);
+  await until(() => track.ccs.size === 1);
+  const cc = track.ccs.get('slot1_Cutoff');
+  assert.equal(cc.last, 1, 'the knob was taken to be at the bottom');
+  const set = sent.find((m) => m[0] === '/c_set' && m[1] === cc.bus.index);
+  assert.ok(set && Math.abs(set[2] - 0.6) < 1e-6, 'its bus did not start at the top of the range');
+  // An address's latest arguments, by position, for osc().
+  E.oscReceive({ address: '/fader/2', args: [{ type: 's', value: 'x' }, { type: 'f', value: 0.5 }] });
+  sent.length = 0;
+  E.dispatch('/poptart/setParamOSC', ['pad', 1, 'Mix', '/fader/2', 1, 0, 2]);
+  await until(() => track.oscs.size === 1);
+  const fader = track.oscs.get('slot1_Mix');
+  assert.equal(fader.last, 0.5, 'the fader was taken to be at the bottom');
+  const oscSet = sent.find((m) => m[0] === '/c_set' && m[1] === fader.bus.index);
+  assert.ok(oscSet && Math.abs(oscSet[2] - 1) < 1e-6);
+  // One that has not moved yet starts at the floor.
+  E.dispatch('/poptart/setParamOSC', ['pad', 2, 'Mix', '/fader/3', 0, 0.1, 2]);
+  await until(() => track.oscs.size === 2);
+  assert.equal(track.oscs.get('slot2_Mix').last, 0);
+});
+
 test('the input feed forwards ccs and both note edges to Node', async (t) => {
   const { E, io, told } = rig(t);
   await E.midiEnable();

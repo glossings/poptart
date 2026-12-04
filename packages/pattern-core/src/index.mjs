@@ -17,8 +17,8 @@ export { onWidgetMidi, setWidgetLearn, bindWidget, traceWidget, programmerModeWa
 export { CONTROLLER_PROFILES, profileOf, lightingOf, createControllerModes, setControllerPlatform } from './controller-modes.mjs';
 export { hexToRgb127, shades, dim, nearestVelocity, PALETTE } from './light-colors.mjs';
 // Focus: a grid controller's free pads follow the row of cells the editor is on (see grid-focus.mjs).
-export { FOCUS_KINDS, FOCUS_ROWS, FOCUS_LAYOUTS, freePadRows, focusCells, setFocus, setFocusTracks, focusNow, focusTracks, focusScroll, focusTrackPage, ACID_PAD_ROWS, acidPool, acidPads, focusSelected, selectFocusStep, focusStepScroll, setFocusKnobs, focusKnobs, focusPool } from './grid-focus.mjs';
-export { focusView, selectedColor } from './widget-lights.mjs';
+export { FOCUS_KINDS, FOCUS_ROWS, FOCUS_LAYOUTS, freePadRows, focusCells, setFocus, setFocusTracks, focusNow, focusTracks, focusScroll, focusTrackPage, ACID_PAD_ROWS, acidPool, acidPads, focusSelected, selectFocusStep, focusStepScroll, setFocusKnobs, focusKnobs, focusPool, SEQ_PAD_STEP_ROWS, seqPads, setFocusSeqSpan, focusSeqSpan, focusSeqHeight, setFocusSeqHeight, scrollFocusSteps, KEYS_ROW_STEP, KEYS_ROOT_OCTAVE, KEYS_OCTAVE_RANGE, keysPads, keysScaleOf, setKeysTrack, keysTrackFor, focusKeysOctave, shiftKeysOctave, keysTable } from './grid-focus.mjs';
+export { focusView, selectedColor, padKeysFor } from './widget-lights.mjs';
 // A pad's hit played on a track, for the hosts' logs of notes played by hand (see pads.mjs).
 export { onPadPlayed, padsRollNotes } from './pads.mjs';
 // Lights sent back to the controller a control is bound to (see widget-lights.mjs).
@@ -35,6 +35,7 @@ export { recordingToMini, UNQUANTIZED_GRID, recordingToRoll, captureWindow, reco
 export { parseMidiFile, midiFileToLanes, midiLanesToPianoroll, pickGrid, detectKey, GRID_CANDIDATES, BEATS_PER_CYCLE } from './midifile.mjs';
 export { parseMini, getStepsForCycle, stepLocs } from './mini.mjs';
 export { splitLabeledBlocks, isBareCallBlock, isBusBlock, isBodylessGroup, isRowlessBlock } from './labels.mjs';
+export { audioReadsOf, busSendersOf, busShadows, busShadowWarner, evalBusShadows } from './bus-shadow.mjs';
 export { isGroupSig, applyGroupTransforms, routeGroups, treeOfBlocks, normalizeGroupTree, parentsOf, ancestorsOf, descendantsOf, markerResolver, trackNames, monitorPicker, MONITOR_SUFFIX, groupOrder, GROUP_ROOT } from './groups.mjs';
 export { injectLocations, injectLocationsMapped, isPatternPosition, miniOffRanges } from './locations.mjs';
 export { blockSource, noteBlockFailure, describeEvalError, warningWhere, withPosition, withDeepStacks, nearestName, plainText, locateStack, lineCol, bracketProblem, resetBlockSources } from './eval-errors.mjs';
@@ -58,5 +59,5 @@ export { TRIGGER_GRID, triggerGrid, triggerStep, sampledEdges, shapePulses, shap
 export { recordMotion, createMotionRecorder, motionWindow, takePoints, punchPoints, fitTake, takeMotionTakes, releaseWidget, withLiveReads, createStepReads, withStepReads, stepHeard, motionSourceOf, captureMotion, clearCaptureHistory, setMotionClock, feedParamMove, kitMove, seqMove, motionPlaying, CAPTURE_KEEP_CYCLES, CAPTURE_KEEP_SEC, MOTION_DEFAULT_CYCLES, MOTION_IDLE_CYCLES } from './motion.mjs';
 export { kitNoteOf, KIT_FIELDS, KIT_SOUNDS, KIT_FIRST_NOTE, KIT_STEPS, KIT_TYPES, kitSound, kitSoundValues, kitSoundsList, parseKitSound, kitSoundName, throwKitSounds, throwKitRow, throwKitGroove, kitRowsText, newKitSeed, kitPartOf, KIT_PRESETS } from './kit.mjs';
 export { ACID_KNOBS, ACID_DEFAULT_STEPS, acidLoop, setAcidLoop, acidKnob, throwAcidRow, newAcidSeed, parseAcidRow, acidNotes, mutateAcidRow, setAcidStep, acidToken, acidPoolFor } from './acid.mjs';
-export { SEQ_DEFAULT_STEPS, SEQ_ROOT, seqReach, seqTimeline, seqPlayStep, parseSeqRow, seqToken, seqRestRow, seqNotes, setSeqStep, seqHeightFor, seqLoopSteps, seqBakePulses, randomSeqHeights, seqLoopHits, seqDensityRow, seqStepAt, seqTapPress, seqTapRelease } from './seq.mjs';
+export { SEQ_DEFAULT_STEPS, SEQ_ROOT, seqReach, seqTimeline, seqPlayStep, parseSeqRow, seqToken, seqRestRow, seqNotes, setSeqStep, seqHeightFor, seqLoopSteps, seqBakePulses, randomSeqHeights, seqLoopHits, seqDensityRow, seqStepAt, seqTapPress, seqTapRelease, seqHeightOfNote, seqNoteOfHeight } from './seq.mjs';
 export { CHARACTER_KNOBS, CHARACTER_KEYS, CHARACTER_OFF, CHARACTER_PRESETS, CHARACTER_PRESET_NAMES, scaleKnob, resolveCharacter, characterOutputOn, characterVoiceOn, normalizeCharacter, setGlobalCharacter, globalCharacter, restoreGlobalCharacter, findCharacterCallAt, readCharacterCall, characterCallEdits, applyCharacterEdits } from './character.mjs';

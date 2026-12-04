@@ -14,6 +14,9 @@ function install(E) {
   const S = E.S;
   // defKey -> { address, fn, free() }: OSCdef.all for the input port.
   E.oscDefs = new Map();
+  // Each address's latest arguments this session, which a binding made afresh starts from (see
+  // setParamOSC) - as midiCCSeen keeps a knob's. poptart.scd's oscSeen.
+  E.oscSeen = new Map();
   E.oscSocket = null;
 
   E.oscDef = (key, address, fn) => {
@@ -34,6 +37,7 @@ function install(E) {
     // What an OSCdef's function saw: [address, ...args], a non-number left as it came.
     const msg = [m.address, ...args.map((a) => (a.num ? a.value : a.value))];
     const isNum = [false, ...args.map((a) => a.num)];
+    E.oscSeen.set(m.address, args);
     for (const def of [...E.oscDefs.values()]) {
       if (def.address !== m.address) continue;
       try { def.fn(msg, isNum); } catch (err) { E.error(`OSCdef ${def.address}`, err); }
@@ -124,8 +128,10 @@ function install(E) {
         existing.bus.set(lo + (existing.last * (hi - lo)));
       } else {
         const bus = Bus.control(S, 1);
-        const entry = { bus, index, lo, hi, last: 0, binding, defKey };
-        bus.set(lo); // the fader's position is unknown until it moves - start at the floor
+        // Where the fader was last seen this session; the floor only for one that has not sent yet.
+        const seen = E.oscSeen.get(address)?.[argIndex];
+        const entry = { bus, index, lo, hi, last: seen?.num ? Number(seen.value) : 0, binding, defKey };
+        bus.set(lo + (entry.last * (hi - lo)));
         registerDef(entry);
         E.dropRamp?.(key, track, oscKey);
         target.map(bus);

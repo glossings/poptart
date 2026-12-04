@@ -25,6 +25,7 @@
 //    Same signal, same shape either way: a note-gated modulator sampled here reads the track's
 //    own note grid (withNoteGate), which is what the engine gates the native one from too.
 
+import { audioReadsOf } from './bus-shadow.mjs';
 import { defScopeOf, withDefDeck } from './rolls.mjs';
 import { Sig, steadyValue, sampleBound, CHANNEL_DEFAULTS, channelDefault, GRAIN_CHANNELS, DEFAULT_BEND_RANGE, bendRangeWarning, bendIsMidi, LOOP_MODES, loopModeAt, channelAt, soundingEnd, timeShift, grooveVelScale, endEdgeStep, warnPattern, lfoRateHz, lfoPhaseCount, lfoShapes, resolvePreset, paramExpr, lfoRateChanges, envSettingsAt, ENV_SETTING_KEYS, withNoteGate, withEventSpan, noteGateFromGrid, withSampleLength, currentEventSpan, setTrackGate } from './signal.mjs';
 import { scalePitchClasses, parseScaleName, degreeToMidi, quantizeToScale, globalScale, noteToMidi } from './notes.mjs';
@@ -36,6 +37,7 @@ import { withLiveReads, withoutHearing, createStepReads, withStepReads, stepHear
 import { withPressWindow } from './triggers.mjs';
 import { playsPads, withPadsNow, padPlayed } from './pads.mjs';
 import { probedRows, withRowProbe, rowStep } from './row-probe.mjs';
+import { setKeysTrack } from './grid-focus.mjs';
 import { stepLocs } from './mini.mjs';
 import { routePlan, routeLatencies, routeControlDefault, routeItems } from './route.mjs';
 import { deviceParamSpec, deviceTakesScale, isCountSpec, unitConversion, unitPosition, unitTree, noteHz, midiHz, midiHzTree, takesHz, secondsPerBeat, BEATS } from './units.mjs';
@@ -74,7 +76,9 @@ function hwChannels(hw) {
 }
 
 // One audio route as the engine will wire it - the resolved source name, hardware channels and
-// gain - so two evals asking for the same thing compare equal (see setPattern's routing).
+// gain - so two evals asking for the same thing compare equal (see setPattern's routing). `name`
+// is what the engine resolves the written name to NOW (see Scheduler#_audioRef): the same words
+// can mean another source after a rename, and that is a different route.
 function audioRouteKey(name, hwChans, gain = 1) {
   return JSON.stringify([name, hwChans, gain]);
 }
@@ -925,6 +929,8 @@ export class Scheduler {
     this._scalesInEffect = new Map();
     this._sentAudioInjects = new Map(); // fx slot -> audioRouteKey last wired, for diffing and teardown
     this._sentExprs = new Map();        // "slot:name" -> JSON of the expression last sent (see _expanded)
+    this._sentExprRefs = new Map();     // "slot:name" -> what its audio sources resolved to when sent
+    this.audioReads = [];               // bare names the last pattern reads as audio (see bus-shadow.mjs)
     this._adoptedExprs = false;         // whether the expressions the engine already held have been read in
     this._warnedNoExprs = false;        // the "this engine cannot evaluate expressions" warning, once
     this._expandedFor = null;           // the pattern _expandedCache was worked out for
@@ -1522,11 +1528,16 @@ export class Scheduler {
     // Live MIDI keys (midikeys(...)): the device's note stream plays this track engine-side -
     // live input never goes through the lookahead clock, so latency stays at the MIDI driver's.
     // Idempotent re-sends on re-eval; dropping the midikeys() source tears the route down.
+    // The controller this route listens to can pick the track and play it from its pads: the engine maps
+    // the pad to a note of the keys layout on this route (see widget-lights.mjs's padKeys), so the
+    // pitch ops above apply to it as to any key.
     if (sig.midiNotes) {
       const route = this._routePitchArgs(sig.midiNotes.pitchOps);
       this.engine.setMidiNotes(this.trackId, sig.midiNotes.device, sig.midiNotes.channel ?? 0, route.pcs, route.transpose, route.noteMap);
-    } else if (this._midiRouted) {
-      this.engine.clearMidiNotes(this.trackId);
+      setKeysTrack(this.deck, this.label, { device: sig.midiNotes.device, scale: sig.midiNotes.scale ?? sig.buildScale ?? globalScale() ?? null, trackId: this.trackId });
+    } else {
+      if (this._midiRouted) this.engine.clearMidiNotes(this.trackId);
+      setKeysTrack(this.deck, this.label, null);
     }
     this._midiRouted = !!sig.midiNotes;
 
@@ -1652,7 +1663,7 @@ export class Scheduler {
       if (src) {
         const route = this._routePitchArgs(src.pitchOps);
         const hw = hwChannels(src.hw);
-        const key = src.io === 'audio' ? audioRouteKey(src.name, hw) : null;
+        const key = src.io === 'audio' ? audioRouteKey(this._audioRef(src.name), hw) : null;
         if (key == null || key !== this._sentInputRoute) {
           this.engine.setInputSource(this.trackId, src.io, src.name, src.channel ?? 0, route.pcs, hw, route.transpose, route.noteMap);
         }
@@ -1687,7 +1698,7 @@ export class Scheduler {
       for (const inj of sig.audioInjects ?? []) {
         const hw = hwChannels(inj.hw);
         const gain = inj.gain ?? 1;
-        const key = audioRouteKey(inj.name, hw, gain);
+        const key = audioRouteKey(this._audioRef(inj.name), hw, gain);
         next.set(inj.slot, key);
         if (this._sentAudioInjects.get(inj.slot) !== key) this.engine.injectAudio(this.trackId, inj.slot, inj.name, gain, hw);
       }
@@ -1707,6 +1718,8 @@ export class Scheduler {
     // the sound. An engine that cannot do this at all says so once and keeps playing - the rest
     // of the pattern is fine, and a track that refuses to sound is the worse failure.
     const { exprs } = this._expanded(sig);
+    // The bare names this pattern reads as audio, for the host's track-or-bus warning (bus-shadow.mjs).
+    this.audioReads = audioReadsOf(sig, exprs);
     if (typeof this.engine.setParamExpr === 'function') {
       // What the ENGINE holds, the first time through: the engine track outlives this Scheduler
       // (a re-eval, a label removed and re-added), so an expression the new pattern dropped is
@@ -1719,10 +1732,19 @@ export class Scheduler {
         }
       }
       const next = new Map();
+      const nextRefs = new Map();
       for (const [at, e] of exprs) {
         const json = JSON.stringify(e.tree);
+        const refs = this._exprRefs(e.tree);
         next.set(at, json);
-        if (this._sentExprs.get(at) !== json) this.engine.setParamExpr(this.trackId, e.slot, e.name, e.tree);
+        nextRefs.set(at, refs);
+        // The same tree whose sources now resolve elsewhere (a renamed track, a label gone and a
+        // bus of its name left) is sent again. One adopted from the engine has no record of what
+        // it resolved to, and is left as it is.
+        const was = this._sentExprRefs.get(at);
+        if (this._sentExprs.get(at) !== json || (was !== undefined && was !== refs)) {
+          this.engine.setParamExpr(this.trackId, e.slot, e.name, e.tree);
+        }
       }
       for (const at of this._sentExprs.keys()) {
         if (next.has(at)) continue;
@@ -1730,6 +1752,7 @@ export class Scheduler {
         this.engine.clearParamExpr(this.trackId, Number(at.slice(0, cut)), at.slice(cut + 1));
       }
       this._sentExprs = next;
+      this._sentExprRefs = nextRefs;
     }
 
     // MIDI injected into a plugin from a named source (Sig#midi injector): another track's notes
@@ -1915,6 +1938,16 @@ export class Scheduler {
       resolved = { ...resolved, ...(rateFromAnchors ? { rateFromAnchors: true } : {}) };
       delete resolved.rateSig;
     }
+    if (m.kind === 'lfo' && lfoAnchored(ir)) {
+      // A free LFO is born where the grid says it is now, as the anchors count it (see _anchorAt):
+      // the engine starts it at the phase it is sent and runs it from there. Sent the pattern's
+      // own phase offset, one added mid-play ran from that until its first anchor snapped it to
+      // the grid a lookahead later - a jump in whatever it drove, on every eval that added one.
+      // A note-gated shape keeps its offset: each note restarts it from there.
+      const from = m.phaseOriginSec == null ? null : { sec: m.phaseOriginSec, cycle: m.phaseOriginCycle };
+      const total = withLiveReads(() => lfoPhaseCount(ir, nowSec, cps, nowCycle, from), RATE_READS);
+      resolved = { ...resolved, phaseCycles: ((total % 1) + 1) % 1 };
+    }
     if (m.kind === 'lfo' && ir.shape === 'custom') {
       // A drawn shape reaches the engine as breakpoints, and this is where its NAME becomes them
       // (see lfoShapes): the engine is deliberately ignorant of pattern-core, and by the time a
@@ -2022,6 +2055,7 @@ export class Scheduler {
       this.engine.clearMidiNotes(this.trackId);
       this._midiRouted = false;
     }
+    setKeysTrack(this.deck, this.label, null);
     // The same goes for a head MIDI route, midi("a"): another track's notes, played into this
     // one's instrument engine-side. Left up, a muted or deleted b: midi("a").synth(...) went on
     // playing a's notes. Clearing it releases what it holds, and setPattern sends it again on the
@@ -2163,6 +2197,28 @@ export class Scheduler {
 
   // A live route's pitch-op chain as the engine wants it: folded to { pcs, transpose } when the
   // whole chain is static, a { noteMap } closure otherwise (never both). See foldPitchOps.
+  /**
+   * What the engine resolves an audio source name to right now: a track's engine id, a bus, a
+   * hardware input. The written name alone cannot say whether a route changed - `audio("low")`
+   * reads the track labeled low while there is one, and the bus called low once that track is
+   * renamed or gone - so the routes are diffed on this. An engine that cannot say leaves the name.
+   * `intoChain` false is a source patched onto a control, where a track naming itself means itself.
+   */
+  _audioRef(name, intoChain = true) {
+    return this.engine.audioSourceRef?.(this.trackId, name, intoChain) ?? name;
+  }
+
+  /** The resolved audio sources of an expression tree, in order, as one comparable string. */
+  _exprRefs(tree) {
+    const out = [];
+    const walk = (node) => {
+      if (node?.k === 'in' && node.source != null) out.push(this._audioRef(node.source, false));
+      if (Array.isArray(node?.a)) node.a.forEach(walk);
+    };
+    walk(tree);
+    return JSON.stringify(out);
+  }
+
   _routePitchArgs(pitchOps) {
     const ops = pitchOps ?? [];
     if (ops.length === 0) return { pcs: null, transpose: 0, noteMap: null };

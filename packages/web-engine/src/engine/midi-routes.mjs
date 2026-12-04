@@ -42,7 +42,8 @@ const wrap = (n, m) => ((n % m) + m) % m;
 export class MidiRoutes {
   /**
    * `deliver(on, targetTrackId, slot, note, velocity, atTime)` plays one routed edge.
-   * `resolve(name)` turns a name as written into a track id, or returns null.
+   * `resolve(name, caller)` turns a name as written into a track id, or returns null; `caller` is
+   * the track the route plays into, so a name is looked up in that track's deck first.
    */
   constructor({ deliver, resolve = (n) => n }) {
     this.deliver = deliver;
@@ -50,6 +51,26 @@ export class MidiRoutes {
     this.routes = [];
     // Per sink ("target:slot"), source pitch -> the pitch its on played.
     this.held = new Map();
+    // Grid controllers poptart drives, by device name: { track, table, held } - see padKeys.
+    this.padGates = new Map();
+  }
+
+  /**
+   * A grid controller poptart drives (`device`, as its output is named): while it is, its notes reach
+   * no device route but `track`'s, and there only as the notes of `table` (128 entries, -1 for none) -
+   * before the route's own transpose, scale or note map, so a pad is a key of that track like any
+   * other. '' for `track` leaves every route deaf to it. `table` null hands the device back.
+   */
+  padKeys(device, track, table) {
+    const key = String(device).toLowerCase();
+    if (!table) { this.padGates.delete(key); return; }
+    this.padGates.set(key, { track: String(track ?? ''), table, held: this.padGates.get(key)?.held ?? new Map() });
+  }
+
+  _gateOf(deviceName) {
+    const name = String(deviceName).toLowerCase();
+    for (const [device, gate] of this.padGates) if (name.includes(device) || device.includes(name)) return gate;
+    return null;
   }
 
   get size() { return this.routes.length; }
@@ -89,8 +110,22 @@ export class MidiRoutes {
    * told each note a route actually played - what the live log records, as the note sounds.
    */
   deviceEdge(deviceName, channel, note, velocity, atTime, isOn, onPlayed = null) {
+    const gate = this._gateOf(deviceName);
+    const padKey = `${channel}:${note}`;
+    let padNote = note; // the key as the route plays from it: a pad's note, for a driven controller
+    if (gate) {
+      if (isOn && velocity > 0) {
+        padNote = gate.table[note] ?? -1;
+        if (padNote >= 0) gate.held.set(padKey, padNote);
+      } else {
+        padNote = gate.held.get(padKey) ?? -1;
+        gate.held.delete(padKey);
+      }
+    }
     for (const r of this.routes) {
       if (!this._fromDevice(r, deviceName, channel)) continue;
+      // an off is let through: it releases only what its route holds, which a gate never took away
+      if (gate && isOn && velocity > 0 && (r.targetTrackId !== gate.track || padNote < 0)) continue;
       const held = this._heldFor(r);
       const key = `${channel}:${note}`;
       if (isOn && velocity > 0) {
@@ -100,7 +135,7 @@ export class MidiRoutes {
           this.deliver(false, r.targetTrackId, r.slot, again, 0, atTime);
           onPlayed?.(r.targetTrackId, r.slot, again, 0, false);
         }
-        const played = this.pitch(r, r.note ?? note, atTime);
+        const played = this.pitch(r, r.note ?? padNote, atTime);
         if (played == null) { held.delete(key); continue; }
         held.set(key, played);
         this.deliver(true, r.targetTrackId, r.slot, played, velocity, atTime);
@@ -151,7 +186,7 @@ export class MidiRoutes {
     const name = route.name;
     if (name.startsWith('dev:')) return false;
     const bare = name.startsWith('track:') ? name.slice(6) : name;
-    return bare === sourceTrackId || this.resolve(bare) === sourceTrackId;
+    return bare === sourceTrackId || this.resolve(bare, route.targetTrackId) === sourceTrackId;
   }
 
   /** The pitch a route plays for a source pitch at a time, or null for one it silences. */
