@@ -5695,7 +5695,7 @@ function bitOf(v, k) {
 // spans of the atom that actually sounded, with no per-builder wiring. A signal that varies
 // within the cycle supplies its own reader (Sig#eventAt); anything else resolves through the step
 // covering that position (last covering step wins, as sampleViaSteps does), or is sampled bare.
-function readEvent(sig, cyclePos) {
+export function readEvent(sig, cyclePos) {
   if (sig.eventAt) return sig.eventAt(cyclePos);
   if (sig.stepsForCycle) {
     const cycle = Math.floor(cyclePos);

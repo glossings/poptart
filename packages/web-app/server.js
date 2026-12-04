@@ -9214,6 +9214,11 @@ const routes = {
     patternCore.feedParamMove(patternCore.kitMove(body));
     return { status: 200, body: {} };
   },
+  // A seq() head slider moved, kept for the capture the same way (see pattern-core's seqMove).
+  'POST /api/seqMove': async (body) => {
+    patternCore.feedParamMove(patternCore.seqMove(body));
+    return { status: 200, body: {} };
+  },
 
   // A one-off audition note from the piano roll editor. Body: { trackId, note, vel, isOn }. Unlike
   // keyNote it is NOT logged - a note auditioned while drawing is not a note played - but like it

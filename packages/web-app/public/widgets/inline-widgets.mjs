@@ -79,8 +79,6 @@ const BOX_SWEEP_PX = 170;
 // The desk's and the device windows' knob: the upward travel for the whole range, and with shift.
 const KNOB_SWEEP_PX = 150;
 const KNOB_FINE_PX = 1200;
-// A knob's or a box slider's wheel step, as a share of the range (a tenth of it with shift).
-const WHEEL_STEP = 0.02;
 
 const FRAME_POLL_MS = 40;
 const WINDOW_PREFETCH = 4; // cycles of headroom before a display's data runs out
@@ -211,10 +209,6 @@ export function createInlineWidgets({
   // The seed and knobs each acid() line was thrown by, by the line's text: a fold is built again
   // whenever the buffer is evaluated, and its knobs have to keep moving the line they made.
   const acidSeeds = new Map(); // text -> { seed, knobs }
-  // The pulses each seq() row's euclid wrote it with, and how far its loop has been turned since
-  // anything else wrote it, by the row's text, for the same reason.
-  const seqEuclids = new Map(); // text -> pulses
-  const seqTurns = new Map(); // text -> steps turned, 0 to the loop's length less one
   // The kit() sounds held through a throw, by name: a fold is built again on every evaluation.
   const kitHeld = new Set();
 
@@ -874,18 +868,6 @@ export function createInlineWidgets({
   // Whether the call already writes its value out (a bare `knob()` has none to keep as it is).
   const at0 = (w) => !!locate(w)?.pos[0];
 
-  // A ranged control's wheel: a fiftieth of the range a notch, a tenth of that with shift - the
-  // desk's knobs' step.
-  function onWheel(node, w) {
-    node.addEventListener('wheel', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const s = rangedState(w);
-      const t = posOf(s) + (e.deltaY < 0 ? 1 : -1) * WHEEL_STEP * (e.shiftKey ? 0.1 : 1);
-      setRanged(w, valAt(s, t));
-    }, { passive: false });
-  }
-
   // A ranged control's double-click: a value typed over `anchor` (see type-field.mjs), written
   // into the call as a drag writes it. A number in the control's range, or - on a control handed
   // to one that picks from a list - an option's name (see pattern-core's units.mjs typedValue).
@@ -1140,7 +1122,6 @@ export function createInlineWidgets({
           release(w);
         },
       });
-      onWheel(root, w);
       onType(root, w, val, () => val.textContent.trim());
       w.hw = rangedHand(w, root);
       addGrip(w, root, { box: true, current: () => boxOf(w), preview: (b) => sizeBox(root, b) });
@@ -1193,7 +1174,6 @@ export function createInlineWidgets({
           release(w);
         },
       });
-      onWheel(root, w);
       onType(root, w, root, () => {
         const s = rangedState(w);
         return listOptionAt(w, s.value) ?? calls.formatNumber(s.value, M.decimalsFor(s.min, s.max, s.step));
@@ -2200,6 +2180,7 @@ export function createInlineWidgets({
         set: (v, held) => rethrow(held.seed, { ...thrownBy(state().text).knobs, [k.key]: calls.acidKnob(k.key, v) }),
       }));
       const change = (i, what) => {
+        own();
         const s = state();
         const st = calls.parseAcidRow(s.text)[i];
         if (!st) return;
@@ -2411,43 +2392,9 @@ export function createInlineWidgets({
         write(calls.setSeqStep(s.text, i, what));
       };
       const lr = loopRuler(ruler, () => state().text, write);
-      // Pulses: the loop's rhythm written as the euclid of that many hits over its steps, in place of
-      // what was there. Rotate: what the loop holds now - whatever wrote it - turned along it,
-      // wrapping, by as many steps as the hand moves from where it pressed; it shows how far the
-      // loop has been turned since anything else wrote it. Both reach over the loop's own count, and
-      // a drag writes from the row as it was pressed, so a value dragged past and back gives back
-      // what was there.
-      const pulsesSpec = { key: 'pulses', min: 0, max: 16, step: 1 };
-      const rotateSpec = { key: 'rotate', min: 0, max: 15, step: 1 };
-      const pulsesOf = (text) => seqEuclids.get(text) ?? calls.seqLoopHits(text);
-      const turnOf = (text) => seqTurns.get(text) ?? 0;
-      const pulsesEl = headSlider(head, pulsesSpec, {
-        hold: () => ({ text: state().text, kept: { ...kept } }),
-        set: (v, held) => {
-          const out = calls.euclidSeqRow(held.text, v, 0, held.kept);
-          Object.assign(kept, out.kept);
-          seqEuclids.set(out.text, v);
-          write(out.text);
-        },
-      });
-      const rotateEl = headSlider(head, rotateSpec, {
-        hold: () => {
-          const text = state().text;
-          return { text, turn: turnOf(text), from: null };
-        },
-        set: (_v, held, raw) => {
-          held.from ??= raw; // where the press landed: the turn is the hand's travel from there
-          const k = Math.round(raw - held.from);
-          const { from, to } = calls.acidLoop(held.text);
-          const span = to - from || 1;
-          const next = calls.rotateSeqLoop(held.text, k);
-          seqTurns.set(next, (((held.turn + k) % span) + span) % span);
-          if (seqEuclids.has(held.text)) seqEuclids.set(next, seqEuclids.get(held.text));
-          write(next);
-        },
-      });
-      // The options the head writes: `{ root }`, `{ span }` and `{ mono: false }`, each left out at
-      // its default. They change what an evaluation reads, so the code is evaluated once a value is
+      // The options the head writes: `{ pulses }`, `{ rotate }`, `{ root }`, `{ span }` and
+      // `{ mono: false }`, each left out at its default (pulses has none: written, it is the loop's
+      // rhythm, and an edit by hand takes it out - see own). They change what an evaluation reads, so the code is evaluated once a value is
       // set (a drag's at its let-go).
       const optionsAt = () => {
         const at = locate(w);
@@ -2470,7 +2417,7 @@ export function createInlineWidgets({
       // drives. What it reads is the knob's place, or asked of the host (see optionAt) at most every
       // DRIVEN_POLL_MS.
       const DRIVEN_POLL_MS = 150;
-      const drivenNow = { root: null, span: null };
+      const drivenNow = { root: null, span: null, pulses: null, rotate: null };
       let drivenAsked = 0;
       const drivenOf = (key) => {
         const at = optionsAt();
@@ -2482,7 +2429,7 @@ export function createInlineWidgets({
         const now = Date.now();
         if (now - drivenAsked < DRIVEN_POLL_MS) return;
         drivenAsked = now;
-        for (const key of ['root', 'span']) {
+        for (const key of ['root', 'span', 'pulses', 'rotate']) {
           if (!drivenOf(key)) continue;
           Promise.resolve(optionAt(w, key, cyclePos()))
             .then((v) => {
@@ -2531,37 +2478,77 @@ export function createInlineWidgets({
           size,
         };
       };
+      // The loop's rhythm as it plays: `{ pulses }` (null when not written: the row's own) and
+      // `{ rotate }`, a number, or what a pattern or signal reads now (see askDriven).
+      const liveNow = () => {
+        const pulses = drivenOf('pulses') ? drivenNow.pulses : optOf('pulses');
+        const rotate = drivenOf('rotate') ? drivenNow.rotate : optOf('rotate');
+        return { pulses: Number.isFinite(pulses) ? Math.max(0, Math.round(pulses)) : null, rotate: Number.isFinite(rotate) ? Math.round(rotate) : 0 };
+      };
+      // The last thing touched owns the rhythm: an edit by hand while `{ pulses }` is written first
+      // writes the euclid it plays into the row (see seq.mjs's seqBakePulses) and takes the option
+      // out, so what is heard after it is the row and the edit. Rotate stays as written. Evaluated
+      // once the edit that follows has landed.
+      const own = () => {
+        if (!drivenOf('pulses') && optOf('pulses') === null) return;
+        const p = liveNow().pulses;
+        const s = state();
+        const baked = p === null ? s.text : calls.seqBakePulses(s.text, p);
+        cm.operation(() => {
+          if (baked !== s.text) s.write(baked);
+          writeOpt('pulses', null, false);
+        });
+        push(w, baked);
+        setTimeout(() => evaluate?.(), 0);
+      };
+      // A move of a head slider, kept for the header's capture as a device control moved by hand is
+      // (the hosts' seqMove): the capture writes its take as the option, a knob() with a .record().
+      const moved = (spec, v) => {
+        const at = keyOf(w);
+        if (at == null) return;
+        Promise.resolve(api('POST', '/api/seqMove', { deck, at, option: spec.key, min: spec.min, max: spec.max, value: v })).catch(() => {});
+      };
+      const pulsesSpec = { key: 'pulses', min: 0, max: 16, step: 1 };
+      const rotateSpec = { key: 'rotate', min: 0, max: 15, step: 1 };
       const rootSpec = { key: 'root', min: 0, max: 127, step: 1 };
       const spanSpec = { key: 'span', min: 0, max: 28, step: 1 };
-      // A drag shows its value as it goes and writes it at the let-go - an option written into a
-      // call that had none changes what folds, which a write under the hand would pull away from
-      // it. A click alone writes nothing.
-      const showRoot = (v) => rootEl.show(v, 3, `${calls.midiNoteName(v).padEnd(3, ' ')} · ${String(v).padStart(3, ' ')}`);
+      // A head slider for an option: a drag shows its value as it goes and writes it at the let-go
+      // - an option written into a call that had none changes what folds, which a write under the
+      // hand would pull away from it - left out at `fallback()` (null: never). A click alone writes
+      // nothing. One the code drives with a pattern or a signal shows what it reads and takes no hand.
       let dragged = null;
-      const rootEl = headSlider(keyHead, rootSpec, {
-        jump: false,
-        locked: () => drivenOf('root'),
-        hold: () => (dragged = { key: 'root', value: null }),
-        set: (v, held) => { held.value = v; showRoot(v); },
-        done: (moved) => {
-          const d = dragged;
-          dragged = null;
-          if (moved && d?.value != null && d.value !== reachNow().root) writeOpt('root', d.value === calls.SEQ_ROOT ? null : d.value);
-          else w.dirty = true;
-        },
-      });
-      const spanEl = headSlider(keyHead, spanSpec, {
-        jump: false,
-        locked: () => drivenOf('span'),
-        hold: () => (dragged = { key: 'span', value: null, size: reachNow().size }),
-        set: (v, held) => { held.value = v; spanEl.show(v, String(spanSpec.max).length); },
-        done: (moved) => {
-          const d = dragged;
-          dragged = null;
-          if (moved && d?.value != null && d.value !== reachNow().span) writeOpt('span', d.value === 2 * d.size ? null : d.value);
-          else w.dirty = true;
-        },
-      });
+      const optionSlider = (container, spec, { now, fallback, show }) => {
+        const el = headSlider(container, spec, {
+          jump: false,
+          locked: () => drivenOf(spec.key),
+          hold: () => (dragged = { key: spec.key, value: null, fallback: fallback() }),
+          set: (v, d) => { d.value = v; show(v); moved(spec, v); },
+          done: (wasMoved) => {
+            const d = dragged;
+            dragged = null;
+            if (wasMoved && d?.value != null && d.value !== now()) writeOpt(spec.key, d.value === d.fallback ? null : d.value);
+            else w.dirty = true;
+          },
+        });
+        return el;
+      };
+      const showPulses = (v) => pulsesEl.show(v, String(stepsOf(state().text).length).length);
+      const showRotate = (v) => rotateEl.show(v, String(stepsOf(state().text).length).length);
+      const showRoot = (v) => rootEl.show(v, 3, `${calls.midiNoteName(v).padEnd(3, ' ')} · ${String(v).padStart(3, ' ')}`);
+      const showSpan = (v) => spanEl.show(v, String(spanSpec.max).length);
+      const pulsesEl = optionSlider(head, pulsesSpec, { now: () => liveNow().pulses, fallback: () => null, show: showPulses });
+      const rotateEl = optionSlider(head, rotateSpec, { now: () => liveNow().rotate, fallback: () => 0, show: showRotate });
+      const rootEl = optionSlider(keyHead, rootSpec, { now: () => reachNow().root, fallback: () => calls.SEQ_ROOT, show: showRoot });
+      const spanEl = optionSlider(keyHead, spanSpec, { now: () => reachNow().span, fallback: () => 2 * reachNow().size, show: showSpan });
+      pulsesEl.box.title = 'the loop plays a euclid of this many hits; an edit by hand writes it into the row';
+      rotateEl.box.title = 'turns what the loop plays this many steps later';
+      // A capture's take of a head slider (see client.js's captureAll): `text`, a knob() with its
+      // .record(), written as the option. Not over one the code drives some other way.
+      w.writeSeqOption = (key, text) => {
+        if (drivenOf(key)) return false;
+        writeOpt(key, text, false);
+        return true;
+      };
       // The root typed: a MIDI note or a note's name ("c2"), read as a typed value is anywhere.
       rootEl.box.addEventListener('dblclick', () => {
         if (learning || drivenOf('root')) return;
@@ -2590,7 +2577,8 @@ export function createInlineWidgets({
       onDrag(tap, {
         down: () => {
           if (!isPlaying() || keyOf(w) == null) return false;
-          const out = calls.seqTapPress(state().text, cyclePos(), { mono: monoOf(), kept });
+          own();
+          const out = calls.seqTapPress(state().text, cyclePos(), { mono: monoOf(), kept, live: liveNow() });
           held = out.held;
           tap.classList.add('held');
           write(out.text);
@@ -2698,10 +2686,14 @@ export function createInlineWidgets({
       });
       // "randomize" on the editor menu: a new height for every hit in the loop, the rhythm as it was
       // (see seq.mjs's randomSeqHeights), one undo step of its own.
-      w.randomize = () => asOneStep(() => write(calls.randomSeqHeights(state().text)));
+      w.randomize = () => asOneStep(() => {
+        own();
+        write(calls.randomSeqHeights(state().text));
+      });
       // The density slider on the editor menu: the row thinned or filled from how it stood when the
       // slider was first moved (see seqDensityRow), written as the hand moves it.
       w.densityStart = () => {
+        own();
         const from = state().text;
         cm.changeGeneration(true);
         return {
@@ -2715,7 +2707,10 @@ export function createInlineWidgets({
       addGrip(w, root, { box: true, current: () => boxOf(w), preview: sizeTo });
       w.render = () => {
         const s = state();
-        const steps = stepsOf(s.text);
+        // With `{ pulses }` written the cells show the euclid it plays, the rhythm an edit by hand
+        // starts from (see own); not turned by `{ rotate }`, which the playhead shows.
+        const live = liveNow();
+        const steps = stepsOf(live.pulses === null ? s.text : calls.seqBakePulses(s.text, live.pulses));
         sizeTo(boxOf(w));
         if (steps.length !== noteEls.length) {
           for (const r of [notes, lengths, repeats]) r.textContent = '';
@@ -2740,20 +2735,19 @@ export function createInlineWidgets({
         const reach = reachNow();
         spanSpec.max = Math.max(4 * reach.size, reach.span);
         // Mid-drag the value under the hand is what shows (see the sliders above).
-        if (dragged?.key !== 'root' || dragged.value == null) showRoot(reach.root);
-        if (dragged?.key !== 'span' || dragged.value == null) spanEl.show(reach.span, String(spanSpec.max).length);
-        rootEl.box.classList.toggle('disabled', drivenOf('root'));
-        spanEl.box.classList.toggle('disabled', drivenOf('span'));
-        mono.classList.toggle('on', monoOf());
         const loop = lr.show(s.text);
-        // The euclid reaches over the loop's steps; its values are written as wide as the row's
-        // count, so the head holds still whatever the loop.
+        // Pulses and rotate reach over the loop's steps; pulses not written shows the hits the loop
+        // has. Each is written as wide as the row's count, so the head holds still whatever the loop.
         const span = loop.to - loop.from;
         pulsesSpec.max = span;
         rotateSpec.max = Math.max(0, span - 1);
-        const width = String(steps.length).length;
-        pulsesEl.show(Math.min(span, pulsesOf(s.text)), width);
-        rotateEl.show(Math.min(rotateSpec.max, turnOf(s.text)), width);
+        const showing = (key) => dragged?.key !== key || dragged.value == null;
+        if (showing('pulses')) showPulses(Math.min(span, live.pulses ?? calls.seqLoopHits(s.text)));
+        if (showing('rotate')) showRotate(((live.rotate % Math.max(1, span)) + Math.max(1, span)) % Math.max(1, span));
+        if (showing('root')) showRoot(reach.root);
+        if (showing('span')) showSpan(reach.span);
+        for (const [key, el] of [['pulses', pulsesEl], ['rotate', rotateEl], ['root', rootEl], ['span', spanEl]]) el.box.classList.toggle('disabled', drivenOf(key));
+        mono.classList.toggle('on', monoOf());
         steps.forEach((st, i) => {
           const on = st.kind === 'on';
           const inLoop = i >= loop.from && i < loop.to;
@@ -2775,7 +2769,7 @@ export function createInlineWidgets({
       w.tick = (pos, running) => {
         lr.place();
         // In mono the row plays pushed: the playhead follows the step sounding (see seqPlayStep).
-        lr.play(pos, running && keyOf(w) != null, (p) => calls.seqPlayStep(state().text, p, monoOf()));
+        lr.play(pos, running && keyOf(w) != null, (p) => calls.seqPlayStep(state().text, p, monoOf(), liveNow()));
         askDriven();
         tap.classList.toggle('idle', !running);
         const spans = running ? litWithin(w) : [];
@@ -4604,7 +4598,8 @@ export function createInlineWidgets({
    */
   function controlCallAt(at, source = false) {
     if (source) return sourceCallAt(at);
-    const w = widgets.find((x) => x.at === at);
+    // A folded control (a seq() whose head slider moved) by the key its evaluation gave it.
+    const w = widgets.find((x) => x.at === at) ?? folds.find((f) => !f.gone && keyOf(f) === at);
     const loc = w ? locate(w) : null;
     if (!loc || loc.close < 0) return null;
     const end = loc.base + loc.close + 1;
@@ -4738,6 +4733,9 @@ export function createInlineWidgets({
     writeTake,
     writeTakeRow,
     controlCallAt,
+    // A capture's take of a seq() head slider, written as that option of the call at `at` (see
+    // the seq builder's writeSeqOption): false when there is none, or the code drives it.
+    writeSeqOption: (at, key, text) => !!folds.find((f) => !f.gone && f.kind === 'seq' && keyOf(f) === at)?.writeSeqOption?.(key, text),
     addRecord,
     get widgets() { return widgets; },
     /**

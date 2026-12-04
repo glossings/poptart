@@ -106,43 +106,95 @@ export function seqNotes(steps) {
  * count. Nothing is left out. Poly is the row on its grid: a pass is the loop's own steps, each hit
  * on its step, a long one ringing over the steps after it.
  *
- * `place[k]` is the row step sounding `k` steps into a pass, and `starts[k]` whether that step of
- * the pass is where it begins; `notes` are the pass's notes, `{ index, length, value, at }` with
- * `index` the step of the pass each begins on and `at` its hit's step, counted from the loop's first.
+ * `live` is `{ pulses, rotate }`, the call's options as they stand for this pass (see
+ * seqLoopSteps): the loop's rhythm as a euclid, and turned along the loop, before it is laid out.
+ *
+ * `place[k]` is the row step sounding `k` steps into a pass, `source[k]` the row step whose hit
+ * that is as the row is drawn (before it is turned), and `starts[k]` whether that step of the pass
+ * is where it begins; `notes` are the pass's notes, `{ index, length, value, at }` with `index` the
+ * step of the pass each begins on and `at` the step its hit is drawn on, counted from the loop's
+ * first.
  */
-export function seqTimeline(text, mono = false) {
+export function seqTimeline(text, mono = false, live = {}) {
   const steps = parseSeqRow(text);
   const { from, to } = acidLoop(text);
   const total = steps.length || 1;
+  const loop = seqLoopSteps(steps.slice(from, to), live);
   const place = [];
+  const source = [];
   const starts = [];
   const notes = [];
-  if (!mono) {
-    for (let i = from; i < to; i++) {
-      place.push(i);
-      starts.push(true);
+  loop.forEach((s, j) => {
+    const at = place.length;
+    const len = mono && s.kind === 'on' ? s.length : 1;
+    for (let k = 0; k < len; k++) {
+      place.push(from + j);
+      source.push(from + s.at);
+      starts.push(k === 0);
     }
-    notes.push(...seqNotes(steps.slice(from, to)));
-  } else {
-    for (let i = from; i < to; i++) {
-      const s = steps[i];
-      const at = place.length;
-      const len = s.kind === 'on' ? s.length : 1;
-      for (let k = 0; k < len; k++) {
-        place.push(i);
-        starts.push(k === 0);
-      }
-      if (s.kind !== 'on') continue;
-      if (s.repeat) for (let k = 0; k < len; k++) notes.push({ index: at + k, length: 1, value: s.value, at: i - from });
-      else notes.push({ index: at, length: len, value: s.value, at: i - from });
-    }
-  }
-  return { total, from, to, span: place.length || 1, place, starts, notes };
+    if (s.kind !== 'on') return;
+    // On the grid a hit begins on its own step; pushed, where the pass has got to.
+    const index = mono ? at : j;
+    if (s.repeat) for (let k = 0; k < s.length; k++) notes.push({ index: index + k, length: 1, value: s.value, at: s.at });
+    else notes.push({ index, length: s.length, value: s.value, at: s.at });
+  });
+  return { total, from, to, span: place.length || 1, place, source, starts, notes };
 }
 
-/** The row step sounding at cycle position `pos`, as seqTimeline lays the row out: what the loop ruler's playhead marks. */
-export function seqPlayStep(text, pos, mono = false) {
-  const t = seqTimeline(text, mono);
+/**
+ * The loop's steps as they play this pass: with `pulses` written, its rhythm is the euclid of that
+ * many hits over the loop's steps (mini's euclidHits, the layout .euclid() plays) - a hit on a step
+ * that holds one is that step's as written, one on a step that is off takes the height, length and
+ * repeat of the nearest hit to its left, round the loop, else it is 0 one step long. Then, with
+ * `rotate`, all of it turned that many steps later round the loop. Each step keeps `at`: where it
+ * is drawn, before it is turned. `pulses` null is the row's own rhythm.
+ */
+export function seqLoopSteps(loop, { pulses = null, rotate = 0 } = {}) {
+  const span = loop.length;
+  let out = loop.map((s, j) => ({ ...s, at: j }));
+  const p = pulses === null || pulses === undefined ? NaN : Number(pulses);
+  if (span && Number.isFinite(p)) {
+    const hits = euclidHits(Math.max(0, Math.min(span, Math.round(p))), span, 0);
+    out = loop.map((s, j) => {
+      if (!hits[j]) return { ...s, kind: 'rest', value: null, length: 1, repeat: false, at: j };
+      if (s.kind === 'on') return { ...s, at: j };
+      let near = null;
+      for (let k = 1; k < span && !near; k++) {
+        const t = loop[(((j - k) % span) + span) % span];
+        if (t.kind === 'on') near = t;
+      }
+      return { ...s, kind: 'on', value: near ? near.value : 0, length: near ? near.length : 1, repeat: near ? near.repeat : false, at: j };
+    });
+  }
+  const r = Number(rotate);
+  const k = span && Number.isFinite(r) ? ((Math.round(r) % span) + span) % span : 0;
+  if (k) out = out.map((_, j) => out[(((j - k) % span) + span) % span]);
+  return out;
+}
+
+/**
+ * The row with `pulses`' euclid written into its loop (see seqLoopSteps), as its own rhythm: what
+ * an edit by hand starts from while the call says `{ pulses }` - the last thing touched owns the
+ * rhythm. Only the steps the euclid changes are rewritten; `rotate` is the call's still, so the
+ * row is not turned.
+ */
+export function seqBakePulses(text, pulses) {
+  const src = String(text ?? '');
+  const steps = parseSeqRow(src);
+  const { from, to } = acidLoop(src);
+  const baked = seqLoopSteps(steps.slice(from, to), { pulses });
+  const edits = [];
+  baked.forEach((b, j) => {
+    const s = steps[from + j];
+    const token = b.kind === 'on' ? seqToken(b) : '.';
+    if (token !== src.slice(s.from, s.to)) edits.push({ from: s.from, to: s.to, text: token });
+  });
+  return applyEdits(src, edits);
+}
+
+/** The row step sounding at cycle position `pos`, as seqTimeline lays the row out (`live` its pulses and rotate): what the loop ruler's playhead marks. */
+export function seqPlayStep(text, pos, mono = false, live = {}) {
+  const t = seqTimeline(text, mono, live);
   if (!t.place.length) return null;
   const g = Math.floor(Number(pos) * t.total + 1e-9);
   return t.place[((g % t.span) + t.span) % t.span];
@@ -183,59 +235,6 @@ export function seqHeightFor(steps, index, kept = null) {
   if (Number.isFinite(k)) return k;
   for (let i = index - 1; i >= 0; i--) if (steps[i]?.kind === 'on') return steps[i].value;
   return steps.find((s) => s.kind === 'on')?.value ?? 0;
-}
-
-/**
- * The row with its loop's rhythm written again as the euclid of `pulses` hits over the loop's
- * steps (the whole row when it has no loop), turned `rotate` steps later - mini's euclidHits, the
- * layout .euclid() plays. What was there goes: a step the euclid leaves off is turned off, one it
- * keeps on stays exactly as written, and one it turns on takes seqHeightFor's height, one step
- * long. `{ text, kept }`: the new row, and `kept` with the heights of the steps it turned off.
- */
-export function euclidSeqRow(text, pulses, rotate = 0, kept = {}) {
-  const src = String(text ?? '');
-  const steps = parseSeqRow(src);
-  const { from, to } = acidLoop(src);
-  const span = to - from;
-  const p = Number(pulses);
-  const out = { ...kept };
-  if (!span || !Number.isFinite(p)) return { text: src, kept: out };
-  const r = Number(rotate);
-  const hits = euclidHits(Math.max(0, Math.min(span, Math.round(p))), span, Number.isFinite(r) ? Math.round(r) : 0);
-  const edits = [];
-  for (let j = 0; j < span; j++) {
-    const i = from + j;
-    const s = steps[i];
-    if (!!hits[j] === (s.kind === 'on')) continue;
-    if (s.kind === 'on') {
-      out[i] = s.value;
-      edits.push({ from: s.from, to: s.to, text: '.' });
-    } else edits.push({ from: s.from, to: s.to, text: seqToken({ value: seqHeightFor(steps, i, out) }) });
-  }
-  return { text: applyEdits(src, edits), kept: out };
-}
-
-/**
- * The row with what its loop holds (the whole row when it has none) turned `by` steps later,
- * wrapping inside the loop: every step moves as written, a hit with its height, its length and
- * whether it is struck again, whatever wrote it. Negative turns earlier. The steps outside the
- * loop, and the marks, stay where they are.
- */
-export function rotateSeqLoop(text, by) {
-  const src = String(text ?? '');
-  const steps = parseSeqRow(src);
-  const { from, to } = acidLoop(src);
-  const span = to - from;
-  const k = span ? ((Math.round(Number(by) || 0) % span) + span) % span : 0;
-  if (!k) return src;
-  const edits = [];
-  for (let j = 0; j < span; j++) {
-    const here = steps[from + j];
-    const was = steps[from + ((j - k + span) % span)];
-    const token = src.slice(was.from, was.to);
-    if (token !== src.slice(here.from, here.to)) edits.push({ from: here.from, to: here.to, text: token });
-  }
-  return applyEdits(src, edits);
 }
 
 /**
@@ -313,12 +312,15 @@ export function seqDensityRow(text, amount) {
  * press that lands while a held note still sounds is on the row step after that note. `{ step, at }`:
  * the step's index in the row, and the place on the grid it is (in steps from cycle 0).
  */
-export function seqStepAt(text, pos, mono = false) {
-  const t = seqTimeline(text, mono);
+export function seqStepAt(text, pos, mono = false, live = {}) {
+  const t = seqTimeline(text, mono, live);
   const at = Math.round(Number(pos) * t.total);
   const k = ((at % t.span) + t.span) % t.span;
-  const step = t.starts[k] ? t.place[k] : (t.place[k] + 1 < t.to ? t.place[k] + 1 : t.from);
-  return { step, at };
+  // The step sounding there as it is drawn, before the loop is turned; in a held note, the one
+  // that comes after it, round the loop.
+  let n = k;
+  while (!t.starts[n % t.span] && n < k + t.span) n++;
+  return { step: t.source[n % t.span], at };
 }
 
 /**
@@ -327,9 +329,9 @@ export function seqStepAt(text, pos, mono = false) {
  * one the step has, else the one `kept` has for it (`{ [index]: height }` of steps turned off),
  * else seqHeightFor's. `{ text, step, held }`: `held` is what seqTapRelease reads.
  */
-export function seqTapPress(text, pos, { mono = false, kept = null } = {}) {
+export function seqTapPress(text, pos, { mono = false, kept = null, live = {} } = {}) {
   const src = String(text ?? '');
-  const { step } = seqStepAt(src, pos, mono);
+  const { step } = seqStepAt(src, pos, mono, live);
   const steps = parseSeqRow(src);
   const value = steps[step]?.kind === 'on' ? steps[step].value : seqHeightFor(steps, step, kept);
   return { text: setSeqStep(src, step, { value, length: 1, repeat: false }), step, held: { step, pos: Number(pos) } };

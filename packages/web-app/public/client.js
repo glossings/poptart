@@ -3168,6 +3168,25 @@ function writeKitTake(ed, t) {
   return name;
 }
 
+/**
+ * A seq() head slider's take (pulses, rotate, root, span): the option written in the call as
+ * `knob(value, min, max, 1).record({ cycles, take })`, as a kit() setting's take is. One the code
+ * sets with a pattern or a signal is left alone and said so. The take's shape name, or null.
+ */
+function writeSeqTake(ed, iw, t) {
+  const call = iw.controlCallAt(t.seq.at);
+  if (!call) return null;
+  const range = { min: t.min, max: t.max, step: 1 };
+  const name = freeTakeName(ed, call.index, ['']);
+  const text = `${controlCallText('knob', String(Math.round(t.value)), range)}.record({ cycles: ${t.cycles}, take: ${JSON.stringify(name)} })`;
+  if (!iw.writeSeqOption(t.seq.at, t.seq.option, text)) {
+    logLine(`capture: ${t.seq.option} of seq() is already set by code - left as it is`, true);
+    return null;
+  }
+  writeTakeShapes(ed, [name], t.shapes, t.cycles);
+  return name;
+}
+
 /** `knob(value, min, max, step, { curve, curveExp })` - a ranged control's call, as short as it can be. */
 function controlCallText(kind, valueText, { min, max, step = null, curve = 'lin', curveExp = null }) {
   const args = [valueText, String(min), String(max)];
@@ -3226,7 +3245,7 @@ async function captureAll() {
         if (t.source === 'param') {
           // A device control moved in its window: `.param("Name", knob(...).record(...))` - or, for
           // a kit() setting, the take written in its place in the call (see writeKitTake).
-          const id = kitTakeTarget(t) ? writeKitTake(ed, t) : writeParamTake(ed, t);
+          const id = t.seq ? writeSeqTake(ed, iw, t) : kitTakeTarget(t) ? writeKitTake(ed, t) : writeParamTake(ed, t);
           if (id) { ids.push(id); lengths.add(t.cycles); byHand = true; }
           continue;
         }
@@ -5073,11 +5092,6 @@ function deviceKnob(widget, { onDrag, onCommit, register, onType = null }) {
     moveTo(widget.defaultPosition);
     onCommit(pos);
   });
-  knob.addEventListener('wheel', (e) => {
-    e.preventDefault();
-    moveTo(pos + (e.deltaY < 0 ? 1 : -1) * (e.shiftKey ? 0.002 : 0.02) * span);
-    onCommit(pos);
-  }, { passive: false });
   return knob;
 }
 
@@ -5168,14 +5182,6 @@ function deviceNumber(widget, { onDrag, onCommit, register, parse = null }) {
     value = clamp(widget.default);
     onCommit(value, paint);
   });
-  box.addEventListener('wheel', (e) => {
-    e.preventDefault();
-    const dir = e.deltaY < 0 ? 1 : -1;
-    // At least a step, so the wheel can leave zero, where the curve is flat.
-    const swept = sweep ? sweepValue(sweepPos(value) + dir * (e.shiftKey ? 0.002 : 0.02)) : value;
-    value = swept !== value ? swept : clamp(value + dir * step);
-    onCommit(value, paint);
-  }, { passive: false });
   return box;
 }
 
@@ -15789,12 +15795,6 @@ function prMakeBoxSlider(el, { min, max, step, home = 0, center = false, fmt, on
     if (apply(value + dir * step * (e.shiftKey ? 10 : 1))) onCommit?.(value);
   });
 
-  // No onCommit here: a trackpad fires these in bursts, and the live path already lands the final
-  // value a coalescing window later.
-  el.addEventListener('wheel', (e) => {
-    e.preventDefault();
-    apply(value - Math.sign(e.deltaY) * step * (e.shiftKey ? 1 : 5));
-  }, { passive: false });
 
   return { get: () => value, set, setRange };
 }
@@ -22404,7 +22404,7 @@ function applyBounce(trackId, result) {
     logLine(`bounce (${label}): recorded ${result.cycles} cycle(s) of silence - check the track wasn't muted or its output routed away`, true);
   }
 
-  // The label lives at the very start of the block; muting is one character in front of it.
+  // The label lives at the very start of the block; muting is one character after its name.
   const labelIdx = code.indexOf(`${label}:`, block.start);
   if (labelIdx < 0 || labelIdx > block.end) return;
   const blockEnd = trimmedBlockEnd(code, block);
@@ -22413,7 +22413,7 @@ function applyBounce(trackId, result) {
 
   // End first, so inserting below doesn't shift the label's own offset out from under the mute.
   ed.replaceRange(replacement, ed.posFromIndex(blockEnd), ed.posFromIndex(blockEnd));
-  ed.replaceRange('_', ed.posFromIndex(labelIdx), ed.posFromIndex(labelIdx));
+  ed.replaceRange('_', ed.posFromIndex(labelIdx + label.length), ed.posFromIndex(labelIdx + label.length));
 
   // What normalizing did, where it did anything worth a number - the waveform below is drawn from
   // the file as written, so this is the only place the take's original level is still on show.
@@ -25132,14 +25132,6 @@ function macroKnob(m) {
   });
   onAltClick(knob, () => setValue(0));
 
-  knob.addEventListener(
-    'wheel',
-    (e) => {
-      e.preventDefault();
-      setValue(value - Math.sign(e.deltaY) * (e.shiftKey ? 0.002 : 0.02));
-    },
-    { passive: false },
-  );
 
   nameEl.addEventListener('dblclick', () => {
     const input = document.createElement('input');

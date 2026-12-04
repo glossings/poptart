@@ -226,7 +226,7 @@ const API_DOCS = {
   },
   seq: {
     kind: 'builder',
-    sig: 'seq(...patterns) · seq(row, { root, span, mono, width, height }?)',
+    sig: 'seq(...patterns) · seq(row, { pulses, rotate, root, span, mono, width, height }?)',
     desc: 'Splits each cycle evenly between the patterns, one after another. Given a row of steps, a count or nothing, it is a step sequencer drawn in the code: notes of the scale from a root, one at a time, each held or struck again over its length.',
     eg: 'seq(s("bd*4"), s("hh*8"))',
   },
@@ -849,6 +849,8 @@ const OPTION_DOCS = {
     width: 'One step\'s width, in pixels.',
   },
   seq: {
+    pulses: 'The loop plays the euclid of this many hits over its steps, each from the row; an edit by hand writes it into the row and takes it out. Can be a pattern or a signal.',
+    rotate: 'Turns what the loop plays this many steps later, round the loop; 0 when left out. Can be a pattern or a signal.',
     root: 'The MIDI note a height of 0 plays, 0 to 127, or a note\'s name; the scale\'s next note up when it is not in it. Can be a pattern or a signal. 60 (C3) when left out.',
     span: 'How many steps of the scale a height of 1 is above root: semitones of "chromatic", each note of a list; 0 plays every hit at the root. Can be a pattern or a signal. Two octaves of the scale when left out.',
     mono: 'false plays the row on its grid, a long hit ringing on under the hits after it; one note at a time, each hit pushing the rest later, when left out.',

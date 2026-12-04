@@ -156,7 +156,8 @@ function labelBase(raw) {
 
 /**
  * The edit that sets a block's mute/solo state: rewrites the label token in the canonical marker
- * form (`_SMname` - underscore first, exactly what parseLabel reads back as muted+soloed+monitored).
+ * form (`nameMS_` - the markers after the name, underscore last, exactly what parseLabel reads back
+ * as monitored+soloed+muted), so the name stays where it starts.
  * A monitor marker the label already carries is kept: the mixer's buttons are mute and solo. Null
  * when the block isn't in the buffer or has no label token to mark. The block keeps its parsed
  * label either way, so nothing else about the strip changes identity.
@@ -168,7 +169,7 @@ export function flagEdit(code, label, { muted = false, soloed = false, monitored
   const tok = labelTokenAt(code, block);
   if (!tok) return null;
   const mon = monitored ?? !!block.monitored;
-  const text = `${muted ? '_' : ''}${soloed ? 'S' : ''}${mon ? 'M' : ''}${labelBase(tok.raw)}`;
+  const text = `${labelBase(tok.raw)}${mon ? 'M' : ''}${soloed ? 'S' : ''}${muted ? '_' : ''}`;
   return { from: tok.from, to: tok.to, text };
 }
 

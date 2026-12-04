@@ -111,27 +111,27 @@ test('formatTrim: two decimals, no float dust', () => {
 
 test('flagEdit: mutes and unmutes by rewriting the label marker', () => {
   const code = 'bass: s("bd*4")\n\nkeys: n("0 2")';
-  assert.equal(applied(code, flagEdit(code, 'bass', { muted: true })), '_bass: s("bd*4")\n\nkeys: n("0 2")');
-  const muted = '_bass: s("bd*4")';
+  assert.equal(applied(code, flagEdit(code, 'bass', { muted: true })), 'bass_: s("bd*4")\n\nkeys: n("0 2")');
+  const muted = 'bass_: s("bd*4")';
   assert.equal(applied(muted, flagEdit(muted, 'bass', { muted: false })), 'bass: s("bd*4")');
 });
 
-test('flagEdit: solo, and mute+solo, in the canonical _S order', () => {
+test('flagEdit: solo, and mute+solo, in the canonical S_ order after the name', () => {
   const code = 'bass: s("bd*4")';
-  assert.equal(applied(code, flagEdit(code, 'bass', { soloed: true })), 'Sbass: s("bd*4")');
-  assert.equal(applied(code, flagEdit(code, 'bass', { muted: true, soloed: true })), '_Sbass: s("bd*4")');
-  const both = '_Sbass: s("bd*4")';
-  assert.equal(applied(both, flagEdit(both, 'bass', { muted: true, soloed: false })), '_bass: s("bd*4")');
+  assert.equal(applied(code, flagEdit(code, 'bass', { soloed: true })), 'bassS: s("bd*4")');
+  assert.equal(applied(code, flagEdit(code, 'bass', { muted: true, soloed: true })), 'bassS_: s("bd*4")');
+  const both = 'bassS_: s("bd*4")';
+  assert.equal(applied(both, flagEdit(both, 'bass', { muted: true, soloed: false })), 'bass_: s("bd*4")');
 });
 
-test('flagEdit: trailing-marker spellings normalize to the canonical form', () => {
-  const code = 'bass_: s("bd*4")';
-  assert.equal(applied(code, flagEdit(code, 'bass', { muted: true, soloed: true })), '_Sbass: s("bd*4")');
+test('flagEdit: leading-marker spellings normalize to the canonical form', () => {
+  const code = '_bass: s("bd*4")';
+  assert.equal(applied(code, flagEdit(code, 'bass', { muted: true, soloed: true })), 'bassS_: s("bd*4")');
 });
 
 test('flagEdit: a $: block takes markers; a bare-statement block cannot', () => {
   const code = '$: s("bd*4")\n\ns("sn")';
-  assert.equal(applied(code, flagEdit(code, '$1', { muted: true })), '_$: s("bd*4")\n\ns("sn")');
+  assert.equal(applied(code, flagEdit(code, '$1', { muted: true })), '$_: s("bd*4")\n\ns("sn")');
   assert.equal(flagEdit(code, '$2', { muted: true }), null);
 });
 
@@ -140,7 +140,7 @@ test('flagEdit: unknown label is null; a shared ctx serves several calls', () =>
   assert.equal(flagEdit(code, 'zzz', { muted: true }), null);
   const ctx = analyze(code);
   assert.deepEqual(readTrim(code, 'a', 'gain', 1, ctx), { value: 0.4, patterned: false });
-  assert.equal(applied(code, flagEdit(code, 'b', { muted: true }, ctx)), 'a: s("bd").gain(0.4)\n_b: s("sn")');
+  assert.equal(applied(code, flagEdit(code, 'b', { muted: true }, ctx)), 'a: s("bd").gain(0.4)\nb_: s("sn")');
 });
 
 // --- renameEdits: typing over a strip's name in the mixer ---

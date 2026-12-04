@@ -17,7 +17,7 @@
 // Like macros.mjs this keeps its own store, apart from signal.mjs: the host writes it (POST
 // /api/widgets/set) and every widget signal reads it when it is sampled.
 
-import { seqLine, Sig, GROUP_OWN_METHODS, mini, toSignal, selectorJoin, channelAt, soundingEnd, timeShift, warnPattern, noteLiveRead, clipsOwnerNow, withTrackGate, acidLine, acidSongScale, seq as joinSeq } from './signal.mjs';
+import { seqLine, readEvent, Sig, GROUP_OWN_METHODS, mini, toSignal, selectorJoin, channelAt, soundingEnd, timeShift, warnPattern, noteLiveRead, clipsOwnerNow, withTrackGate, acidLine, acidSongScale, seq as joinSeq } from './signal.mjs';
 import { CURVES } from './curves.mjs';
 import { songSteps } from './arrange.mjs';
 import { notePress, forgetPresses, pressPosition, schedulingWindow } from './triggers.mjs';
@@ -431,7 +431,7 @@ const ROW_OPTIONS = {
   steps: [MUTATE_OPTION],
   matrix: [MUTATE_OPTION],
   kit: [MUTATE_OPTION, 'spread', 'drift', 'pitch', 'decay'],
-  seq: ['root', 'span', 'mono'],
+  seq: ['root', 'span', 'pulses', 'rotate', 'mono'],
   shiftreg: [MUTATE_OPTION],
   acid: [MUTATE_OPTION],
   sliders: [MUTATE_OPTION, DEVIATION_OPTION],
@@ -462,7 +462,7 @@ function inputOpts(kind, opts, at = null, count = null) {
       out[k] = raw;
       continue;
     }
-    if (kind === 'seq' && (k === 'root' || k === 'span' || k === 'mono' || k === 'octaves')) {
+    if (kind === 'seq' && (k === 'root' || k === 'span' || k === 'pulses' || k === 'rotate' || k === 'mono' || k === 'octaves')) {
       seqOption(k, raw, out, at);
       continue;
     }
@@ -556,6 +556,16 @@ function seqOption(key, raw, out, at = null) {
     }
     return;
   }
+  if (key === 'pulses' || key === 'rotate') {
+    const kept = key === 'pulses' ? Math.max(0, Math.round(v)) : Math.round(v);
+    const wants = key === 'pulses' ? 'a whole number of hits, from 0' : 'a whole number of steps';
+    if (!Number.isFinite(v)) warnPattern(`[widgets] seq({ ${key} }) is ${wants} - got ${JSON.stringify(said)}`);
+    else {
+      if (kept !== v) warnPattern(`[widgets] seq({ ${key} }) is ${wants} - got ${v}, using ${kept}`);
+      out[key] = kept;
+    }
+    return;
+  }
   const kept = Math.max(0, Math.round(v));
   if (!Number.isFinite(v)) warnPattern(`[widgets] seq({ span }) is a whole number of the scale's steps, from 0 - got ${JSON.stringify(said)}`);
   else {
@@ -565,7 +575,7 @@ function seqOption(key, raw, out, at = null) {
 }
 
 // The range a row option's value is kept in.
-const optionRange = (key) => [0, key === MUTATE_OPTION ? 1 : Infinity];
+const optionRange = (key) => (key === 'rotate' ? [-Infinity, Infinity] : [0, key === MUTATE_OPTION ? 1 : Infinity]);
 
 // A row option's value into `out`. A number is that number. A knob() or slider() puts its call's
 // position with it as `<key>From`, so the editor reads where the control is set now. Any other
@@ -1332,8 +1342,8 @@ function acidWidget(where, [cells]) {
 // read the heights.
 function loopedLine(where, current, line = (sig) => acidLine(sig, acidSongScale())) {
   const stepsForCycle = (cycle = 0) => {
-    const { total, span, notes } = current();
     const c = Math.floor(cycle);
+    const { total, span, notes } = current(c);
     const g0 = c * total;
     const g1 = g0 + total;
     const out = [];
@@ -1364,7 +1374,8 @@ function loopedLine(where, current, line = (sig) => acidLine(sig, acidSongScale(
   const stepCount = where ? new Sig(rowLength) : rowLength();
   const sig = new Sig(sample, { stepsForCycle, stepCount });
   // The same every cycle when the loop goes into the row a whole number of times.
-  Object.defineProperty(sig, 'sameEveryCycle', { get: () => { const { total, span } = current(); return total % span === 0; } });
+  // A line whose shape a pattern moves (seq()'s pulses and rotate) is not.
+  Object.defineProperty(sig, 'sameEveryCycle', { get: () => { const { total, span, varies } = current(0); return !varies && total % span === 0; } });
   if (where) sig.widgetLive = true;
   return line(sig);
 }
@@ -1389,25 +1400,36 @@ function seqWidget(where, [cells], plainOpts = {}) {
     read = () => values.get(key) ?? text;
     litAt = () => litOf(key);
   }
-  let lastText = null;
-  let lastBase = null;
-  let shape = { total: 1, span: 1, notes: [] };
-  const current = () => {
+  // `{ pulses }` and `{ rotate }` as they stand at cycle `c`: a number, or a pattern or signal read
+  // where the cycle begins (see seq.mjs's seqLoopSteps).
+  const liveAt = (key, c) => {
+    const sig = driven[key];
+    if (!sig) return opts[key] ?? null;
+    const v = Number(readEvent(sig, c).value);
+    return Number.isFinite(v) ? Math.round(v) : null;
+  };
+  const varies = !!(driven.pulses || driven.rotate);
+  const shapes = new Map(); // `${text}|${base}|${pulses}|${rotate}` -> the line's shape then
+  const current = (c = 0) => {
     const t = read();
     const base = litAt();
-    if (t !== lastText || base !== lastBase) {
-      lastText = t;
-      lastBase = base;
+    const live = { pulses: liveAt('pulses', c), rotate: liveAt('rotate', c) ?? 0 };
+    const id = `${t}|${base}|${live.pulses}|${live.rotate}`;
+    let shape = shapes.get(id);
+    if (!shape) {
+      if (shapes.size > 64) shapes.clear();
       const row = parseSeqRow(t);
       // A pass as the row plays it - each hit pushing the steps after it later unless it is poly (see
-      // seqTimeline). Every note carries the span of the token it is written as, a struck-again one too.
-      const { total, from, span, notes: played } = seqTimeline(t, opts.mono !== false);
+      // seqTimeline). Every note carries the span of the token of the step it is drawn on, a
+      // struck-again one too.
+      const { total, from, span, notes: played } = seqTimeline(t, opts.mono !== false, live);
       const notes = played.map((nt) => {
         const step = { value: nt.value };
         if (base >= 0) step.loc = [base + row[nt.at + from].from, base + row[nt.at + from].to];
         return { index: nt.index, length: nt.length, step };
       });
-      shape = { total, span, notes };
+      shape = { total, span, notes, varies };
+      shapes.set(id, shape);
     }
     return shape;
   };
@@ -1428,7 +1450,7 @@ export function seq(...all) {
   const widget = args.length === 0 || (args.length === 1 && (typeof args[0] === 'number' || typeof args[0] === 'string'));
   if (!widget) return joinSeq(...all);
   const plain = {};
-  for (const [k, v] of Object.entries(opts ?? {})) if (k === 'root' || k === 'span' || k === 'mono' || k === 'octaves') seqOption(k, v, plain);
+  for (const [k, v] of Object.entries(opts ?? {})) if (['root', 'span', 'pulses', 'rotate', 'mono', 'octaves'].includes(k)) seqOption(k, v, plain);
   return seqWidget(null, args, plain);
 }
 

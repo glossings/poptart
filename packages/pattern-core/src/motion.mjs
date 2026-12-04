@@ -718,6 +718,21 @@ export function kitMove({ trackId, option = null, row = null, field = null, name
   };
 }
 
+/**
+ * A seq() head slider moved - its `pulses`, `rotate`, `root` or `span` - as feedParamMove takes it:
+ * `{ deck, at, option, min, max, value }`, `at` the seq() call's key. Its take comes back from
+ * captureMotion as a param take carrying `seq: { at, option }`, for the editor to write as that
+ * option of the call, a knob() with its .record().
+ */
+export function seqMove({ deck = 'a', at, option, min, max, value } = {}) {
+  const d = deck === 'b' ? 'b' : 'a';
+  return {
+    deck: d, trackId: `seq@${d}:${at}`, slot: 0, id: `seq:${option}`, name: String(option),
+    min: Number(min), max: Number(max), curve: 'lin', curveExp: null, step: 1, widget: 'knob', value: Number(value),
+    seq: { at: Number(at), option: String(option) },
+  };
+}
+
 // Whether a source call written in the code (see widgets.mjs's _at) reads the source `h` kept.
 function sourceReads(call, h) {
   const { src } = h;

@@ -7,7 +7,7 @@ import * as core from './src/index.mjs';
 
 const {
   injectLocations, beginWidgets, takeWidgets, setPatternWarn, findWidgetCalls, mini, n, seq, setGlobalScale,
-  parseSeqRow, seqToken, setSeqStep, seqRestRow, euclidSeqRow, seqLoopHits, seqDensityRow, seqStepAt, seqTapPress, seqTapRelease,
+  parseSeqRow, seqToken, setSeqStep, seqRestRow, seqLoopHits, seqDensityRow, seqStepAt, seqTapPress, seqTapRelease,
   setAcidLoop, acidLoop,
 } = core;
 
@@ -103,34 +103,56 @@ test('.scale() takes a chord name or written notes, as the scale control does', 
   assert.throws(() => n('0').scale('c blorp'), /unknown scale/);
 });
 
-test('euclid: the loop (or the whole row) rewritten as pulses over its steps, turned later', () => {
-  assert.equal(euclidSeqRow(seqRestRow(8), 3).text, '0 . . 0 . . 0 .');
-  assert.equal(euclidSeqRow(seqRestRow(8), 3, 2).text, '0 . 0 . . 0 . .');
-  // What was there goes; a hit the euclid keeps on stays exactly as written, held or struck again.
-  assert.equal(euclidSeqRow('0.5:2 0.3 . . 0.8*2 . . .', 2).text, '0.5:2 . . . 0.8*2 . . .');
-  // A new hit takes the height of the hit to its left, or the first hit's, else 0.
-  assert.equal(euclidSeqRow('. . . . . 0.6 . .', 3).text, '0.6 . . 0.6 . . 0.6 .');
-  // Only the loop is rewritten, its steps counted from its first.
-  assert.equal(euclidSeqRow('0.2 0.2 | . . . . | 0.9', 2).text, '0.2 0.2 | 0.2 . 0.2 . | 0.9');
-  // The heights of hits turned off are kept, and come back where a later turn turns them on.
-  const a = euclidSeqRow('0.1 0.2 0.3 0.4', 1);
-  assert.equal(a.text, '0.1 . . .');
-  assert.deepEqual(a.kept, { 1: 0.2, 2: 0.3, 3: 0.4 });
-  assert.equal(euclidSeqRow(a.text, 4, 0, a.kept).text, '0.1 0.2 0.3 0.4');
-  assert.equal(seqLoopHits('0.1 | 0.2 . 0.3 | 0.4'), 2);
+test('{ pulses }: the loop\'s rhythm is a euclid at play time, each hit from the row', () => {
+  const { seqLoopSteps, seqBakePulses } = core;
+  const hits = (sig, total, cycle = 0) => played(sig, total, cycle).map(([h, a]) => [h, a]);
+  // Over an empty row the euclid's hits are 0, one step each; the row text stays as written.
+  assert.deepEqual(hits(seq(seqRestRow(8), { pulses: 3, mono: false }), 8), [[0, 0], [0, 3], [0, 6]]);
+  // A hit on a step that holds one is that step's, length and repeat and all; one on a step that is
+  // off takes the nearest hit to its left, round the loop.
+  const loop = parseSeqRow('0.5:2 0.3 . 0.8*2 . . . .');
+  const out = seqLoopSteps(loop, { pulses: 3 }).map((x) => (x.kind === 'on' ? seqToken(x) : '.'));
+  assert.deepEqual(out, ['0.5:2', '.', '.', '0.8*2', '.', '.', '0.8*2', '.']);
+  assert.deepEqual(seqLoopSteps(parseSeqRow('. . . . . 0.6:3 . .'), { pulses: 3 }).map((x) => (x.kind === 'on' ? seqToken(x) : '.')), ['0.6:3', '.', '.', '0.6:3', '.', '.', '0.6:3', '.']);
+  // Only the loop's steps: a hit outside it lends nothing, so these are 0.
+  assert.deepEqual(hits(seq('0.9 | . . . . | 0.1', { pulses: 2, mono: false }), 6), [[0, 0], [0, 2], [0, 4]]);
+  // Baked: the euclid written into the row, the rest of it as it was.
+  assert.equal(seqBakePulses('0.5:2 0.3 . 0.8*2 . . . .', 3), '0.5:2 . . 0.8*2 . . 0.8*2 .');
+  assert.equal(seqBakePulses('0.2 | 0.4 . . . | 0.7', 2), '0.2 | 0.4 . 0.4 . | 0.7');
+  // A pattern of pulses: read where each cycle begins.
+  const p = seq(seqRestRow(8), { pulses: '<3 5>', mono: false });
+  assert.equal(p.sameEveryCycle, false);
+  assert.deepEqual([0, 1, 2].map((c) => hits(p, 8, c).length), [3, 5, 3]);
 });
 
-test('rotate: what the loop holds turns along it, wrapping, every hit as written', () => {
-  const { rotateSeqLoop } = core;
-  assert.equal(rotateSeqLoop('0.5:2 . 0.3*2 . 0.9 . . .', 1), '. 0.5:2 . 0.3*2 . 0.9 . .');
-  assert.equal(rotateSeqLoop('0.5:2 . 0.3*2 . 0.9 . . .', -1), '. 0.3*2 . 0.9 . . . 0.5:2');
-  assert.equal(rotateSeqLoop('0.5 . . 0.2', 4), '0.5 . . 0.2');
-  // Only the loop turns, inside itself; the rest and the marks stay.
-  assert.equal(rotateSeqLoop('0.9 | 0.1 0.2 . 0.4 | 0.7', 1), '0.9 | 0.4 0.1 0.2 . | 0.7');
-  assert.equal(rotateSeqLoop('0.9 | 0.1 0.2 . 0.4 | 0.7', 5), '0.9 | 0.4 0.1 0.2 . | 0.7');
-  // A turn and its opposite give back the row; a tapped or typed row turns as a euclid's does.
-  const row = '0 . 0.25:3 . . 0.5*2 . .';
-  assert.equal(rotateSeqLoop(rotateSeqLoop(row, 3), -3), row);
+test('{ rotate }: what the loop plays is turned at play time, after the euclid, before the push', () => {
+  const { seqLoopSteps, seqTimeline } = core;
+  const toks = (row, live) => seqLoopSteps(parseSeqRow(row), live).map((x) => (x.kind === 'on' ? seqToken(x) : '.')).join(' ');
+  assert.equal(toks('0.5:2 . 0.3*2 . 0.9 . . .', { rotate: 1 }), '. 0.5:2 . 0.3*2 . 0.9 . .');
+  assert.equal(toks('0.5:2 . 0.3*2 . 0.9 . . .', { rotate: -1 }), '. 0.3*2 . 0.9 . . . 0.5:2');
+  assert.equal(toks(seqRestRow(8), { pulses: 3, rotate: 2 }), '0 . 0 . . 0 . .'); // each hit two later, the last round to the start
+  // On the grid: the hits sound where they are turned to; the row text is as written.
+  assert.deepEqual(played(seq('0.5 . 0.25 .', { rotate: 1, mono: false }), 4), [[0.5, 1, 2], [0.25, 3, 4]]);
+  // Pushed: turned first, then laid out - the hold that now comes second pushes what follows it.
+  const t = seqTimeline('0.5:3 0.25 . .', true, { rotate: 1 });
+  assert.deepEqual(t.notes.map((n) => [n.index, n.length, n.value]), [[1, 3, 0.5], [4, 1, 0.25]]);
+  assert.deepEqual(t.place, [0, 1, 1, 1, 2, 3]);
+  assert.deepEqual(t.source, [3, 0, 0, 0, 1, 2]);
+  // A pattern of turns, a cycle each.
+  const r = seq('1 . . .', { rotate: '<0 2>', mono: false });
+  assert.deepEqual([0, 1].map((c) => played(r, 4, c).map(([, a]) => a)), [[0], [2]]);
+  // Evaluated: written as options, a number or a pattern; the host answers what a pattern reads.
+  const { widgets } = evalLines('seq("0 . . .", { pulses: 3, rotate: 1 })\nseq("0 . . .", { pulses: "<3 5>", rotate: knob(2, 0, 7, 1) })', 0);
+  assert.deepEqual(JSON.parse(JSON.stringify(widgets.inputs.filter((x) => x.kind === 'seq').map((x) => x.opts))), [
+    { pulses: 3, rotate: 1 }, { pulses: 3, pulsesLive: true, rotateLive: true, rotateFrom: widgets.inputs.find((x) => x.kind === 'knob').at },
+  ].map((o, i) => (i === 1 ? { pulsesLive: true, rotateLive: true, rotateFrom: o.rotateFrom } : o)));
+});
+
+test('tap with { rotate }: the hit is written where it is drawn so that it sounds where it was pressed', () => {
+  // Turned one later, a press on the grid's step 2 is the row's step 1.
+  assert.equal(seqTapPress('. . . .', 2 / 4, { live: { rotate: 1 } }).text, '. 0 . .');
+  // ...and with pulses written the press lands on the euclid's line too.
+  assert.equal(seqStepAt(seqRestRow(8), 3 / 8, false, { pulses: 3, rotate: 0 }).step, 3);
 });
 
 test('randomize: new heights for the loop\'s hits, the rhythm, lengths, repeats and marks kept', () => {
@@ -366,4 +388,24 @@ test('{ span: 0 }: every hit plays the root, so .s() plays a sample at its own p
   const notes = (sig) => sig.stepsForCycle(0).filter((e) => e.value != null).map((e) => e.value);
   assert.deepEqual(notes(seq('0 0.5 1', { root: 60, span: 0 })), [60, 60, 60]);
   assert.deepEqual(seq('0 . 0.5 . 1 . . .', { root: 60, span: 0 }).s('bd').stepsForCycle(0).map((e) => e.cfg.note), [60, 60, 60]);
+});
+
+test('a head slider\'s moves are kept for capture: the take comes back as that option of the call', () => {
+  let sec = 0;
+  core.clearCaptureHistory();
+  core.setMotionClock({ now: () => sec, cycleAt: (deck, s) => (deck === 'a' ? s / 2 : null) });
+  sec = 10; core.feedParamMove(core.seqMove({ deck: 'a', at: 12, option: 'pulses', min: 0, max: 16, value: 3 }));
+  sec = 10.5; core.feedParamMove(core.seqMove({ deck: 'a', at: 12, option: 'pulses', min: 0, max: 16, value: 7 }));
+  sec = 11; core.feedParamMove(core.seqMove({ deck: 'a', at: 12, option: 'pulses', min: 0, max: 16, value: 5 }));
+  sec = 20;
+  const [t] = core.captureMotion();
+  assert.equal(t.source, 'param');
+  assert.deepEqual(t.seq, { at: 12, option: 'pulses' });
+  assert.deepEqual([t.min, t.max, t.step, t.value], [0, 16, 1, 5]);
+  assert.equal(t.shapes.length, 1);
+  core.setMotionClock(null);
+  core.clearCaptureHistory();
+  // Written back as `pulses: knob(5, 0, 16, 1).record(...)`, the take is a signal the row reads per cycle.
+  const { sigs } = evalLines('seq(". . . . . . . .", { pulses: knob(5, 0, 16, 1), mono: false })', 0);
+  assert.equal(sigs[0].stepsForCycle(0).filter((e) => e.value != null).length, 5);
 });

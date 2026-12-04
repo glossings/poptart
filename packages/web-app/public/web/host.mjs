@@ -825,6 +825,11 @@ export function createHost({
       patternCore.feedParamMove(patternCore.kitMove(body));
       return {};
     },
+    // A seq() head slider moved, kept for the capture the same way (see pattern-core's seqMove).
+    'POST /api/seqMove': async (body) => {
+      patternCore.feedParamMove(patternCore.seqMove(body));
+      return {};
+    },
 
     // What a track has had played on it lately, held keys closed at now - the roll's capture.
     // A track's pads take as piano roll notes (see the desktop's route and pattern-core's padsRollNotes).

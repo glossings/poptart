@@ -367,11 +367,18 @@ seq: seq("0 . 0.5:2 . | 0.29*2 . 0.71 . | 0.14 . . 0.43:3 . . . .").synth("Analo
           <strong>length</strong> row writes each hit's length in steps: drag the number up or down, or
           double-click it to type one. The <strong>repeat</strong> row switches a long hit between held
           and struck again. The <strong>loop</strong> ruler is <code>acid()</code>'s.
-          <strong>pulses</strong> writes the loop's rhythm as a euclid, the layout <code>.euclid()</code>
-          plays, in place of what was there; a hit it keeps stays as it is. <strong>rotate</strong>
-          turns whatever the loop holds - a euclid, a take, hits written by hand - along it by as many
-          steps as you drag, wrapping round, every hit as it is; it shows how far the loop has turned
-          since anything else wrote it.
+          <strong>pulses</strong> and <strong>rotate</strong> are options of the call, written when you
+          let go: <code>seq("…", { pulses: 5, rotate: 2 })</code>. While <code>pulses</code> is written
+          the loop plays the euclid of that many hits over its steps, the layout <code>.euclid()</code>
+          plays: a hit on a step that holds one is that step's, and one on a step that is off takes the
+          height, length and repeat of the hit before it. <code>rotate</code> turns what the loop plays
+          that many steps later, wrapping round, after the euclid and before a mono row is pushed;
+          it is left out at 0. Either can be a pattern or a signal - <code>{ pulses: "&lt;3 5&gt;" }</code>,
+          a <code>knob()</code>, a take - read as each cycle begins, and its slider then shows what it
+          reads. The last thing touched owns the rhythm: a tap, a click, density or randomize while
+          <code>pulses</code> is written first writes its euclid into the row and takes the option out,
+          so what you hear after is the row and your edit. <strong>capture</strong> takes a move of any
+          of the head's sliders as that option: <code>{ pulses: knob(5, 0, 16, 1).record({ … }) }</code>.
         </p>
         <p>
           Hold <strong>tap</strong> while it plays: each press writes a hit on the step it lands on,

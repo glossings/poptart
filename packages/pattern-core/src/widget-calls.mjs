@@ -22,7 +22,7 @@ export { ACID_KNOBS, ACID_DEFAULT_STEPS, acidLoop, setAcidLoop, acidKnob, throwA
 // seq()'s row, its euclid, its density and its tap button, which the editor runs with the same code.
 // Its head reads the scale in force, and names notes, with notes.mjs's own reading of them.
 export { parseScaleName, noteToMidi, midiNoteName } from './notes.mjs';
-export { SEQ_DEFAULT_STEPS, SEQ_ROOT, seqReach, seqTimeline, seqPlayStep, parseSeqRow, seqToken, seqRestRow, seqNotes, setSeqStep, seqHeightFor, euclidSeqRow, rotateSeqLoop, randomSeqHeights, seqLoopHits, seqDensityRow, seqStepAt, seqTapPress, seqTapRelease } from './seq.mjs';
+export { SEQ_DEFAULT_STEPS, SEQ_ROOT, seqReach, seqTimeline, seqPlayStep, parseSeqRow, seqToken, seqRestRow, seqNotes, setSeqStep, seqHeightFor, seqLoopSteps, seqBakePulses, randomSeqHeights, seqLoopHits, seqDensityRow, seqStepAt, seqTapPress, seqTapRelease } from './seq.mjs';
 import { KIT_SOUNDS } from './kit.mjs';
 
 export const INPUT_WIDGETS = Object.freeze(['slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'sliders', 'matrix', 'kit', 'shiftreg', 'acid', 'seq', 'switcher']);

@@ -25,7 +25,7 @@ test('a leading or trailing capital M monitors the block, alongside the other ma
 test('the mixer\'s mute and solo buttons keep a monitor marker the label already has', () => {
   const code = 'bassM: s("bd")';
   const edit = flagEdit(code, 'bass', { muted: true });
-  assert.equal(edit.text, '_Mbass');
+  assert.equal(edit.text, 'bassM_');
   assert.deepEqual(blocksOf(code.slice(0, edit.from) + edit.text + code.slice(edit.to)).map((x) => [x.label, x.muted, x.monitored]), [['bass', true, true]]);
 });
 
