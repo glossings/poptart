@@ -170,6 +170,9 @@ class MidiIO {
 
   routeRemove(key) { this._post({ op: 'routeRemove', key }); }
 
+  /** A grid controller poptart drives (see midi-routes.js's padKeys): `gate` is { route, table }, or null to hand the source back. */
+  padKeys(src, gate) { this._post({ op: 'padKeys', src, gate }); }
+
   clockDest(uid) { this._post({ op: 'clockDest', uid }); }
 
   clockState(state) { this._post({ op: 'clockState', state }); }

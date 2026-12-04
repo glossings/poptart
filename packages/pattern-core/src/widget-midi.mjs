@@ -111,6 +111,9 @@ export function setTrackFlags(deck, map) {
 /** Whether `label`'s `flag` ('muted' or 'soloed') is on, for its pad's light. */
 export const trackFlagOn = (deck, label, flag) => !!trackFlags[deck === 'b' ? 'b' : 'a'].get(label)?.[flag];
 
+/** The color `label`'s track is drawn in on `deck` ("#rrggbb"), or null - told by the editor (see setTrackColors). */
+export const trackColorOf = (deck, label) => trackColors[deck === 'b' ? 'b' : 'a'].get(label) ?? null;
+
 /** The color each track of `deck` is drawn in, `{ [label]: "#rrggbb" }`: what its pads are lit in. */
 export function setTrackColors(deck, map) {
   const d = deck === 'b' ? 'b' : 'a';

@@ -338,6 +338,7 @@ async function handle(m) {
     case 'route': routes.set(m.key, m.entry); break;
     case 'routeUpdate': routes.update(m.key, m.fields); break;
     case 'routeRemove': routes.remove(m.key); break;
+    case 'padKeys': routes.padKeys(m.src, m.gate); break;
     case 'clockDest': clockDest = m.uid; if (m.uid == null) ticker.stop(); break;
     case 'clockState': ticker.setState(m.state); break;
     case 'clockStart': ticker.start({ locate: !!m.locate }); break;

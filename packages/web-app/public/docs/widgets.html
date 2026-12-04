@@ -132,12 +132,12 @@ arp: n("0 4 7 11").advance(button({ midi: { note: 37 } })).scale("C minor").synt
           <code>.when()</code> - and none on a row no track plays; a toggle while on; a button or a pad
           while held. While a row is traced, every pad it will use is lit purple, the shape as it
           stands. A grid controller with a programmer mode is switched into it while controls are bound
-          to its pads, learn is on, or the code has a row of cells or an <code>acid()</code> line, and
+          to its pads, learn is on, or the code has a row of cells, an <code>acid()</code> line or a <code>seq()</code> line, and
           back when nothing is.
         </p>
         <p>
-          On such a controller, the pads no binding uses follow focus: the row of cells or
-          <code>acid()</code> line the cursor is in, or the last one clicked, on either deck. Its free
+          On such a controller, the pads no binding uses follow focus: the row of cells,
+          <code>acid()</code> line or <code>seq()</code> line the cursor is in, or the last one clicked, on either deck. Its free
           rows of pads, from the top, show it eight cells a row, each of its rows starting a row of
           pads of its own; a row with any bound pad is left out. A press is a click on
           its cell. Two of its arrow buttons, lit when they go somewhere, scroll a widget longer than
@@ -154,6 +154,35 @@ arp: n("0 4 7 11").advance(button({ midi: { note: 37 } })).scale("C minor").synt
           the last pad, <strong>new</strong>. Density, gravity and notes are set where the pad is,
           as their sliders would be. With all eight rows free the arrows page a line longer than
           sixteen steps; with fewer, they scroll the rows.
+        </p>
+        <p>
+          A <code>seq()</code> line in focus takes every free row, from the top: two rows of its
+          steps, eight a row, each lit while on and dark while off, then a piano roll of eight of them.
+          A step pressed turns on at the height last set from the roll, else the nearest hit before it,
+          else the first, else 0; a lit one turns off. In the roll a column is a step and a row a note
+          of the line's root and span, the lowest at the bottom. A dark pad plays that step that note,
+          turning it on if it was off and keeping its length; the lit pad takes it off. Hold a pad and
+          press a later one in the same row, and the note is held from the first step to the second.
+          The step playing is white, and its column stays dim behind it. The up and down arrows scroll
+          the notes when the span has more than fit, or, with two free rows or fewer, the whole layout;
+          the left and right arrows move the roll eight steps along a line longer than eight, and the
+          rows of steps above show the sixteen it is in. For a line of eight steps or fewer they page
+          the track list as before.
+        </p>
+        <p>
+          A track that plays live from a pad controller, <code>midikeys("…")()</code> with the
+          controller's name, is in that controller's track list too, after the widget tracks. Pick it and
+          every pad is a key, in the scale the track names with <code>.scale()</code>, else the song's
+          <code>setscale()</code>, else C major. Only notes of the scale are on the pads: the bottom-left
+          pad is the root, the notes climb the scale to the right, and each row starts three steps of
+          the scale above the row below it. Roots are lit in the track's color, the other notes of the
+          scale dimly, and a pad being held white. A pad plays its note on that track alone, as hard as
+          it is struck, until it is let go, and does what any key of that <code>midikeys()</code> does:
+          <code>.add()</code>, <code>.scale()</code> and the rest apply to it. The up and down arrows
+          move the keys an octave; the root starts in octave 3. While the controller is in its
+          programmer mode, its pads and buttons do not reach any other <code>midikeys()</code> on it,
+          whichever track is picked; with nothing bound or in focus, the controller is not in that mode
+          and plays as it always has.
         </p>
 
         <h2 id="record">Recording a movement</h2>

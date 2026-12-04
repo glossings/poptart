@@ -50,6 +50,21 @@ function quantizer(transpose = 0, scalePcs = null) {
 class DirectRoutes {
   constructor() {
     this.entries = new Map(); // key -> entry
+    // Grid controllers poptart drives, by source: { route, table, held } - see padKeys.
+    this.gates = new Map();
+  }
+
+  /**
+   * A grid controller poptart drives: while `gate` is set for a source, its messages reach no keys route
+   * but `gate.route`, and there only a note (or its aftertouch) of a pad `gate.table` (128 notes, -1 for
+   * none) maps, as that note - before the route's transpose, scale or defer, so a pad is a key of that
+   * track like any other. Its buttons' CCs, pressure and bend reach nothing. `gate` null hands the
+   * source back. A pad's release ends the note the press began, whatever the table says by then.
+   */
+  padKeys(srcID, gate) {
+    if (!gate) { this.gates.delete(srcID); return; }
+    const prev = this.gates.get(srcID);
+    this.gates.set(srcID, { route: gate.route, table: gate.table, held: prev?.held ?? new Map() });
   }
 
   /**
@@ -89,6 +104,7 @@ class DirectRoutes {
     const kind = KIND_OF[status & 0xF0];
     if (!kind) return { sends, results };
     const chan = status & 0x0F;
+    const gate = this.gates.get(src);
     for (const [key, e] of this.entries) {
       if (e.srcID != null && e.srcID !== src) continue;
       if (e.chan != null && e.chan !== chan) continue;
@@ -98,7 +114,13 @@ class DirectRoutes {
         sends.push(['/c_set', i32(e.bus), f32(e.lo + (last * (e.hi - e.lo)))]);
         results[key] = { last };
       } else if (e.kind === 'keys') {
-        const r = this._keys(e, kind, chan, d1, d2, sends);
+        let note = d1;
+        if (gate) {
+          if (key !== gate.route) continue;
+          note = this._padNote(gate, kind === 'noteOn' && d2 === 0 ? 'noteOff' : kind, chan, d1);
+          if (note == null) continue;
+        }
+        const r = this._keys(e, kind, chan, d1, d2, sends, note);
         if (r) results[key] = r;
       } else if (e.kind === 'inject') {
         if (kind !== 'noteOn' && kind !== 'noteOff') continue;
@@ -110,30 +132,48 @@ class DirectRoutes {
     return { sends, results };
   }
 
-  _keys(e, kind, chan, d1, d2, sends) {
+  // The note a pad plays, or null for a message the pads do not send on (see padKeys).
+  _padNote(gate, kind, chan, d1) {
+    const rawKey = (chan * 128) + d1;
+    if (kind === 'noteOn' || kind === 'polytouch') {
+      const n = gate.table[d1];
+      if (!(n >= 0)) return null;
+      if (kind === 'noteOn') gate.held.set(rawKey, n);
+      return n;
+    }
+    if (kind === 'noteOff') {
+      const n = gate.held.get(rawKey);
+      gate.held.delete(rawKey);
+      return n ?? null;
+    }
+    return null;
+  }
+
+  // `d1` is the key as it came (what a held note is filed under), `note` the one it plays from.
+  _keys(e, kind, chan, d1, d2, sends, note = d1) {
     const t = e.target;
     const send = (st, a, b) => { const m = targetMsg(t, st, a, b); if (m) sends.push(m); };
     switch (kind) {
       case 'noteOn': case 'noteOff': {
         const veloc = d2;
-        if (e.defer) return { defer: true, note: d1, veloc, on: kind === 'noteOn' && veloc > 0 };
-        const note = e.quantize(d1);
+        if (e.defer) return { defer: true, note, veloc, on: kind === 'noteOn' && veloc > 0 };
+        const q = e.quantize(note);
         const rawKey = (chan * 128) + d1;
-        if (t == null || t.node == null) return { note, veloc, on: kind === 'noteOn' && veloc > 0, played: false };
+        if (t == null || t.node == null) return { note: q, veloc, on: kind === 'noteOn' && veloc > 0, played: false };
         if (kind === 'noteOn' && veloc > 0) {
-          e.sounding.set(rawKey, note);
-          send(0x90 | chan, note, veloc);
-          return { note, veloc, on: true, played: true };
+          e.sounding.set(rawKey, q);
+          send(0x90 | chan, q, veloc);
+          return { note: q, veloc, on: true, played: true };
         }
         // A note-off (or a running-status note-on of velocity 0) releases what its on played.
-        const played = e.sounding.get(rawKey) ?? note;
+        const played = e.sounding.get(rawKey) ?? q;
         e.sounding.delete(rawKey);
         send(0x80 | chan, played, kind === 'noteOn' ? 0 : veloc);
-        return { note, veloc, on: false, played: true, released: played };
+        return { note: q, veloc, on: false, played: true, released: played };
       }
       case 'bend': send(0xE0 | chan, d1, d2); return { bend: true };
       case 'touch': send(0xD0 | chan, d1, 0); return { touch: true };
-      case 'polytouch': send(0xA0 | chan, e.quantize(d1), d2); return { poly: true };
+      case 'polytouch': send(0xA0 | chan, e.quantize(note), d2); return { poly: true };
       case 'cc': send(0xB0 | chan, d1, d2); return { cc: true };
       default: return null;
     }

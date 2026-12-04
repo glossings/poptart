@@ -69,6 +69,21 @@ function fmt(v) {
   return String(Number(n.toFixed(2)));
 }
 
+/**
+ * The height that plays note `k` of a row's reach (0 the root, `span` the top), as the row writes
+ * it - the one seqNoteOfHeight reads back as `k`. A reach of no span has one note, height 0.
+ */
+export function seqHeightOfNote(k, span) {
+  const s = Math.max(0, Math.round(Number(span) || 0));
+  return s ? Number(fmt(Math.min(s, Math.max(0, Math.round(Number(k) || 0))) / s)) : 0;
+}
+
+/** The note of a row's reach (0 to `span`) a height plays: signal.mjs's seqLine rounds it so. */
+export function seqNoteOfHeight(height, span) {
+  const s = Math.max(0, Math.round(Number(span) || 0));
+  return Math.round(Math.min(1, Math.max(0, Number(height) || 0)) * s);
+}
+
 /** A hit, written as its token: one step bare, a hold `:n`, a repeat `*n`. */
 export function seqToken({ value = 0, length = 1, repeat = false }) {
   const n = Math.max(1, Math.round(Number(length) || 1));

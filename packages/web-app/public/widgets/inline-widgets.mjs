@@ -93,7 +93,7 @@ let learning = null;
 // redraw of its rings when it moves.
 let focusKey = null;
 const focusRepaints = new Set();
-const FOCUSABLE = new Set(['steps', 'matrix', 'kit', 'acid']);
+const FOCUSABLE = new Set(['steps', 'matrix', 'kit', 'acid', 'seq']);
 // Two presses on a kit() this close together are a double-click: they open its Kit's window.
 const KIT_DOUBLE_MS = 350;
 
@@ -2392,6 +2392,13 @@ export function createInlineWidgets({
         write(calls.setSeqStep(s.text, i, what));
       };
       const lr = loopRuler(ruler, () => state().text, write);
+      // An edit from a grid controller's pads (see pattern-core's grid-focus.mjs): one step turned off
+      // or changed, as a click on its bar does, and as one edit to undo.
+      w.seqOp = (op) => {
+        if (!op || !Number.isInteger(op.step)) return;
+        own();
+        change(op.step, op.change);
+      };
       // The options the head writes: `{ pulses }`, `{ rotate }`, `{ root }`, `{ span }` and
       // `{ mono: false }`, each left out at its default (pulses has none: written, it is the loop's
       // rhythm, and an edit by hand takes it out - see own). They change what an evaluation reads, so the code is evaluated once a value is
@@ -2507,6 +2514,16 @@ export function createInlineWidgets({
         const at = keyOf(w);
         if (at == null) return;
         Promise.resolve(api('POST', '/api/seqMove', { deck, at, option: spec.key, min: spec.min, max: spec.max, value: v })).catch(() => {});
+      };
+      // The steps of the scale the heights reach over, told to the host: a grid controller's roll has a
+      // row for each note of it (see pattern-core's seqPads).
+      let toldSpan = null;
+      const tellSpan = (span) => {
+        const at = keyOf(w);
+        const said = `${at}:${span}`;
+        if (at == null || said === toldSpan) return;
+        toldSpan = said;
+        Promise.resolve(api('POST', '/api/widgets/focus', { span: { deck, at, span } })).catch(() => {});
       };
       const pulsesSpec = { key: 'pulses', min: 0, max: 16, step: 1 };
       const rotateSpec = { key: 'rotate', min: 0, max: 15, step: 1 };
@@ -2734,6 +2751,7 @@ export function createInlineWidgets({
         // The real numbers whether written or not: the root by name and number, the span in steps.
         const reach = reachNow();
         spanSpec.max = Math.max(4 * reach.size, reach.span);
+        tellSpan(reach.span);
         // Mid-drag the value under the hand is what shows (see the sliders above).
         const loop = lr.show(s.text);
         // Pulses and rotate reach over the loop's steps; pulses not written shows the hits the loop
@@ -4019,6 +4037,9 @@ export function createInlineWidgets({
         } else if (msg?.type === 'acidEdit' && msg.deck === deck) {
           const w = [...folds, ...widgets].find((x) => !x.gone && keyOf(x) === msg.at);
           w?.acidOp?.(msg.op);
+        } else if (msg?.type === 'seqEdit' && msg.deck === deck) {
+          const w = [...folds, ...widgets].find((x) => !x.gone && keyOf(x) === msg.at);
+          w?.seqOp?.(msg.op);
         } else if (msg?.type === 'focused') {
           // Every editor hears it; the one whose code it is keeps the bookmark, whichever hears it first.
           focusKey = { deck: msg.deck, at: msg.at };

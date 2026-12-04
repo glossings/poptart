@@ -45,6 +45,7 @@ function told(fn) {
 const line = (row, item, len) => ({ row, item, len });
 const on = (n) => Array.from({ length: n }, () => true);
 const GRID = profileOf(MINI).grid;
+const MINI_PROFILE = profileOf(MINI);
 const pad = (row, col) => GRID.note(row, col);
 
 // -------------------------------------------------------------------------------------- layout
@@ -499,6 +500,216 @@ test('acid(): the values row is the pool its seed gives, a value no step uses th
   const used = [...new Set([0, ...steps.filter((st) => st.kind === 'on').map((st) => st.value)])].sort((a, b) => a - b);
   assert.deepEqual(edits(() => tapPad(2, used.length - 1)), [{ step: 0, change: { value: used.at(-1) } }]);
   assert.deepEqual(acidPool(steps, null), used);
+  reset();
+});
+
+// ---------------------------------------------------------------------------------------- seq()
+const { seqPads, setFocusSeqSpan, focusSeqHeight, seqHeightOfNote, seqNoteOfHeight, parseSeqRow, FOCUS_KINDS } = core;
+const seqSteps = (n, on = []) => parseSeqRow(Array.from({ length: n }, (_, i) => (on.includes(i) ? '0.5' : '.')).join(' '));
+
+// A seq() in focus on the smaller grid (all eight pad rows free): its edits, taps and holds.
+function seqRig(row, span = 14) {
+  reset();
+  const at = evalLines(`seq("${row}")`).inputs[0].at;
+  setFocus({ deck: 'a', at, kind: 'seq', color: '#ff0000', label: 'lead' });
+  setFocusSeqSpan('a', at, span);
+  const edits = (fn) => told2(fn).filter((m) => m.type === 'seqEdit').map((m) => m.op);
+  const down = (r, c) => feedMidiNote(MINI, 1, pad(r, c), 1);
+  const up = (r, c) => feedMidiNote(MINI, 1, pad(r, c), 0);
+  const tap = (r, c) => { down(r, c); up(r, c); };
+  return { at, edits, down, up, tap };
+}
+
+test('seq() takes two rows of steps, eight a row, then a piano roll of eight steps, the highest note on top', () => {
+  assert.ok(FOCUS_KINDS.includes('seq'));
+  const a = seqPads(seqSteps(16), ALL, { span: 14 });
+  assert.deepEqual(rowsOf(a), ['0:step', '1:step', '2:note', '3:note', '4:note', '5:note', '6:note', '7:note']);
+  assert.deepEqual(a.cells.filter((c) => c.role === 'step').map((c) => c.index), [...Array(16).keys()]);
+  const roll = a.cells.filter((c) => c.role === 'note');
+  assert.deepEqual(roll.filter((c) => c.col === 3).map((c) => [c.padRow, c.index, c.note]), [[2, 3, 14], [3, 3, 13], [4, 3, 12], [5, 3, 11], [6, 3, 10], [7, 3, 9]]);
+  assert.deepEqual([...new Set(roll.map((c) => c.index))], [0, 1, 2, 3, 4, 5, 6, 7]);
+  assert.equal(a.canUp, false);
+  assert.equal(a.canDown, true, 'fifteen notes, six rows');
+  // a short row is as long as it is
+  assert.equal(seqPads(seqSteps(5), ALL).cells.filter((c) => c.role === 'step').length, 5);
+  assert.equal(seqPads(seqSteps(5), ALL).cells.filter((c) => c.padRow === 2).length, 5);
+});
+
+test('seq(): a height and its pad row agree with the line, for every span a slider reaches', () => {
+  for (let span = 0; span <= 100; span++) {
+    for (let k = 0; k <= span; k++) assert.equal(seqNoteOfHeight(seqHeightOfNote(k, span), span), k, `span ${span} note ${k}`);
+  }
+  assert.equal(seqHeightOfNote(7, 14), 0.5);
+  assert.equal(seqHeightOfNote(1, 3), 0.33);
+  assert.equal(seqNoteOfHeight(0.33, 3), 1, 'the 0.33 the row holds plays the first note');
+  assert.equal(seqHeightOfNote(0, 0), 0, 'no span: one note');
+  // the same rounding the line plays by: signal.mjs's seqLine
+  const { degreeToMidi, seqReach } = core;
+  const reach = seqReach('c major', { root: 60, span: 9 });
+  for (let k = 0; k <= 9; k++) assert.equal(degreeToMidi(reach.degree + seqNoteOfHeight(seqHeightOfNote(k, 9), 9), 'c major'), degreeToMidi(reach.degree + k, 'c major'));
+});
+
+test('seq(): a step pad turns it on at the last height set from the pads, else the nearest hit before it, the first, 0', () => {
+  const { edits, tap } = seqRig('. 0.2 . . 0.8 . . . . . . . . . . .');
+  assert.deepEqual(edits(() => tap(0, 2)), [{ step: 2, change: { value: 0.2, length: 1, repeat: false } }], 'nearest before');
+  assert.deepEqual(edits(() => tap(0, 6)), [{ step: 6, change: { value: 0.8, length: 1, repeat: false } }]);
+  assert.deepEqual(edits(() => tap(0, 0)), [{ step: 0, change: { value: 0.2, length: 1, repeat: false } }], 'none before: the first hit');
+  assert.deepEqual(edits(() => tap(0, 1)), [{ step: 1, change: '.' }], 'a lit one goes off');
+  assert.equal(focusSeqHeight(), null);
+  // a height set from the roll is the one a step takes after it
+  assert.deepEqual(edits(() => tap(2 + 3, 5)), [{ step: 5, change: { value: seqHeightOfNote(14 - 3, 14), length: 1, repeat: false } }]);
+  assert.equal(focusSeqHeight(), seqHeightOfNote(11, 14));
+  assert.deepEqual(edits(() => tap(1, 7)), [{ step: 15, change: { value: seqHeightOfNote(11, 14), length: 1, repeat: false } }]);
+  const none = seqRig('. . . . . . . . . . . . . . . .');
+  assert.equal(focusSeqHeight(), null, 'another line starts with none');
+  assert.deepEqual(none.edits(() => none.tap(0, 3)), [{ step: 3, change: { value: 0, length: 1, repeat: false } }], 'nothing on: 0');
+  reset();
+});
+
+test('seq(): a dark roll pad plays its step that note, keeping its length; the lit pad takes it off', () => {
+  const { edits, down, up, tap } = seqRig('. 0.5:3 . . . . . . . . . . . . . .');
+  // row 2 of the pads is note 14 (height 1), row 3 note 13
+  assert.deepEqual(edits(() => tap(2, 0)), [{ step: 0, change: { value: 1, length: 1, repeat: false } }], 'off: on, one step');
+  assert.deepEqual(edits(() => tap(3, 1)), [{ step: 1, change: { value: seqHeightOfNote(13, 14) } }], 'on: the note changes, the hold stays');
+  // 0.5 is note 7: pad row 2 + (14 - 7) = 9 is beyond the rows; scroll to it
+  feedMidiCC(MINI, 1, 92, 1);
+  feedMidiCC(MINI, 1, 92, 1);
+  feedMidiCC(MINI, 1, 92, 1);
+  feedMidiCC(MINI, 1, 92, 1);
+  feedMidiCC(MINI, 1, 92, 1);
+  feedMidiCC(MINI, 1, 92, 1);
+  feedMidiCC(MINI, 1, 92, 1);
+  const lit = 2 + (14 - 7 - 7); // note 7 after seven rows of scroll: the first note row
+  assert.deepEqual(edits(() => { down(lit, 1); }), [], 'the lit pad acts when let go');
+  assert.deepEqual(edits(() => { up(lit, 1); }), [{ step: 1, change: '.' }]);
+  reset();
+});
+
+test('seq(): holding a pad and pressing a later one in its row holds the note over the steps', () => {
+  const { edits, down, up } = seqRig('. . . . . . . . . . . . . . . .');
+  const h = seqHeightOfNote(11, 14);
+  const run = edits(() => { down(5, 1); down(5, 4); up(5, 4); up(5, 1); });
+  assert.deepEqual(run, [
+    { step: 1, change: { value: h, length: 1, repeat: false } },
+    { step: 1, change: { value: h, length: 4, repeat: false } },
+  ], 'on at once, then held from the first to the second');
+  // a pad of another row, or an earlier one, is just a press
+  const other = edits(() => { down(5, 4); down(4, 6); down(5, 2); up(5, 2); up(4, 6); up(5, 4); });
+  assert.deepEqual(other.map((o) => o.step), [4, 6, 2]);
+  assert.ok(other.every((o) => o.change.length === 1));
+  reset();
+});
+
+test('seq(): holding a lit pad and pressing a later one keeps it on and holds it', () => {
+  const { edits, down, up } = seqRig('. 1 . . . . . . . . . . . . . .');
+  const run = edits(() => { down(2, 1); down(2, 3); up(2, 3); up(2, 1); });
+  assert.equal(run.length, 1, 'the hold alone: it was lit, so no change of note and no off');
+  assert.ok(run.some((o) => o.step === 1 && o.change.length === 3), 'held from step 1 over three steps');
+  assert.ok(!run.some((o) => o.change === '.'), 'not taken off');
+  reset();
+});
+
+test('seq(): left and right move the roll eight steps, the steps above show the sixteen it is in', () => {
+  const row = Array.from({ length: 24 }, () => '0.5').join(' ');
+  const { edits, tap } = seqRig(row);
+  const view = () => focusView(MINI_PROFILE).seq;
+  assert.equal(view().pages, 3);
+  assert.equal(view().page, 0);
+  feedMidiCC(MINI, 1, 94, 1);
+  assert.equal(focusStepScroll(), 1);
+  assert.deepEqual(view().cells.filter((c) => c.role === 'step').map((c) => c.index), [...Array(16).keys()], 'still the first sixteen');
+  assert.deepEqual([...new Set(view().cells.filter((c) => c.role === 'note').map((c) => c.index))], [8, 9, 10, 11, 12, 13, 14, 15]);
+  feedMidiCC(MINI, 1, 94, 1);
+  assert.equal(focusStepScroll(), 2);
+  assert.deepEqual(view().cells.filter((c) => c.role === 'step').map((c) => c.index), [...Array(8).keys()].map((i) => i + 16), 'the last eight');
+  feedMidiCC(MINI, 1, 94, 1);
+  assert.equal(focusStepScroll(), 2, 'kept in range');
+  assert.deepEqual(edits(() => tap(0, 3)), [{ step: 19, change: '.' }]);
+  feedMidiCC(MINI, 1, 93, 1);
+  assert.equal(focusStepScroll(), 1);
+  reset();
+});
+
+test('seq(): a row of eight steps or fewer leaves left and right to the track list', () => {
+  reset();
+  setFocusTracks('a', Array.from({ length: 10 }, (_, i) => ({ label: `t${i}`, at: i, kind: 'steps', color: null })));
+  const at = evalLines('seq("0.5 . 0.5 . 0.5 . 0.5 .")').inputs[0].at;
+  setFocus({ deck: 'a', at, kind: 'seq', color: null, label: 't0' });
+  feedMidiCC(MINI, 1, 94, 1);
+  assert.equal(core.focusStepScroll(), 0);
+  assert.equal(core.focusTrackPage(), 1, 'the second page of tracks');
+  reset();
+});
+
+test('seq(): the up and down arrows scroll the notes under the steps; with two rows or fewer, the whole layout', () => {
+  const rows = (a) => [...new Set(a.cells.map((c) => c.padRow))];
+  const five = [0, 1, 2, 3, 4];
+  const top = seqPads(seqSteps(16), five, { span: 14 });
+  assert.deepEqual(top.cells.filter((c) => c.role === 'note' && c.col === 0).map((c) => c.note), [14, 13, 12]);
+  const end = seqPads(seqSteps(16), five, { span: 14, scroll: 99 });
+  assert.equal(end.scroll, 12);
+  assert.deepEqual(end.cells.filter((c) => c.role === 'step' && c.col === 0).map((c) => c.index), [0, 8], 'the steps stay');
+  assert.deepEqual(end.cells.filter((c) => c.role === 'note' && c.col === 0).map((c) => c.note), [2, 1, 0], 'the lowest at the bottom');
+  assert.equal(end.canDown, false);
+  assert.equal(seqPads(seqSteps(16), ALL, { span: 5 }).vMax, 0, 'six notes fit six rows');
+  // two free rows: the layout is the steps then the notes, and they scroll as one
+  const two = seqPads(seqSteps(16), [3, 5], { span: 2 });
+  assert.deepEqual(two.cells.map((c) => `${c.padRow}:${c.role}`).filter((x, i, a) => a.indexOf(x) === i), ['3:step', '5:step']);
+  const next = seqPads(seqSteps(16), [3, 5], { span: 2, scroll: 2 });
+  assert.deepEqual(rowsOf(next), ['3:note', '5:note']);
+  assert.deepEqual(next.cells.filter((c) => c.col === 0).map((c) => c.note), [2, 1]);
+  assert.equal(next.vMax, 3);
+  // one free row
+  assert.deepEqual(rows(seqPads(seqSteps(16), [6], { span: 2 })), [6]);
+  // the arrows, through the controller: a press is the cell shown
+  const { edits, tap } = seqRig('. . . . . . . . . . . . . . . .');
+  feedMidiCC(MINI, 1, 92, 1);
+  assert.deepEqual(edits(() => tap(2, 0)), [{ step: 0, change: { value: seqHeightOfNote(13, 14), length: 1, repeat: false } }]);
+  feedMidiCC(MINI, 1, 91, 1);
+  assert.deepEqual(edits(() => tap(2, 0)), [{ step: 0, change: { value: 1, length: 1, repeat: false } }]);
+  reset();
+});
+
+test('seq() lights: steps in the track color or dim, the playhead white, the roll lit at each step\'s note', () => {
+  const { at } = seqRig('0.5 . 1 . . . . . . . . . . . . .');
+  const red = hexToRgb127('#ff0000');
+  const want = (playing = null) => desiredLights({ focusDevices: [MINI], playhead: (key) => (key === `a:${at}` ? playing : null) });
+  let w = want();
+  const lit = (r, c) => w.get(`${MINI}|1|${pad(r, c)}`);
+  assert.deepEqual(lit(0, 0), { vel: ON_COLOR, rgb: red });
+  assert.deepEqual(lit(0, 1).vel, 0, 'off is dark');
+  assert.deepEqual(lit(0, 1).rgb, dim(red, 0.25));
+  assert.deepEqual(lit(1, 0).rgb, dim(red, 0.1), 'the sixteen not in the roll are dimmer');
+  assert.deepEqual(lit(2, 2), { vel: ON_COLOR, rgb: red }, 'height 1 is the top note');
+  assert.deepEqual(lit(2, 0), { vel: 0, rgb: dim(red) });
+  assert.deepEqual(lit(2 + 7, 0), undefined, 'there are only six roll rows');
+  feedMidiCC(MINI, 1, 92, 1);
+  feedMidiCC(MINI, 1, 92, 1);
+  feedMidiCC(MINI, 1, 92, 1);
+  feedMidiCC(MINI, 1, 92, 1);
+  feedMidiCC(MINI, 1, 92, 1);
+  feedMidiCC(MINI, 1, 92, 1);
+  feedMidiCC(MINI, 1, 92, 1);
+  w = want();
+  assert.deepEqual(lit(2, 0), { vel: ON_COLOR, rgb: red }, '0.5 is note 7, the top row after seven rows of scroll');
+  w = want(0);
+  assert.deepEqual(lit(0, 0), { vel: PLAYHEAD_COLOR, rgb: [127, 127, 127] });
+  assert.deepEqual(lit(2, 0), { vel: PLAYHEAD_COLOR, rgb: [127, 127, 127] }, 'the playing step at its note');
+  assert.deepEqual(lit(3, 0), { vel: PLAYHEAD_COLOR, rgb: dim([127, 127, 127], 0.25) }, 'the rest of its column dim white');
+  // the arrows: scrolled seven of nine, both lit
+  const arrows = (num) => w.get(`${MINI}|1|${num}`);
+  assert.deepEqual(arrows(91).vel, 2, 'up lit');
+  assert.deepEqual(arrows(92).vel, 2, 'down lit: two more rows of notes');
+  assert.deepEqual(arrows(94).vel, 2, 'right lit: the roll can move on');
+  assert.deepEqual(arrows(93).vel, 0, 'left dark');
+  reset();
+});
+
+test('seq(): programmer mode is wanted while the code has one', () => {
+  reset();
+  assert.equal(programmerModeWanted(), false);
+  evalLines('seq(8)');
+  assert.equal(programmerModeWanted(), true);
   reset();
 });
 
