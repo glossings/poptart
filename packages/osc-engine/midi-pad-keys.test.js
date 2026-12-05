@@ -90,3 +90,18 @@ test('the engine tells its MIDI input a controller\'s pads, and hands it back', 
   assert.strictEqual(sent[0].args[3].split(',').length, 128);
   assert.deepStrictEqual(sent[1].args, ['Launchpad Pro MK3 LPProMK3 MIDI', 0, '', '']);
 });
+
+test('two midikeys routes on one source: each plays only while it is the one picked', () => {
+  const r = rig();
+  const only = (pickedRoute, other) => {
+    r.padKeys(SRC, { route: pickedRoute, table: table({ 11: 60 }) });
+    const on = r.handle(SRC, NOTE_ON, 11, 100);
+    const off = r.handle(SRC, NOTE_OFF, 11, 0);
+    assert.deepStrictEqual(Object.keys(on.results), [pickedRoute]);
+    assert.ok(played(on).length === 1 && played(off).length === 1, `${pickedRoute} sounds`);
+    assert.ok(!(other in on.results) && !(other in off.results), `${other} hears nothing`);
+  };
+  only('poptart_mk_pad', 'poptart_mk_drone');
+  only('poptart_mk_drone', 'poptart_mk_pad');
+  only('poptart_mk_pad', 'poptart_mk_drone');
+});

@@ -22,7 +22,7 @@ export { ACID_KNOBS, ACID_DEFAULT_STEPS, acidLoop, setAcidLoop, acidKnob, throwA
 // seq()'s row, its euclid, its density and its tap button, which the editor runs with the same code.
 // Its head reads the scale in force, and names notes, with notes.mjs's own reading of them.
 export { parseScaleName, noteToMidi, midiNoteName } from './notes.mjs';
-export { SEQ_DEFAULT_STEPS, SEQ_ROOT, seqReach, seqTimeline, seqPlayStep, parseSeqRow, seqToken, seqRestRow, seqNotes, setSeqStep, seqHeightFor, seqLoopSteps, seqBakePulses, randomSeqHeights, seqLoopHits, seqDensityRow, seqStepAt, seqTapPress, seqTapRelease, seqHeightOfNote, seqNoteOfHeight } from './seq.mjs';
+export { SEQ_DEFAULT_STEPS, SEQ_ROOT, seqReach, seqTimeline, seqPlayStep, parseSeqRow, seqToken, seqRestRow, seqNotes, setSeqStep, seqHeightFor, seqLoopSteps, seqDrawn, seqBakePulses, randomSeqHeights, seqLoopHits, seqDensityRow, seqStepAt, seqTapPress, seqTapRelease, seqHeightOfNote, seqNoteOfHeight } from './seq.mjs';
 import { KIT_SOUNDS } from './kit.mjs';
 
 export const INPUT_WIDGETS = Object.freeze(['slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'sliders', 'matrix', 'kit', 'shiftreg', 'acid', 'seq', 'switcher']);
@@ -907,6 +907,22 @@ export function optionsIndex(kind, args) {
   if (kind === 'matrix' || kind === 'kit') return isObj(args[1]) ? 1 : -1;
   for (let i = args.length - 1; i >= 0; i--) if (isObj(args[i])) return i;
   return -1;
+}
+
+/**
+ * A call's parsed arguments (callArgs's answer) and the text they were read from: `{ parsed, text }`.
+ * Read from a folded call's own text (`foldText`, null when the call is not folded) when that holds
+ * the whole call - true of one folded whole - else from `reachText()`, the text read on to where the
+ * call can close: `seq({ pulses: 7 })` folds just its `seq(`, and its options object stays written
+ * beside the control. `parsed` is null while the call has not closed.
+ */
+export function callParsedFolded(foldText, reachText, open) {
+  if (foldText != null) {
+    const parsed = callArgs(foldText, open);
+    if (parsed) return { parsed, text: foldText };
+  }
+  const text = reachText();
+  return { parsed: callArgs(text, open), text };
 }
 
 /** The arguments that are not the options object, in order: the ones a position names. */

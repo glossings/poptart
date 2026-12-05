@@ -317,3 +317,27 @@ test('dropping the midikeys() from a track unlists it and tears its route down',
   sch.stop();
   reset();
 });
+
+test('two midikeys tracks on one controller: each is picked in turn, and the engine is told that one\'s id and its own layout', () => {
+  reset();
+  const { engine } = mockEngine();
+  const padSch = new Scheduler(engine, { trackId: 'tid-pad', label: 'pad', cps: 1 });
+  const drone = new Scheduler(engine, { trackId: 'tid-drone', label: 'drone', cps: 1 });
+  padSch.setPattern(midikeys(PRO)().synth('Drone'));
+  drone.setPattern(midikeys(PRO)().synth('Drone').scale('f minor'));
+  assert.deepEqual(focusTracks(PRO).map((t) => t.label), ['pad', 'drone']);
+  const picked = (label) => {
+    setFocus({ deck: 'a', at: -1, kind: 'keys', label });
+    return padKeysFor(profileOf(PRO));
+  };
+  const first = picked('pad');
+  const second = picked('drone');
+  const again = picked('pad');
+  assert.deepEqual([first.track, second.track, again.track], ['tid-pad', 'tid-drone', 'tid-pad']);
+  assert.equal(first.table[pad(BOTTOM, 0)], 60, 'pad: the song\'s C major');
+  assert.equal(second.table[pad(BOTTOM, 0)], 65, 'drone: its own F minor');
+  assert.deepEqual(again.table, first.table, 'back on the first, exactly as it was');
+  padSch.stop();
+  drone.stop();
+  reset();
+});

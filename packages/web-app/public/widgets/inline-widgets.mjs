@@ -250,15 +250,17 @@ export function createInlineWidgets({
     const m = pos ? callNameAt(w, pos) : null;
     if (!m) return null;
     const base = cm.indexFromPos(pos);
-    // A call folded whole is exactly its fold's range; anything else is read far enough to close.
-    let end = found.to && cm.indexFromPos(found.from) === base ? found.to : null;
-    if (!end) {
+    // A call folded whole is exactly its fold's range; anything else - a call folded only as far as its
+    // `seq(`, its options object left written beside it - is read far enough to close.
+    const reach = () => {
       const last = Math.min(cm.lineCount() - 1, pos.line + 60);
-      end = { line: last, ch: (cm.getLine(last) ?? '').length };
-    }
-    const text = cm.getRange(pos, end);
+      return { line: last, ch: (cm.getLine(last) ?? '').length };
+    };
     const open = m[0].length - 1;
-    const parsed = calls.callArgs(text, open) ?? { close: -1, args: [] };
+    const foldEnd = found.to && cm.indexFromPos(found.from) === base ? found.to : null;
+    const read = calls.callParsedFolded(foldEnd ? cm.getRange(pos, foldEnd) : null, () => cm.getRange(pos, reach()), open);
+    const text = read.text;
+    const parsed = read.parsed ?? { close: -1, args: [] };
     const oi = calls.optionsIndex(w.kind, parsed.args);
     return {
       base,
@@ -2384,12 +2386,16 @@ export function createInlineWidgets({
         const st = stepsOf(text)[i];
         if (st?.kind === 'on') kept[i] = st.value;
       };
+      // The row as drawn: what plays under `{ pulses }` and `{ rotate }` (see seq.mjs's seqDrawn).
+      // A cell is a drawn step; an edit of it rewrites the step of the text it comes from.
+      const drawnNow = () => calls.seqDrawn(state().text, liveNow());
       const change = (i, what) => {
         const s = state();
-        const st = stepsOf(s.text)[i];
+        const ti = drawnNow().map[i];
+        const st = stepsOf(s.text)[ti];
         if (!st) return;
-        if (what === '.') keep(s.text, i);
-        write(calls.setSeqStep(s.text, i, what));
+        if (what === '.') keep(s.text, ti);
+        write(calls.setSeqStep(s.text, ti, what));
       };
       const lr = loopRuler(ruler, () => state().text, write);
       // An edit from a grid controller's pads (see pattern-core's grid-focus.mjs): one step turned off
@@ -2614,13 +2620,15 @@ export function createInlineWidgets({
       const valueAt = (e) => Math.min(1, Math.max(0, 1 - (e.clientY - drag.rect.top) / Math.max(1, drag.rect.height)));
       const toggle = (i) => {
         const steps = stepsOf(state().text);
-        if (steps[i]?.kind === 'on') change(i, '.');
-        else change(i, { value: calls.seqHeightFor(steps, i, kept), length: 1, repeat: false });
+        const ti = drawnNow().map[i];
+        if (steps[ti]?.kind === 'on') change(i, '.');
+        else change(i, { value: calls.seqHeightFor(steps, ti, kept), length: 1, repeat: false });
       };
       onDrag(notes, {
         down: (e) => {
           const i = cellIndex(e.target, notes);
-          if (!stepsOf(state().text)[i]) return false;
+          own(); // a hand on a cell while `{ pulses }` is written: the euclid goes into the row first
+          if (!drawnNow().steps[i]) return false;
           drag = { i, y: e.clientY, rect: noteEls[i].getBoundingClientRect(), moved: false };
           return true;
         },
@@ -2642,7 +2650,8 @@ export function createInlineWidgets({
       onDrag(lengths, {
         down: (e) => {
           const i = cellIndex(e.target, lengths);
-          const st = stepsOf(state().text)[i];
+          own();
+          const st = drawnNow().steps[i];
           if (st?.kind !== 'on') return false;
           stretch = { i, y: e.clientY, length: st.length };
           lengths.classList.add('dragging');
@@ -2652,7 +2661,7 @@ export function createInlineWidgets({
           if (!stretch) return;
           const n = stepsOf(state().text).length;
           const length = Math.max(1, Math.min(n, stretch.length + Math.round((stretch.y - e.clientY) / LENGTH_PX)));
-          const st = stepsOf(state().text)[stretch.i];
+          const st = drawnNow().steps[stretch.i];
           if (st?.kind === 'on' && st.length !== length) change(stretch.i, { length });
         },
         up: () => {
@@ -2662,7 +2671,7 @@ export function createInlineWidgets({
       });
       lengths.addEventListener('dblclick', (e) => {
         const i = cellIndex(e.target, lengths);
-        const st = stepsOf(state().text)[i];
+        const st = drawnNow().steps[i];
         if (learning || st?.kind !== 'on') return;
         const n = stepsOf(state().text).length;
         openTypeField(lengthEls[i], {
@@ -2676,6 +2685,7 @@ export function createInlineWidgets({
           },
           commit: (v) => {
             if (w.gone) return;
+            own();
             change(i, { length: v });
           },
           onClose: (away) => { if (!away) cm.focus?.(); },
@@ -2687,7 +2697,8 @@ export function createInlineWidgets({
       onDrag(repeats, {
         down: (e) => {
           const i = cellIndex(e.target, repeats);
-          const st = stepsOf(state().text)[i];
+          own();
+          const st = drawnNow().steps[i];
           if (st?.kind !== 'on' || st.length < 2) return false;
           paint = !st.repeat;
           change(i, { repeat: paint });
@@ -2696,7 +2707,7 @@ export function createInlineWidgets({
         move: (e) => {
           if (paint === null) return;
           const i = cellIndex(doc.elementFromPoint?.(e.clientX, e.clientY), repeats);
-          const st = stepsOf(state().text)[i];
+          const st = drawnNow().steps[i];
           if (st?.kind === 'on' && st.length > 1 && st.repeat !== paint) change(i, { repeat: paint });
         },
         up: () => { paint = null; },
@@ -2724,10 +2735,10 @@ export function createInlineWidgets({
       addGrip(w, root, { box: true, current: () => boxOf(w), preview: sizeTo });
       w.render = () => {
         const s = state();
-        // With `{ pulses }` written the cells show the euclid it plays, the rhythm an edit by hand
-        // starts from (see own); not turned by `{ rotate }`, which the playhead shows.
+        // The cells show what plays: with `{ pulses }` written the euclid, its hits on steps that are
+        // off drawn as hits, and `{ rotate }` turning it (see seqDrawn).
         const live = liveNow();
-        const steps = stepsOf(live.pulses === null ? s.text : calls.seqBakePulses(s.text, live.pulses));
+        const steps = calls.seqDrawn(s.text, live).steps;
         sizeTo(boxOf(w));
         if (steps.length !== noteEls.length) {
           for (const r of [notes, lengths, repeats]) r.textContent = '';
@@ -2790,10 +2801,19 @@ export function createInlineWidgets({
         lr.play(pos, running && keyOf(w) != null, (p) => calls.seqPlayStep(state().text, p, monoOf(), liveNow()));
         askDriven();
         tap.classList.toggle('idle', !running);
+        const s = state();
+        const drawn = calls.seqDrawn(s.text, liveNow());
+        // A row not written out (`seq()`, `seq(16)`) has no text for the sounding notes to point at: the
+        // step the playhead is on lights when it holds a hit.
+        if (s.abs < 0) {
+          const k = running && keyOf(w) != null ? calls.seqPlayStep(s.text, pos, monoOf(), liveNow()) : null;
+          return lightCells(w, noteEls, k != null && drawn.steps[k]?.kind === 'on' ? [k] : []);
+        }
         const spans = running ? litWithin(w) : [];
         if (!spans.length) return lightCells(w, noteEls, []);
-        const s = state();
-        lightCells(w, noteEls, M.litCells(spans, s.abs, stepsOf(s.text)));
+        // The notes point at the steps of the text; the cells are drawn where they sound.
+        const lit = M.litCells(spans, s.abs, stepsOf(s.text)).map((t) => drawn.map.indexOf(t)).filter((i) => i >= 0);
+        lightCells(w, noteEls, lit);
       };
       w.lit = '';
       return root;

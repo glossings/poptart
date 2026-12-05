@@ -224,6 +224,19 @@ pad: note("&lt;c3 eb3 g3 bb2&gt;").synth("Wavetable")
           captures what was just played on its track as well. In DJ mode each deck's takes land in its
           own code, and capture can be learned onto a controller pad.
         </p>
+        <p>
+          Capture also takes notes played on a <code>midikeys()</code> track, on either deck, with no
+          piano roll open. What was played since the last capture goes into a roll on that track, as the
+          roll's own capture does: the latest phrase, one pass of the loop for a roll that has notes, the
+          roll's quantize. A track with a roll writes into it; one without gets
+          <code>.pianoroll(…)</code> after its <code>midikeys()</code> call and the <code>.add()</code> and
+          <code>.scale()</code> chained on it, and the keys keep playing on top of it. Notes are written as
+          they were heard, and replay at the same pitch: an <code>.add(7)</code> after a roll you already
+          had is taken off the notes as they are written. A press captures every track with new notes, and a take and notes in
+          different tracks both land. In one track the later of the two wins: notes played after the
+          control moved are captured and its take is not, and the other way round. Each deck's edits are
+          one undo step, and a second press writes nothing twice.
+        </p>
 
         <h2 id="cells">Steps, bars and grids</h2>
         <table>

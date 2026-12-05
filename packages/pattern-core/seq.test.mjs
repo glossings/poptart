@@ -409,3 +409,63 @@ test('a head slider\'s moves are kept for capture: the take comes back as that o
   const { sigs } = evalLines('seq(". . . . . . . .", { pulses: knob(5, 0, 16, 1), mono: false })', 0);
   assert.equal(sigs[0].stepsForCycle(0).filter((e) => e.value != null).length, 5);
 });
+
+test('seqDrawn: what plays under pulses and rotate, as drawn - an all-off row, borrowed heights, lengths, turned', () => {
+  const { seqDrawn, seqLiveOptions } = core;
+  const hits = (d) => d.steps.map((s, i) => (s.kind === 'on' ? i : null)).filter((i) => i !== null);
+  // An all-off row: every euclid hit is on a step that is off, so each is drawn as a hit at 0.
+  const none = seqDrawn(seqRestRow(8), { pulses: 3 });
+  assert.deepEqual(hits(none), [0, 3, 6]);
+  assert.deepEqual(none.steps.filter((s) => s.kind === 'on').map(seqToken), ['0', '0', '0']);
+  assert.deepEqual(none.euclid.map(Number), [1, 0, 0, 1, 0, 0, 1, 0]);
+  // With a hit written: its own where the euclid lands on it; a step that is off takes the one before it, length too.
+  const some = seqDrawn('0.5:2 . . 0.8 . . . .', { pulses: 3 });
+  assert.deepEqual(some.steps.filter((s) => s.kind === 'on').map(seqToken), ['0.5:2', '0.8', '0.8']);
+  assert.deepEqual(some.euclid.map(Number), [0, 0, 0, 0, 0, 0, 1, 0]);
+  // No pulses: the row as written, nothing made by a euclid.
+  assert.deepEqual(hits(seqDrawn('0.5 . 0.2 .', {})), [0, 2]);
+  assert.equal(seqDrawn('0.5 . 0.2 .', {}).euclid.some(Boolean), false);
+  // Turned: a hit is drawn where it sounds; map says which step of the text it came from.
+  const turned = seqDrawn(seqRestRow(8), { pulses: 3, rotate: 2 });
+  assert.deepEqual(hits(turned), [0, 2, 5], 'the hits at 0, 3, 6, each two later, the last round to the start');
+  assert.equal(turned.map[2], 0);
+  assert.equal(turned.map[0], 6);
+  // Only the loop: steps outside it stay as written.
+  const loop = seqDrawn('0.9 | . . . . | 0.1', { pulses: 2 });
+  assert.deepEqual(hits(loop), [0, 1, 3, 5]);
+  assert.deepEqual(loop.steps.filter((s) => s.kind === 'on').map(seqToken), ['0.9', '0', '0', '0.1']);
+  // What it draws is what plays: the same steps as the line's notes, on the grid.
+  const sig = seq(seqRestRow(8), { pulses: 3, rotate: 1, mono: false });
+  assert.deepEqual(played(sig, 8).map(([, a]) => a), hits(seqDrawn(seqRestRow(8), { pulses: 3, rotate: 1 })));
+  // A pattern of pulses is read per cycle (see seqLiveOptions), and the drawing follows it.
+  evalLines('seq({ pulses: "<3 5>", rotate: 1 })', 0);
+  assert.deepEqual(seqLiveOptions('a', 0, 0), { pulses: 3, rotate: 1 });
+  assert.deepEqual(seqLiveOptions('a', 0, 1), { pulses: 5, rotate: 1 });
+  assert.deepEqual([0, 1, 2].map((c) => hits(seqDrawn(seqRestRow(16), seqLiveOptions('a', 0, c))).length), [3, 5, 3]);
+  assert.deepEqual(seqLiveOptions('a', 999, 0), { pulses: null, rotate: 0 }, 'a call this deck has not run');
+});
+
+test('seq({ pulses, root }) with no row: root moves the note of every euclid hit', () => {
+  const notesOf = (code) => seq(...code).stepsForCycle(0).map((s) => s.value);
+  assert.deepEqual(notesOf([{ pulses: 3, mono: false, root: 60 }]), [60, 60, 60]);
+  assert.deepEqual(notesOf([{ pulses: 3, mono: false, root: 63 }]), [63, 63, 63]);
+  assert.deepEqual(notesOf([seqRestRow(8), { pulses: 3, mono: false, root: 67 }]), [67, 67, 67]);
+});
+
+test('a call folded only as far as its `seq(` still reads its options: they are what the head sliders write into', () => {
+  const { callParsedFolded, findWidgetCalls, callArgs, foldRange, optionWrite } = core;
+  const code = 'seq({ pulses: 7 })';
+  const c = findWidgetCalls(code)[0];
+  const fold = foldRange('seq', c, callArgs(code, c.open));
+  assert.equal(fold.whole, false);
+  const foldText = code.slice(fold.from, fold.to); // "seq(" - the control's range
+  const { parsed } = callParsedFolded(foldText, () => code, c.open);
+  assert.ok(parsed, 'the call is read to its close, not to the end of the fold');
+  assert.deepEqual(parsed.args.map((a) => a.text), ['{ pulses: 7 }']);
+  // so a root written from the slider lands in the call
+  const e = optionWrite('seq', parsed, 'root', 62);
+  assert.equal(code.slice(0, e.from) + e.text + code.slice(e.to), 'seq({ pulses: 7, root: 62 })');
+  // folded whole: its own text is the call
+  const whole = callParsedFolded('seq()', () => assert.fail('not read on'), 3);
+  assert.equal(whole.text, 'seq()');
+});

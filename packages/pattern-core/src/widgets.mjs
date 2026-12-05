@@ -614,6 +614,18 @@ function rowOption(kind, key, raw, out, at = null) {
   if (control !== null) out[`${key}From`] = control;
 }
 
+const seqLives = new Map(); // seq() key -> (cycle) => { pulses, rotate } as the call says them then
+
+/**
+ * The `{ pulses, rotate }` the seq() at `at` on `deck` plays in cycle `cycle`: a number as written, or
+ * what a pattern or signal reads as the cycle begins (see seq.mjs's seqLoopSteps); pulses null when
+ * the call does not write it. What a controller's pads need to show the steps that play.
+ */
+export function seqLiveOptions(deck, at, cycle = 0) {
+  const read = seqLives.get(keyOf(deck === 'b' ? 'b' : 'a', Number(at)));
+  return read ? read(Math.floor(Number(cycle) || 0)) : { pulses: null, rotate: 0 };
+}
+
 /**
  * What a row option written as a signal or a pattern (see rowOption) is at cycle `pos`: the
  * `mutate` of the row whose call is at `at` on `deck` as its pass begins, kept in its range. Null
@@ -1409,6 +1421,7 @@ function seqWidget(where, [cells], plainOpts = {}) {
     return Number.isFinite(v) ? Math.round(v) : null;
   };
   const varies = !!(driven.pulses || driven.rotate);
+  if (where) seqLives.set(keyOf(currentDeck, where.at), (c) => ({ pulses: liveAt('pulses', c), rotate: liveAt('rotate', c) ?? 0 }));
   const shapes = new Map(); // `${text}|${base}|${pulses}|${rotate}` -> the line's shape then
   const current = (c = 0) => {
     const t = read();

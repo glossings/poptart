@@ -737,3 +737,36 @@ test('acid(): the step heard is reported for its playhead as its track plays it'
   assert.ok(!got.includes(0) && !got.includes(4), 'outside the loop: never');
   reset();
 });
+
+test('seq({ pulses }) with no row: the step pads light the steps that play, turned by rotate, and a press edits the step drawn there', () => {
+  reset();
+  const at = evalLines('seq({ pulses: 4, rotate: 1 })').inputs[0].at;
+  setFocus({ deck: 'a', at, kind: 'seq', color: '#ff0000', label: 'lead' });
+  const view = focusView(MINI_PROFILE);
+  // the euclid of 4 over 16 is 0 4 8 12; turned one step later
+  assert.deepEqual(view.steps.map((s, i) => (s.kind === 'on' ? i : null)).filter((i) => i !== null), [1, 5, 9, 13]);
+  const red = hexToRgb127('#ff0000');
+  const want = desiredLights({ focusDevices: [MINI] });
+  const lit = (r, c) => want.get(`${MINI}|1|${pad(r, c)}`);
+  assert.deepEqual(lit(0, 1), { vel: ON_COLOR, rgb: red });
+  assert.deepEqual(lit(0, 5), { vel: ON_COLOR, rgb: red });
+  assert.deepEqual(lit(1, 1), { vel: ON_COLOR, rgb: red }, 'step 9, on the second row');
+  assert.equal(lit(0, 0).vel, 0, 'the step the euclid turned away from is dark');
+  // the playhead is told as a step of the row's text: step 0 of it sounds on the drawn step 1
+  const playing = desiredLights({ focusDevices: [MINI], playhead: (key) => (key === `a:${at}` ? 0 : null) });
+  assert.deepEqual(playing.get(`${MINI}|1|${pad(0, 1)}`), { vel: PLAYHEAD_COLOR, rgb: [127, 127, 127] });
+  reset();
+});
+
+test('seq({ pulses: "<3 5>" }): the pads follow the pattern per cycle', () => {
+  reset();
+  const at = evalLines('seq({ pulses: "<3 5>" })').inputs[0].at;
+  setFocus({ deck: 'a', at, kind: 'seq', color: '#ff0000', label: 'lead' });
+  const count = (cycle) => {
+    const want = desiredLights({ focusDevices: [MINI], pos: () => cycle });
+    return [0, 1].flatMap((r) => [0, 1, 2, 3, 4, 5, 6, 7].map((c) => want.get(`${MINI}|1|${pad(r, c)}`))).filter((l) => l.vel === ON_COLOR).length;
+  };
+  assert.deepEqual([0, 1, 2].map(count), [3, 5, 3]);
+  desiredLights({ focusDevices: [], pos: () => null });
+  reset();
+});

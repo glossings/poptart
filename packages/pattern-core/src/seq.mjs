@@ -188,6 +188,31 @@ export function seqLoopSteps(loop, { pulses = null, rotate = 0 } = {}) {
 }
 
 /**
+ * The row as it is drawn while it plays under `live` (`{ pulses, rotate }`, see seqLoopSteps): `{
+ * steps, map, euclid }`. `steps` are the row's steps with the loop's replaced by what plays - each
+ * euclid hit on a step that is off drawn as a hit, at the height, length and repeat it plays - and
+ * turned by `rotate`, so a cell is drawn where its note sounds; the steps outside the loop stay as
+ * written. `map[i]` is the step of the row's text that drawn step `i` comes from (what an edit of
+ * it rewrites), and `euclid[i]` whether the euclid made it a hit where the text has none.
+ */
+export function seqDrawn(text, live = {}) {
+  const row = parseSeqRow(text);
+  const { from, to } = acidLoop(text);
+  const loop = seqLoopSteps(row.slice(from, to), live);
+  const steps = row.map((s) => ({ ...s }));
+  const map = row.map((_, i) => i);
+  const euclid = row.map(() => false);
+  loop.forEach((b, j) => {
+    const own = row[from + b.at];
+    steps[from + j] = { ...b, from: row[from + j].from, to: row[from + j].to };
+    delete steps[from + j].at;
+    map[from + j] = from + b.at;
+    euclid[from + j] = b.kind === 'on' && own.kind !== 'on';
+  });
+  return { steps, map, euclid };
+}
+
+/**
  * The row with `pulses`' euclid written into its loop (see seqLoopSteps), as its own rhythm: what
  * an edit by hand starts from while the call says `{ pulses }` - the last thing touched owns the
  * rhythm. Only the steps the euclid changes are rewritten; `rotate` is the call's still, so the

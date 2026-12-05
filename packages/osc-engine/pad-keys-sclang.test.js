@@ -49,7 +49,7 @@ var src = (device: "Launchpad Pro MK3", name: "LPProMK3 MIDI", uid: 77);
 var midiSourceFor = { |pattern| if ((src.device.asString ++ " " ++ src.name.asString).toLower.contains(pattern.asString.toLower)) { src } };
 var awaitTrack = { |key| tracks[key] };
 var heldBy = { |track, d| track[\held] = track[\held] + d };
-var nodeAddr = (sendMsg: { |self ...msg| });
+var nodeAddr = (sendMsg: { |self ...msg| if (msg[0].asString == "/poptart/midiNoteIn") { ("NOTEIN<" ++ msg[1] ++ ">" ++ msg[2]).postln } });
 var mk = { |name| (
     held: 0, midiRoute: nil, envs: IdentityDictionary.new, lfos: IdentityDictionary.new,
     controllers: [(midi: (
@@ -112,6 +112,12 @@ fork {
     phase.(5); // handed back: as ever
     gate.(0, "", "");
     send.(\on, 40, 100); send.(\off, 40, 0); send.(\cc, 1, 20);
+    phase.(6); // the other track picked: it sounds, and the first is deaf
+    gate.(1, \drone, "${table({ 11: 60 })}");
+    send.(\on, 11, 70); send.(\off, 11, 0);
+    phase.(7); // and back
+    gate.(1, \pad, "${table({ 11: 60 })}");
+    send.(\on, 11, 70); send.(\off, 11, 0);
     "DONE".postln;
     0.exit;
 };
@@ -146,6 +152,11 @@ test('padKeys maps a driven controller\'s pads onto the picked midikeys route al
   assert.match(out, /^COMPILES<true>$/m, `the handlers did not compile:\n${out}`);
   assert.match(out, /^DONE$/m, `the harness did not run to its end:\n${out}`);
   assert.doesNotMatch(out, /ERROR/, `sclang reported an error:\n${out}`);
+  // The note the engine logs for a key (what a roll is captured from) is the note as it sounded: after the
+  // route's transpose and scale - key 40 on pad (+2, C major) is logged as 41, on drone as 40.
+  assert.match(out, /^NOTEIN<pad>41$/m, `a key is logged as heard:\n${out}`);
+  assert.doesNotMatch(out, /^NOTEIN<pad>40$/m, `not as it was struck:\n${out}`);
+  assert.match(out, /^NOTEIN<drone>40$/m);
   const p = phases(out);
   const sorted = (a) => [...a].sort();
   // 1. not driven: both routes play the key as it came, the pad's through its transpose and scale
@@ -158,4 +169,7 @@ test('padKeys maps a driven controller\'s pads onto the picked midikeys route al
   assert.deepEqual(p[4], [], `driven, nothing picked:\n${out}`);
   // 5. handed back: as in 1
   assert.deepEqual(sorted(p[5]), sorted(p[1]), `handed back:\n${out}`);
+  // 6, 7. each track sounds only while it is the one picked (60 plain on drone; 62 through pad's transpose)
+  assert.deepEqual(p[6], ['ON<drone>0,60,70', 'OFF<drone>0,60'], `drone picked:\n${out}`);
+  assert.deepEqual(p[7], ['ON<pad>0,62,70', 'OFF<pad>0,62'], `pad picked again:\n${out}`);
 });

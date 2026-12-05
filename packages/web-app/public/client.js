@@ -40,6 +40,7 @@ let rollopsMod = null; // rollops.mjs - the roll menu's note transforms (strum, 
 let mixctlMod = null; // mixctl.mjs - the mixer's gain/pan trim reads and code edits
 let groupsMod = null; // groups.mjs - the track tree: who is in which group, and in what order
 let recordMod = null; // record.mjs - a live take into a roll (the ● rec and capture paths)
+let keysCaptureMod = null; // keys-capture.mjs - the header capture's reads of midikeys() tracks
 let slicesMod = null; // slices.mjs - reading, tidying and writing a _slices() set's positions
 let sliceGridMod = null; // osc-engine's slice-grid-core.mjs - where .slices(8)/.slices("1/4") cut a file
 let samplerctlMod = null; // samplerctl.mjs - the envelope panel's sampler-control reads and code edits
@@ -70,8 +71,10 @@ const coreReady = Promise.all([
   import('/pattern-core/units.mjs'),
   import('/osc-engine/slice-grid-core.mjs'),
   import('/pattern-core/character.mjs'),
+  import('/pattern-core/keys-capture.mjs'),
 ])
-  .then(([m, l, s, pr, nt, mx, rc, ar, hm, ro, sl, gr, sc, gv, lr, ec, un, sg, ch]) => {
+  .then(([m, l, s, pr, nt, mx, rc, ar, hm, ro, sl, gr, sc, gv, lr, ec, un, sg, ch, kc]) => {
+    keysCaptureMod = kc;
     envctlMod = ec;
     characterMod = ch;
     unitsMod = un;
@@ -3212,12 +3215,19 @@ function showWrittenTake(ed, ids) {
 }
 
 /**
- * The header's capture: .record() after the fact, of the one thing you were just tweaking. The
- * drawn control, `cc(12)`, `osc("/x")` or `macro1` moved last gets the take of its latest phrase -
- * `knob(0.5).record({ cycles: 2, take: "lead-take" })`, the shape written in as a definition -
- * and its deck is evaluated so the take plays from the next poll. When what was played into the
- * piano roll on screen is newer than any move, the roll captures it instead, as its own capture
- * button does. Everything else stays as it was.
+ * The header's capture: .record() after the fact, of what you were just doing.
+ *
+ * A control moved last - the drawn control, `cc(12)`, `osc("/x")` or `macro1` - gets the take of its
+ * latest phrase: `knob(0.5).record({ cycles: 2, take: "lead-take" })`, the shape written in as a
+ * definition. Notes played on a `midikeys()` track since the last capture go into a piano roll on that
+ * track: the roll it has (inline or named, whether or not its panel is open), or - with none -
+ * `.pianoroll(...)` written right after the midikeys call. The window and the quantize are the roll's
+ * own capture button's (see prCapture). Each deck is evaluated, so what was written plays from the next
+ * poll, and its edits are one undo step.
+ *
+ * Both kinds can be written by one press, in different tracks. In one track the later of the two wins:
+ * notes played after the control moved are captured and its take is not, a control moved after the
+ * notes is captured and they are not. Everything else stays as it was.
  */
 async function captureAll() {
   let takes = [];
@@ -3226,21 +3236,39 @@ async function captureAll() {
   } catch (e) {
     logLine(`capture: ${e.message ?? e}`, true);
   }
-  // How long ago the thing moved last was moved, in seconds: notes played into the roll since then win.
+  // How long ago the thing moved last was moved, in seconds: notes played since then win in its track.
   const movedAgo = takes?.length ? (takes[0].ago ?? 0) : Infinity;
-  const notes = prState ? await prCapture({ quiet: true, newerThan: movedAgo }) : 0;
-  if (notes) takes = [];
+  const takeTrack = new Map((takes ?? []).map((t) => [t, takeTrackId(t)]));
+  // The roll on screen takes what its track played, as its own capture button does.
+  const openTrack = prState ? prPlayingTrack() : null;
+  const inOpenTrack = openTrack != null && [...takeTrack.values()].includes(openTrack);
+  const openNotes = prState ? await prCapture({ quiet: true, newerThan: inOpenTrack ? movedAgo : Infinity }) : 0;
+  if (openNotes) takes = (takes ?? []).filter((t) => takeTrack.get(t) !== openTrack);
+  // Every other midikeys() track, on both decks, with notes played since its last capture.
+  const keys = await gatherKeysCaptures(openTrack);
+  const { notes: keysTracks, dropTakes } = keysCaptureMod
+    ? keysCaptureMod.resolveCaptures({ movedAgo, moved: (takes ?? []).map((t) => takeTrack.get(t)), played: keys.map((k) => [k.id, k.ago]) })
+    : { notes: [], dropTakes: new Set() };
+  takes = (takes ?? []).filter((t) => !dropTakes.has(takeTrack.get(t)));
   const written = [];
+  const noted = [];
   const lengths = new Set();
   let byHand = false; // a device control moved by hand was written: the slot goes back to its pattern
   for (const deck of ['a', 'b']) {
     const ed = deckEditor(deck);
     const iw = ed ? inlineWidgetsFor(ed) : null;
     // A button's take is a row of cells rather than shapes.
-    const mine = (takes ?? []).filter((t) => t.deck === deck && (Array.isArray(t.shapes) || typeof t.row === 'string'));
-    if (!iw || !mine.length) continue;
+    const mine = iw ? takes.filter((t) => t.deck === deck && (Array.isArray(t.shapes) || typeof t.row === 'string')) : [];
+    const played = ed ? keys.filter((k) => k.deck === deck && keysTracks.includes(k.id)) : [];
+    if (!played.length && !mine.length) continue;
     const ids = [];
+    const noteLines = [];
+    // One operation, so the notes and the takes written to this deck are one undo step.
     ed.operation(() => {
+      for (const k of played) {
+        const n = writeKeysNotes(ed, k);
+        if (n) noteLines.push(`${n} note${n === 1 ? '' : 's'} into ${k.label}`);
+      }
       for (const t of mine) {
         if (t.source === 'param') {
           // A device control moved in its window: `.param("Name", knob(...).record(...))` - or, for
@@ -3267,17 +3295,125 @@ async function captureAll() {
         lengths.add(t.cycles);
       }
     });
-    if (!ids.length) continue;
+    if (!ids.length && !noteLines.length) continue;
     refoldAll(ed);
-    showWrittenTake(ed, ids);
+    if (ids.length) showWrittenTake(ed, ids);
     written.push(...ids);
+    noted.push(...noteLines);
     // "I'm back in the code": a slot held by the hand that moved it goes back to its pattern, so
     // the take it just wrote is what plays.
     if (byHand) await api('POST', '/api/releaseEditors', {}).catch(() => {});
     evalEditor(ed);
   }
+  if (noted.length) logLine(`captured ${noted.join(', ')}`, 'ok');
   if (written.length) logLine(`capture: ${written.join(', ')} (${[...lengths].map((c) => `${c} cycle${c === 1 ? '' : 's'}`).join(', ')})`, 'ok');
-  if (!written.length && !notes) logLine('capture: nothing has moved or been played lately', true);
+  if (!written.length && !noted.length && !openNotes) logLine('capture: nothing has moved or been played lately', true);
+}
+
+// The server's name for the track a take belongs to, or null when it is in none (or cannot be told).
+function takeTrackId(t) {
+  if (t.trackId) return String(t.trackId);
+  if (t.at == null) return null;
+  const ed = deckEditor(t.deck);
+  const call = ed ? inlineWidgetsFor(ed)?.controlCallAt(t.at, !!t.source) : null;
+  return call ? trackKeyAt(ed, call.index) : null;
+}
+
+/**
+ * What a roll's notes must be moved by to replay what was heard. A live key's logged note is the one that
+ * sounded - after the route's `.add()`, transpose and scale - and a roll plays through the pitch ops chained
+ * AFTER it, so the notes stored are the heard ones with those taken back off (see keys-capture.mjs). The
+ * shift for the roll that plays on `trackId` (the server's name; `ed` its editor, by default the deck's).
+ */
+function rollShiftOf(trackId, ed = null) {
+  if (!keysCaptureMod || !labelsMod) return 0;
+  const parts = deckTrackParts(trackId);
+  const e = ed ?? parts.ed;
+  const code = e.getValue();
+  const block = blockForTrack(code, parts.label);
+  const call = block ? keysCaptureMod.rollCallsIn(code, block)[0] : null;
+  return call ? shiftAfterCall(code, call.close + 1, parts.label) : 0;
+}
+
+/** The shift for a roll (or keys call) ending at `at`, said once when an op after it cannot be taken back. */
+function shiftAfterCall(code, at, label) {
+  const { shift, exact } = keysCaptureMod.pitchShiftAfter(code, at);
+  if (!exact) logLine(`capture: "${label}" has a pitch op after its roll that cannot be taken back off - its notes are kept as heard`, true);
+  return shift;
+}
+
+// The end, in cycles, of the last note each midikeys() track's capture took, by the server's track name: a
+// second press writes only what was played since.
+const keysCaptureMark = new Map();
+
+/**
+ * What every midikeys() track in either deck's code has had played on it since its last capture, other than
+ * the track whose roll is open (that one is captured through its panel): `[{ deck, ed, id, label, events,
+ * mark, ago }]`, `ago` the seconds since its last note ended.
+ */
+async function gatherKeysCaptures(skipId = null) {
+  const out = [];
+  if (!keysCaptureMod || !labelsMod || !recordMod) return out;
+  for (const deck of ['a', 'b']) {
+    const ed = deckEditor(deck);
+    if (!ed) continue;
+    for (const tr of keysCaptureMod.midikeysTracks(ed.getValue())) {
+      const id = blockTrackId(ed, tr.block);
+      if (!id || id === skipId) continue;
+      let live;
+      try {
+        live = await api('POST', '/api/liveNotes', { trackId: id });
+      } catch {
+        continue; // the capture button of a roll says so; here a track with nothing to read is nothing to capture
+      }
+      const { events, mark } = keysCaptureMod.newNotes(live.events, keysCaptureMark.get(id));
+      if (!events.length) continue;
+      const lastEnd = Math.max(...events.map((ev) => ev.end));
+      out.push({ deck, ed, id, label: tr.label, events, mark, ago: (live.now - lastEnd) / (live.transport?.cps ?? NaN) });
+    }
+  }
+  return out;
+}
+
+/**
+ * Writes what a midikeys() track played into a roll on it - the one it has, or a new one - and returns how
+ * many notes went in. The window, the grid and the length are those of the roll's own capture button
+ * (prCapture): the trailing phrase, one pass of the loop for a roll with notes, a fitted power-of-two length
+ * for an empty one, quantized by the rec options. With no roll in the block, `.pianoroll(...)` is written
+ * after the midikeys call and the pitch ops chained on it (so none of them reaches the roll's notes), inline as the panel writes a roll; an empty `.pianoroll()` is filled in place.
+ * The notes the track had logged are taken either way, so the next press does not write them again.
+ */
+function writeKeysNotes(ed, item) {
+  if (!keysCaptureMod || !recordMod || !pianorollMod) return 0;
+  const code = ed.getValue();
+  const tr = keysCaptureMod.midikeysTracks(code).find((t) => blockTrackId(ed, t.block) === item.id);
+  if (!tr) return 0;
+  const taken = Math.max(...item.events.map((ev) => ev.end));
+  const own = tr.monitored ? `${tr.label}${groupsMod?.MONITOR_SUFFIX ?? '~M'}` : tr.label;
+  const target = rollTargetForTrack(own, ed);
+  const empty = target ? null : keysCaptureMod.rollCallsIn(code, tr.block).find((c) => !c.inner.trim());
+  const parsed = target
+    ? parsePianorollCall(target.idLiteral ? splitFirstArg(code.slice(target.open + 1, target.close))[1] : code.slice(target.open + 1, target.close))
+    : parsePianorollCall('');
+  const hasNotes = parsed.notes.length > 0;
+  const win = recordMod.captureWindow(item.events, { loopCycles: hasNotes ? parsed.len / parsed.grid : null });
+  keysCaptureMark.set(item.id, taken);
+  // The roll that plays (the block's first), and what its later pitch ops do to the notes it holds.
+  const playing = keysCaptureMod.rollCallsIn(code, tr.block)[0];
+  const shift = playing ? shiftAfterCall(code, playing.close + 1, tr.label) : 0;
+  if (!win) return 0;
+  const inWindow = item.events.filter((ev) => ev.start >= win.start && ev.start < win.end);
+  if (!inWindow.length) return 0;
+  if (!hasNotes) {
+    parsed.start = 0;
+    parsed.len = Math.max(1, Math.round(win.cycles * parsed.grid));
+  }
+  const out = recordMod.recordingToRoll(keysCaptureMod.shiftNotes(inWindow, shift), parsed, { window: [win.start, win.end], quantize: recQuantize(), countIn: false });
+  const text = serializePianorollCall({ ...parsed, grid: out.grid, len: out.len, start: out.start, idLiteral: target?.idLiteral ?? null });
+  if (target) ed.replaceRange(text, ed.posFromIndex(target.start), ed.posFromIndex(target.close + 1));
+  else if (empty) ed.replaceRange(text, ed.posFromIndex(empty.start), ed.posFromIndex(empty.close + 1));
+  else ed.replaceRange(`.${text}`, ed.posFromIndex(keysCaptureMod.rollSlot(code, tr.span[1]))); // after the pitch ops, so none reaches it
+  return out.added.length;
 }
 
 // Before writing the buffer out anywhere it has to be true - saving, exporting, sharing - settle
@@ -21736,7 +21872,7 @@ function prRecGhosts() {
     const held = events.filter((ev) => ev.held);
     if (held.length) {
       const scratch = { notes: [], grid: prState.grid, len: prState.len, start: prState.start };
-      const out = recordMod.recordingToRoll(held, scratch, opts);
+      const out = recordMod.recordingToRoll(keysCaptureMod ? keysCaptureMod.shiftNotes(held, take.shift ?? 0) : held, scratch, opts);
       const scale = prState.grid / out.grid;
       out.added.forEach((nt, i) => {
         const ev = out.sources[i];
@@ -21762,7 +21898,7 @@ const prRecKey = (ev) => `${ev.note}|${ev.index ?? ''}|${ev.start}`;
 function prRecTake(track) {
   const arm = recState?.armCycle ?? null;
   if (!prState.take || prState.take.arm !== arm || prState.take.track !== track) {
-    prState.take = { arm, track, keys: new Set(), notes: [] };
+    prState.take = { arm, track, keys: new Set(), notes: [], shift: rollShiftOf(track, prCM) };
   }
   return prState.take;
 }
@@ -21772,7 +21908,8 @@ function prRecTake(track) {
  * conversion (a re-mesh for a fine quantize), the new notes join the take and the selection.
  */
 function prRecWrite(events, opts, take, scroll = true) {
-  const out = recordMod.recordingToRoll(events, prState, opts);
+  // The roll holds the notes with its later pitch ops taken back off (see rollShiftOf); the take's keys stay the notes as logged.
+  const out = recordMod.recordingToRoll(keysCaptureMod ? keysCaptureMod.shiftNotes(events, take.shift ?? 0) : events, prState, opts);
   prState.grid = out.grid;
   prState.len = out.len;
   prState.start = out.start;
@@ -21844,7 +21981,7 @@ function applyRecording(results, take) {
       const code = ed.getValue();
       const inner = code.slice(target.open + 1, target.close);
       const parsed = parsePianorollCall(target.idLiteral ? splitFirstArg(inner)[1] : inner);
-      const out = recordMod.recordingToRoll(events, parsed, { window, quantize });
+      const out = recordMod.recordingToRoll(keysCaptureMod ? keysCaptureMod.shiftNotes(events, rollShiftOf(label, ed)) : events, parsed, { window, quantize });
       const text = serializePianorollCall({ ...parsed, grid: out.grid, len: out.len, start: out.start, idLiteral: target.idLiteral ?? null });
       ed.replaceRange(text, ed.posFromIndex(target.start), ed.posFromIndex(target.close + 1));
       refoldAll(ed);
@@ -21858,7 +21995,11 @@ function applyRecording(results, take) {
     // its name than as a screenful of note data threaded through the middle of the track.
     const grid = quantize > 0 ? quantize : recordMod.UNQUANTIZED_ROLL_GRID;
     const fresh = { notes: [], grid, len: grid * take.cycles, start: 0 };
-    const out = recordMod.recordingToRoll(events, fresh, { window, quantize });
+    // The roll takes the keys call's place, so every pitch op chained on it now plays the roll's notes.
+    const freshBlock = keysCaptureMod ? blockForTrack(ed.getValue(), own) : null;
+    const keysSpan = freshBlock ? keysCaptureMod.keysCallSpans(ed.getValue(), freshBlock)[0] : null;
+    const freshShift = keysSpan ? shiftAfterCall(ed.getValue(), keysSpan[1], own) : 0;
+    const out = recordMod.recordingToRoll(keysCaptureMod ? keysCaptureMod.shiftNotes(events, freshShift) : events, fresh, { window, quantize });
     const state = { notes: out.notes, grid: out.grid, len: out.len, start: out.start, mode: 'note', swing: 0, swinggrid: null };
     const rollId = freeRollId(own, new Set(rollDefs.allIds(null, ed.getValue()).map((r) => r.id)));
     if (replaceKbCall(own, `pianoroll(${JSON.stringify(rollId)})`, ed)) {
@@ -21949,7 +22090,7 @@ async function prCapture({ quiet = false, newerThan = null } = {}) {
     prState.start = 0;
     prState.len = Math.max(1, Math.round(win.cycles * prState.grid));
   }
-  const out = recordMod.recordingToRoll(inWindow, prState, { window: [win.start, win.end], quantize: recQuantize(), countIn: false });
+  const out = recordMod.recordingToRoll(keysCaptureMod ? keysCaptureMod.shiftNotes(inWindow, rollShiftOf(trackId, prCM)) : inWindow, prState, { window: [win.start, win.end], quantize: recQuantize(), countIn: false });
   prState.grid = out.grid;
   prState.len = out.len;
   prState.start = out.start;
@@ -21958,6 +22099,7 @@ async function prCapture({ quiet = false, newerThan = null } = {}) {
   prScrollTo(out.added);
   writePianorollCall();
   drawPianoroll();
+  keysCaptureMark.set(trackId, Math.max(...events.map((ev) => ev.end))); // the header's capture does not write these again
   const n = out.added.length;
   logLine(`capture: ${n} note${n === 1 ? '' : 's'} from cycles ${win.start}–${win.end} into ${hasNotes ? 'the roll' : `a ${win.cycles}-cycle loop`} ("${trackId}")${out.regridded ? ` - re-meshed to a ${out.grid} grid for the quantize` : ''}`, 'ok');
   return n;
@@ -21967,43 +22109,13 @@ async function prCapture({ quiet = false, newerThan = null } = {}) {
 // recorded roll. Handles the MIDI routes - `midikeys("device")(ch)` directly, or `kb(ch)`
 // through a `const kb = midikeys(...)` binding. First candidate in the block wins.
 function replaceKbCall(label, replacement, ed = cm) {
-  if (!labelsMod) return false;
+  if (!labelsMod || !keysCaptureMod) return false;
   const code = ed.getValue();
   const block = blockForTrack(code, label);
   if (!block) return false;
-
-  const spanFrom = (callStart, openParenIdx) => {
-    const close = matchParen(code, openParenIdx);
-    return close < 0 ? null : [callStart, close + 1];
-  };
-  const spans = [];
-
-  const direct = /\bmidikeys\s*\(/g;
-  let m;
-  while ((m = direct.exec(code))) {
-    if (m.index < block.start || m.index >= block.end) continue;
-    const close1 = matchParen(code, m.index + m[0].length - 1);
-    if (close1 < 0) continue;
-    let j = close1 + 1;
-    while (j < code.length && /\s/.test(code[j])) j++;
-    if (code[j] !== '(') continue; // a bare midikeys(...) definition, not a played route
-    const span = spanFrom(m.index, j);
-    if (span) spans.push(span);
-  }
-
-  const declRe = /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*midikeys\s*\(/g;
-  const names = new Set([...code.matchAll(declRe)].map((d) => d[1]));
-  for (const name of names) {
-    const call = new RegExp(`(?<![.\\w$])${name.replace(/\$/g, '\\$')}\\s*\\(`, 'g');
-    while ((m = call.exec(code))) {
-      if (m.index < block.start || m.index >= block.end) continue;
-      const span = spanFrom(m.index, m.index + m[0].length - 1);
-      if (span) spans.push(span);
-    }
-  }
+  const spans = keysCaptureMod.keysCallSpans(code, block);
   if (!spans.length) return false;
 
-  spans.sort((a, b) => a[0] - b[0]);
   const [from, to] = spans[0];
   ed.replaceRange(replacement, ed.posFromIndex(from), ed.posFromIndex(to));
   removeChainedScale(from + replacement.length, ed);

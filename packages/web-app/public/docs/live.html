@@ -56,7 +56,10 @@ riff: n("&lt;0 1 2&gt;").sc(3).pianoroll()       // draw a counter-line under a 
         </p>
         <p>
           Played something good without recording? The roll's <strong>capture</strong> grabs the last stretch
-          you played, as if rec had been on.
+          you played, as if rec had been on. The header's <strong>capture</strong> (<kbd>{mod+shift+c}</kbd>) does the
+          same for every <code>midikeys()</code> track you played, with no roll open: it writes the notes into
+          the track's roll, adding <code>.pianoroll()</code> after its <code>midikeys()</code> call (and the
+          <code>.add()</code> and <code>.scale()</code> on it) if it has none.
         </p>
         <p>
           <strong>Drop a <code>.mid</code> file</strong> on the window: each lane becomes a

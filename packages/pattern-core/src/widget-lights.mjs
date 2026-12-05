@@ -34,9 +34,9 @@ import {
 } from './grid-focus.mjs';
 import { globalScale } from './notes.mjs';
 import { parseAcidRow, acidKnob, ACID_KNOBS } from './acid.mjs';
-import { parseSeqRow, seqHeightFor, seqHeightOfNote, seqNoteOfHeight } from './seq.mjs';
+import { parseSeqRow, seqDrawn, seqHeightFor, seqHeightOfNote, seqNoteOfHeight } from './seq.mjs';
 import { gridNumber } from './widget-hardware.mjs';
-import { widgetValue, rowCellSpans, switcherPlaying } from './widgets.mjs';
+import { widgetValue, rowCellSpans, switcherPlaying, seqLiveOptions } from './widgets.mjs';
 import { pressPosition } from './triggers.mjs';
 import { parseCells } from './widget-calls.mjs';
 import { padsStruck } from './pads.mjs';
@@ -82,6 +82,10 @@ function usedNotes() {
   return used;
 }
 
+// Where a deck's clock is, as desiredLights was last given it: the cycle a pulses or rotate pattern is read at.
+let cyclePos = () => null;
+const cycleOf = (deck) => cyclePos(deck) ?? 0;
+
 /** What the focused widget shows on a controller of profile `p` now, or null with nothing in focus. */
 export function focusView(p) {
   const f = focusNow();
@@ -94,9 +98,11 @@ export function focusView(p) {
     return { f, free, rows: [], lines: [], steps, acid, view: { cells: acid.cells, canUp: acid.canUp, canDown: acid.canDown } };
   }
   if (f.kind === 'seq') {
-    const steps = parseSeqRow(String(value ?? ''));
+    // The steps as they play under the call's pulses and rotate: a euclid hit is a lit step, drawn where it sounds.
+    const drawn = seqDrawn(String(value ?? ''), seqLiveOptions(f.deck, f.at, cycleOf(f.deck)));
+    const steps = drawn.steps;
     const seq = seqPads(steps, free, { scroll: focusScroll(), page: focusStepScroll(), cols: p.grid.cols, span: focusSeqSpan(f.deck, f.at) });
-    return { f, free, rows: [], lines: [], steps, seq, view: { cells: seq.cells, canUp: seq.canUp, canDown: seq.canDown } };
+    return { f, free, rows: [], lines: [], steps, drawn, seq, view: { cells: seq.cells, canUp: seq.canUp, canDown: seq.canDown } };
   }
   if (f.kind === 'keys') {
     // every pad of the grid, not the free rows: the whole controller is the keyboard
@@ -319,9 +325,11 @@ function acidLights(name, p, f, steps, acid, playhead, put) {
 // seq()'s lights: a step in its track's color, off dim, the playhead white; in the roll, a step's note
 // lit in the color, the pads of the step playing a dim white behind it, and a step of the roll's page a
 // shade brighter in the rows above than the rest.
-function seqLights(p, f, steps, seq, playhead, put) {
+function seqLights(p, f, steps, drawn, seq, playhead, put) {
   const own = hexToRgb127(f.color) ?? WHITE;
-  const playing = playhead(`${f.deck}:${f.at}`);
+  // the playhead names a step of the text; the pads are drawn where the step sounds
+  const said = playhead(`${f.deck}:${f.at}`);
+  const playing = said == null ? null : drawn.map.indexOf(said);
   for (const cell of seq.cells) {
     const n = p.grid.note(cell.padRow, cell.col);
     const st = steps[cell.index];
@@ -354,12 +362,12 @@ function keysLights(name, p, f, keys, put) {
 
 // The lights of focus on one controller: its free pads, its track list and its arrows.
 function focusLights(name, p, playhead, put) {
-  const { f, free, rows, view, steps, acid, seq, keys } = focusView(p);
+  const { f, free, rows, view, steps, drawn, acid, seq, keys } = focusView(p);
   // every free pad dark first: what the focused widget does not reach is off
   for (const r of free) for (let c = 0; c < p.grid.cols; c++) put(p.grid.note(r, c), 0, BLACK);
   if (keys) keysLights(name, p, f, keys, put);
   else if (acid) acidLights(name, p, f, steps, acid, playhead, put);
-  else if (seq) seqLights(p, f, steps, seq, playhead, put);
+  else if (seq) seqLights(p, f, steps, drawn, seq, playhead, put);
   else if (f) {
     const own = hexToRgb127(f.color);
     const tints = own ? (rows.length > 1 ? shades(own, rows.length) : [own]) : rows.map(() => null);
@@ -404,6 +412,7 @@ function focusLights(name, p, playhead, put) {
  * each take a shade of the color. `playhead(key)` is the item of the row at `key` heard now, or null.
  */
 export function desiredLights({ playhead = () => null, nowMs = Date.now(), focusDevices = [], pos = () => null } = {}) {
+  cyclePos = pos;
   const out = new Map();
   const learnRgb = PALETTE[LEARNING_COLOR];
   // Focus, on every controller that takes it (in its programmer mode now): drawn first, so a

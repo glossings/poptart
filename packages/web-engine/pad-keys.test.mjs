@@ -66,3 +66,25 @@ test('handed back, the device plays its routes as it always did; another device 
   routes.deviceEdge(PAD, 1, 40, 1, 1, true);
   assert.deepEqual(out.map((e) => [e[1], e[3]]), [['pad', 52]]);
 });
+
+test('two midikeys routes on one device: each plays only while it is the one picked', () => {
+  const { routes, out } = rig();
+  routes.add(`dev:${PAD}`, 'pad', 0, {});
+  routes.add(`dev:${PAD}`, 'drone', 0, {});
+  for (const [picked, other] of [['pad', 'drone'], ['drone', 'pad'], ['pad', 'drone']]) {
+    routes.padKeys(PAD, picked, table({ 11: 60 }));
+    out.length = 0;
+    routes.deviceEdge(PAD, 1, 11, 1, 1, true);
+    routes.deviceEdge(PAD, 1, 11, 0, 2, false);
+    assert.deepEqual(out.map((e) => [e[0], e[1]]), [[true, picked], [false, picked]], `${other} hears nothing`);
+  }
+});
+
+test('the note logged for a key is the note as it sounded, after the route\'s transpose and scale', () => {
+  const { routes } = rig();
+  routes.add(`dev:${PAD}`, 'pad', 0, { transpose: 7, pcs: [0, 2, 3, 5, 7, 8, 10] });
+  const logged = [];
+  routes.deviceEdge(PAD, 1, 60, 1, 1, true, (track, slot, note, vel, on) => logged.push([track, note, on]));
+  routes.deviceEdge(PAD, 1, 60, 0, 2, false, (track, slot, note, vel, on) => logged.push([track, note, on]));
+  assert.deepEqual(logged, [['pad', 67, true], ['pad', 67, false]]); // 60 + 7 = 67, a note of C minor
+});
