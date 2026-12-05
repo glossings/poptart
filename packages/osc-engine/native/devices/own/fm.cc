@@ -6,9 +6,9 @@
 // throughout, which is what every FM synth since the first has actually done.
 //
 // The ramping in `Ramped` is not an optimization, it is the sound: a matrix cell, an operator's
-// level and the depth are read on every sample of every voice and arrive once a block, and taking
-// the new number at the block edge puts sidebands either side of everything sounding at the block
-// rate - a buzz riding the note for as long as a control is moving.
+// level and ratio, and the depth are read on every sample of every voice and arrive once a block,
+// and taking the new number at the block edge puts sidebands either side of everything sounding at
+// the block rate - a buzz riding the note for as long as a control is moving.
 //
 // CHARACTER is own/dsp/character.h, applied as fmsynth.mjs says: each operator an oscillator of
 // its own with its own envelope tolerance, and a fixed operator without the tracking.
@@ -39,6 +39,20 @@ inline double wave(int shape, double phase) {
     case 3: return q < 0.5 ? 1 : -1;
     default: return std::sin(2.0 * M_PI * q);
   }
+}
+
+/**
+ * A ratio as written, to six significant figures (fmsynth.mjs's exactRatio), rounded exactly as the
+ * browser rounds it. Every intermediate goes through a volatile, so -ffast-math can neither fuse
+ * the multiply and add nor turn the division into a multiply by a reciprocal - either would land a
+ * whole ratio a hair off it, and off the browser.
+ */
+inline double exactRatio(double v) {
+  volatile double s = v < 1 ? 1e6 : v < 10 ? 1e5 : 1e4;
+  volatile double scaled = v * s;
+  volatile double whole = std::floor(scaled + 0.5);
+  volatile double out = whole / s;
+  return out;
 }
 
 /** Values that reach their new setting ACROSS a block rather than at its edge. */
@@ -81,7 +95,6 @@ struct Ramped {
 
 /** The per-block snapshot of every control, by operator. */
 struct FmParams {
-  double ratio[kOps];
   double detune[kOps];
   int fixed[kOps];
   int waveShape[kOps];
@@ -92,7 +105,11 @@ struct FmParams {
   double velocity[kOps];
   Ramped<kOps * kOps> matrix;
   Ramped<kOps> level;
+  Ramped<kOps> ratio;
   Ramped<1> depth;
+  // Until the first block a ratio, a level, a matrix cell and the depth have nowhere to ramp from: they start
+  // where they are set (fmsynth.mjs).
+  bool started = false;
   double glide = 0;
   double sweep = 0, sweepTime = 0.05;  // Sweep (see own/dsp/livepitch.h)
   double out = 0.6;
@@ -105,7 +122,6 @@ struct FmParams {
 
   void init() {
     for (int o = 0; o < kOps; ++o) {
-      ratio[o] = 1;
       detune[o] = 0;
       fixed[o] = 0;
       waveShape[o] = 0;
@@ -117,7 +133,9 @@ struct FmParams {
     }
     matrix.init(0);
     level.init(0);
+    ratio.init(1);
     depth.init(0.5);
+    started = false;
     glide = 0;
     sweep = 0;
     sweepTime = 0.05;
@@ -129,8 +147,16 @@ struct FmParams {
 
   /** Called once per block, with the whole block's length, before any voice renders. */
   void beginBlock(int samples) {
+    if (!started) {
+      for (int i = 0; i < kOps; ++i) ratio.value[i] = ratio.target[i];
+      for (int i = 0; i < kOps; ++i) level.value[i] = level.target[i];
+      for (int i = 0; i < kOps * kOps; ++i) matrix.value[i] = matrix.target[i];
+      depth.value[0] = depth.target[0];
+      started = true;
+    }
     matrix.begin(samples);
     level.begin(samples);
+    ratio.begin(samples);
     depth.begin(samples);
   }
 
@@ -138,6 +164,7 @@ struct FmParams {
   void commitBlock() {
     matrix.commit();
     level.commit();
+    ratio.commit();
     depth.commit();
   }
 };
@@ -151,6 +178,9 @@ struct FmVoice {
   double mtx[kOps * kOps] = { 0 };
   double lvl[kOps] = { 0 };
   double inc[kOps] = { 0 };
+  // What a phase step is made of, for a ratio that moves: the base frequency and its tuning.
+  double incBase[kOps] = { 0 };
+  double incTune[kOps] = { 0 };
   Adsr envs[kOps];
   LivePitch live;
   double id = 0;
@@ -259,11 +289,17 @@ struct FmVoice {
       // cannot arrange it any differently: this synth's matrix is chaotic, and a last bit counts.
       if (on) {
         const double oc = p.fixed[o] ? cv.cents[o] - track : cv.cents[o];
-        inc[o] = (base * p.ratio[o] * std::pow(2.0, (p.detune[o] + oc) / 1200.0)) / sampleRate;
+        const double tune = std::pow(2.0, (p.detune[o] + oc) / 1200.0);
+        inc[o] = (base * p.ratio.value[o] * tune) / sampleRate;
+        incBase[o] = base;
+        incTune[o] = tune;
         const double es = cv.envScale[o];
         envs[o].setStages(p.attack[o] * es, p.decay[o] * es, p.sustain[o], p.release[o] * es, -4, -4, -4);
       } else {
-        inc[o] = (base * p.ratio[o] * std::pow(2.0, p.detune[o] / 1200.0)) / sampleRate;
+        const double tune = std::pow(2.0, p.detune[o] / 1200.0);
+        inc[o] = (base * p.ratio.value[o] * tune) / sampleRate;
+        incBase[o] = base;
+        incTune[o] = tune;
         envs[o].setStages(p.attack[o], p.decay[o], p.sustain[o], p.release[o], -4, -4, -4);
       }
     }
@@ -284,6 +320,11 @@ struct FmVoice {
       const int t = offset + i;
       for (int r = 0; r < p.matrix.movingCount; ++r) matrix[p.matrix.moving[r]] = p.matrix.at(p.matrix.moving[r], t);
       for (int r = 0; r < p.level.movingCount; ++r) level[p.level.moving[r]] = p.level.at(p.level.moving[r], t);
+      // A moving ratio moves the phase step, so the phase itself stays continuous.
+      for (int r = 0; r < p.ratio.movingCount; ++r) {
+        const int o = p.ratio.moving[r];
+        inc[o] = (incBase[o] * p.ratio.at(o, t) * incTune[o]) / sampleRate;
+      }
       const double depth = (dMoving ? p.depth.at(0, t) : p.depth.value[0]) * 4;
       double bent = p.bendRatioA ? static_cast<double>(p.bendRatioA[t]) : 1.0;
       // A sweep under way, per sample, on the operators that follow the note (fmsynth.mjs).
@@ -415,7 +456,7 @@ struct Device : pd_own::Device<ids::kCount, 2> {
       const int base = ids::op1_level + o * 10;
       // The ramped ones are aimed at where the block ends, as the browser's setParams does.
       f.level.aim(o, last(base + 0, frames));
-      f.ratio[o] = p[base + 1];
+      f.ratio.aim(o, exactRatio(last(base + 1, frames)));
       f.detune[o] = p[base + 2];
       f.fixed[o] = p[base + 3] >= 0.5 ? 1 : 0;
       f.waveShape[o] = jsRoundInt(p[base + 4]);

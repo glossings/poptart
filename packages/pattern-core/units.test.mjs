@@ -11,12 +11,15 @@ import { Scheduler } from './src/scheduler.mjs';
 import { parseUnitValue, registerDeviceParams, unitConversion, unitPosition, unitTree, deviceParamSpec } from './src/units.mjs';
 import { compileExpr } from '../web-engine/src/dsp/expr.mjs';
 
+/** Where a ratio sits on the FM's Ratio knob: an exp curve from 0.25x to 32x. */
+const ratioPos = (r) => Math.log(r / 0.25) / Math.log(32 / 0.25);
+
 const CATALOG = [
   {
     id: 'FM',
     name: 'FM',
     params: [
-      { id: 'op2ratio', name: 'Op 2 Ratio', min: 0.25, max: 32, curve: 'lin', unit: 'x' },
+      { id: 'op2ratio', name: 'Op 2 Ratio', min: 0.25, max: 32, curve: 'exp', unit: 'x' },
       { id: 'attack', name: 'Attack', min: 0, max: 10, curve: 'pow', curveExp: 3, unit: 's' },
       { id: 'mode', name: 'Mode', min: 0, max: 3, curve: 'lin', unit: '', options: ['a', 'b', 'c', 'd'] },
       { id: 'mix', name: 'Mix', min: 0, max: 1, curve: 'lin', unit: '' },
@@ -137,14 +140,14 @@ test('every curve\'s tree agrees with the JavaScript conversion', () => {
     }
   }
   const ratio = unitConversion(deviceParamSpec('FM', 'op 2 ratio'), 'x');
-  assert.ok(near(unitPosition(ratio, 3), (3 - 0.25) / 31.75));
+  assert.ok(near(unitPosition(ratio, 3), ratioPos(3)));
   const time = unitConversion(deviceParamSpec('Filter', 'Time'), 's');
   assert.ok(near(unitPosition(time, 0.25), (250 - 1) / 999), '0.25 s on a control in ms is 250');
 });
 
 test('a constant in units is sent as its position; a bare number is a position as before', () => {
-  assert.ok(near(sends(synth('FM').param('Op 2 Ratio', '3x'), 'Op 2 Ratio').values.at(-1), (3 - 0.25) / 31.75));
-  assert.ok(near(sends(synth('FM').param('Op 2 Ratio', mini('3x', 40)), 'Op 2 Ratio').values.at(-1), (3 - 0.25) / 31.75));
+  assert.ok(near(sends(synth('FM').param('Op 2 Ratio', '3x'), 'Op 2 Ratio').values.at(-1), ratioPos(3)));
+  assert.ok(near(sends(synth('FM').param('Op 2 Ratio', mini('3x', 40)), 'Op 2 Ratio').values.at(-1), ratioPos(3)));
   assert.ok(near(sends(synth('X').fx('Filter').param('Cutoff', '800hz'), 'Cutoff').values.at(-1), Math.log(40) / Math.log(1000)));
   assert.equal(sends(synth('FM').param('Op 2 Ratio', 0.5), 'Op 2 Ratio').values.at(-1), 0.5);
 });
@@ -198,15 +201,15 @@ test('a modulator in units runs natively under a conversion the engine evaluates
   const { tree, lfo } = sends(synth('FM').param('Op 2 Ratio', sine(1).range('1x', '8x')), 'Op 2 Ratio');
   assert.ok(tree, 'sent as an expression');
   assert.deepEqual([lfo.min, lfo.max], [1, 8], 'its input is the native modulator, in ratios');
-  assert.ok(near(evalTree(tree, 1), (1 - 0.25) / 31.75));
-  assert.ok(near(evalTree(tree, 8), (8 - 0.25) / 31.75));
+  assert.ok(near(evalTree(tree, 1), ratioPos(1)));
+  assert.ok(near(evalTree(tree, 8), ratioPos(8)));
 });
 
 test('a snapped modulator lands on the set\'s positions', () => {
   const { tree } = sends(synth('FM').param('Op 2 Ratio', sine(1).range('1x', '8x').snap([1, 2, 3, 4, 6, 8])), 'Op 2 Ratio');
   const at = (r) => evalTree(tree, r);
   for (const [input, snapped] of [[1.2, 1], [2.6, 3], [4.9, 4], [5.1, 6], [7.9, 8]]) {
-    assert.ok(near(at(input), (snapped - 0.25) / 31.75), `${input} -> ${snapped}`);
+    assert.ok(near(at(input), ratioPos(snapped)), `${input} -> ${snapped}`);
   }
 });
 

@@ -213,7 +213,7 @@ export const ANALOG = defineDevice({
       kind: 'adsr',
       group: ANALOG_FILTER_ENV,
       title: 'envelope',
-      description: 'The filter envelope, which Env Amount scales. Drag a point for its stage, the plateau for the sustain level.',
+      description: 'The filter envelope, which Env Amount scales. Drag a point for its stage, the plateau for the sustain level. Shift-drag the decay point to move it along one axis.',
       params: {
         attack: 'fenv.attack', decay: 'fenv.decay', sustain: 'fenv.sustain', release: 'fenv.release',
         acurve: 'fenv.acurve', dcurve: 'fenv.dcurve', rcurve: 'fenv.rcurve',
@@ -225,7 +225,7 @@ export const ANALOG = defineDevice({
       kind: 'adsr',
       group: ANALOG_AMP_ENV,
       title: 'envelope',
-      description: 'The amplitude envelope. Drag a point for its stage, the plateau for the sustain level.',
+      description: 'The amplitude envelope. Drag a point for its stage, the plateau for the sustain level. Shift-drag the decay point to move it along one axis.',
       params: {
         attack: 'ampenv.attack', decay: 'ampenv.decay', sustain: 'ampenv.sustain', release: 'ampenv.release',
         acurve: 'env.acurve', dcurve: 'env.dcurve', rcurve: 'env.rcurve',

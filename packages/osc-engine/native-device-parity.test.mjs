@@ -1242,6 +1242,7 @@ const PATCHED = [
   { id: 'Grit', param: 'mix', pin: { drive: 24 } },
   { id: 'Grit', param: 'output' },
   { id: 'FM', param: 'level' },
+  { id: 'FM', param: 'op1.ratio' },
   { id: 'Wavetable', param: 'osc1.semi' },
   { id: 'Additive', param: 'level' },
   { id: 'Kick', param: 'sweep' },

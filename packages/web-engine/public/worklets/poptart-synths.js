@@ -3573,7 +3573,7 @@ const WAVETABLE = defineDevice({
       kind: 'adsr',
       group: 'Amp Env',
       title: 'envelope',
-      description: 'The amplitude envelope, drawn through the curve the voice shapes it with. Drag a point for its stage, the plateau for the sustain level.',
+      description: 'The amplitude envelope, drawn through the curve the voice shapes it with. Drag a point for its stage, the plateau for the sustain level. Shift-drag the decay point to move it along one axis.',
       params: {
         attack: 'ampenv.attack', decay: 'ampenv.decay', sustain: 'ampenv.sustain', release: 'ampenv.release',
         acurve: 'env.acurve', dcurve: 'env.dcurve', rcurve: 'env.rcurve', scale: 'env.scale',
@@ -4059,7 +4059,7 @@ function opParams(n) {
   return [
     { id: `${p}.level`, name: `Op ${n} Level`, min: 0, max: 1, default: n === 1 ? 0.8 : 0, group,
       description: 'How much of this operator reaches the output. An operator that only modulates others sits at zero.' },
-    { id: `${p}.ratio`, name: `Op ${n} Ratio`, min: 0.25, max: 32, default: 1, step: 0.01, unit: 'x', ui: 'number', group,
+    { id: `${p}.ratio`, name: `Op ${n} Ratio`, min: 0.25, max: 32, default: 1, unit: 'x', curve: 'exp', decimals: 2, group,
       description: 'The operator\'s frequency as a multiple of the note. Whole numbers are harmonic.' },
     { id: `${p}.detune`, name: `Op ${n} Detune`, min: -100, max: 100, default: 0, step: 1, unit: 'ct', ui: 'number', group },
     { id: `${p}.fixed`, name: `Op ${n} Fixed`, min: 0, max: 1, default: 0, ui: 'toggle', rate: 'k', group,
@@ -4102,7 +4102,7 @@ for (let n = 1; n <= OPS; n++) {
     kind: 'adsr',
     group: `Op ${n}`,
     title: 'envelope',
-    description: `Operator ${n}'s envelope. Drag a point for its stage, the plateau for the sustain.`,
+    description: `Operator ${n}'s envelope. Drag a point for its stage, the plateau for the sustain. Shift-drag the decay point to move it along one axis.`,
     params: { attack: `op${n}.attack`, decay: `op${n}.decay`, sustain: `op${n}.sustain`, release: `op${n}.release` },
     subsumes: ['attack', 'decay', 'sustain', 'release'],
   });
@@ -4175,11 +4175,24 @@ function wave(shape, phase) {
 }
 
 /**
+ * A ratio as written, to six significant figures. A ratio reaches the synth as a position on its
+ * knob's curve, and a position is a 32-bit float on both engines - so "2x" or a preset's 3.5 comes
+ * back a few parts in ten million off, and an operator meant to be harmonic beats slowly against
+ * the note. Rounded here, at the end of each block the ramp aims at (never per sample, so a swept
+ * ratio is not stepped), it lands on the number written. A millionth is far below hearing, and
+ * the arithmetic is fm.cc's exactly, so the two engines land on the same bits.
+ */
+function exactRatio(v) {
+  const s = v < 1 ? 1e6 : v < 10 ? 1e5 : 1e4;
+  return Math.floor(v * s + 0.5) / s;
+}
+
+/**
  * Values that reach their new setting ACROSS a block rather than at its edge.
  *
- * A matrix cell, an operator's level and the depth are all read on every sample of every voice,
- * and all of them arrive once a block. Taking the new number at the block boundary steps the
- * value a hundred and fifty times a second, and a stepped modulation index is not a quiet
+ * A matrix cell, an operator's level and ratio, and the depth are all read on every sample of
+ * every voice, and all of them arrive once a block. Taking the new number at the block boundary
+ * steps the value a hundred and fifty times a second, and a stepped modulation index is not a quiet
  * imperfection: it puts sidebands either side of everything sounding, at the block rate and its
  * multiples, which is a buzz riding the note for as long as the control is moving. It is at its
  * worst exactly when somebody is dragging a cell to find a sound.
@@ -4227,7 +4240,6 @@ class Ramped {
 /** The per-block snapshot of every control, unpacked into arrays the voices index by operator. */
 class FmParams {
   constructor() {
-    this.ratio = new Float64Array(OPS).fill(1);
     this.detune = new Float64Array(OPS);
     this.fixed = new Uint8Array(OPS);
     this.wave = new Uint8Array(OPS);
@@ -4236,9 +4248,15 @@ class FmParams {
     this.sustain = new Float64Array(OPS).fill(0.7);
     this.release = new Float64Array(OPS).fill(0.3);
     this.velocity = new Float64Array(OPS).fill(0.5);
-    // The three that are read per sample, and so are ramped across the block.
+    // The four that are read per sample, and so are ramped across the block. A ratio stepped at
+    // the block edge is a pitch stepped at the block rate: a zipper on every sweep of it.
     this.matrix = new Ramped(OPS * OPS);
     this.level = new Ramped(OPS);
+    this.ratio = new Ramped(OPS, 1);
+    // Until the first block, a ratio, a level, a matrix cell and the depth are not yet anywhere to ramp from:
+    // they start where they are set, or a fresh device's first note would sweep up from 1x - a
+    // chirp - and fade in from silence.
+    this.started = false;
     this.depth = new Ramped(1, 0.5);
     this.glide = 0;
     this.sweep = 0;       // Sweep (see dsp/livepitch.mjs)
@@ -4254,8 +4272,16 @@ class FmParams {
 
   /** Called once per block, with the whole block's length, before any voice renders. */
   beginBlock(samples) {
+    if (!this.started) {
+      this.ratio.value.set(this.ratio.target);
+      this.level.value.set(this.level.target);
+      this.matrix.value.set(this.matrix.target);
+      this.depth.value.set(this.depth.target);
+      this.started = true;
+    }
     this.matrix.begin(samples);
     this.level.begin(samples);
+    this.ratio.begin(samples);
     this.depth.begin(samples);
   }
 
@@ -4263,6 +4289,7 @@ class FmParams {
   commitBlock() {
     this.matrix.commit();
     this.level.commit();
+    this.ratio.commit();
     this.depth.commit();
   }
 }
@@ -4280,6 +4307,8 @@ class FmVoice {
     this.mtx = new Float64Array(OPS * OPS);
     this.lvl = new Float64Array(OPS);
     this.inc = new Float64Array(OPS);    // each operator's phase step this block
+    this.incBase = new Float64Array(OPS); // and what it is made of, for a ratio that moves:
+    this.incTune = new Float64Array(OPS); // the base frequency and the tuning it is multiplied by
     this.envs = Array.from({ length: OPS }, () => new Adsr(sampleRate));
     this.live = new LivePitch(sampleRate);
     this.id = 0; // the id the note came with (see dsp/livepitch.mjs), or 0
@@ -4369,11 +4398,15 @@ class FmVoice {
       // compiler would otherwise be free to arrange it differently).
       if (on) {
         const oc = p.fixed[o] ? cv.cents[o] - track : cv.cents[o];
-        inc[o] = (base * p.ratio[o] * Math.pow(2, (p.detune[o] + oc) / 1200)) / this.sampleRate;
+        const tune = Math.pow(2, (p.detune[o] + oc) / 1200);
+        inc[o] = (base * p.ratio.value[o] * tune) / this.sampleRate;
+        this.incBase[o] = base; this.incTune[o] = tune;
         const es = cv.envScale[o];
         this.envs[o].setStages(p.attack[o] * es, p.decay[o] * es, p.sustain[o], p.release[o] * es, -4, -4, -4);
       } else {
-        inc[o] = (base * p.ratio[o] * Math.pow(2, p.detune[o] / 1200)) / this.sampleRate;
+        const tune = Math.pow(2, p.detune[o] / 1200);
+        inc[o] = (base * p.ratio.value[o] * tune) / this.sampleRate;
+        this.incBase[o] = base; this.incTune[o] = tune;
         this.envs[o].setStages(p.attack[o], p.decay[o], p.sustain[o], p.release[o], -4, -4, -4);
       }
     }
@@ -4385,6 +4418,9 @@ class FmVoice {
     // modulated - so the arrays below are the parameters themselves and this costs nothing.
     const mMoving = p.matrix.moving;
     const lMoving = p.level.moving;
+    const rMoving = p.ratio.moving;
+    const incBase = this.incBase;
+    const incTune = this.incTune;
     const dMoving = p.depth.moving.length > 0;
     const matrix = mMoving.length ? this.mtx : p.matrix.value;
     const level = lMoving.length ? this.lvl : p.level.value;
@@ -4397,6 +4433,11 @@ class FmVoice {
       const t = offset + i;
       for (let r = 0; r < mMoving.length; r++) matrix[mMoving[r]] = p.matrix.at(mMoving[r], t);
       for (let r = 0; r < lMoving.length; r++) level[lMoving[r]] = p.level.at(lMoving[r], t);
+      // A moving ratio moves the phase step, so the phase itself stays continuous.
+      for (let r = 0; r < rMoving.length; r++) {
+        const o = rMoving[r];
+        inc[o] = (incBase[o] * p.ratio.at(o, t) * incTune[o]) / this.sampleRate;
+      }
       const depth = (dMoving ? p.depth.at(0, t) : p.depth.value[0]) * 4;
       let bent = bendRatioA === null ? 1 : bendRatioA[t];
       // A sweep under way, per sample, on the operators that follow the note.
@@ -4450,12 +4491,13 @@ class FmSynth {
     for (let o = 0; o < OPS; o++) {
       const id = `op${o + 1}`;
       const read = (key, into) => { const v = num(values[`${id}.${key}`]); if (Number.isFinite(v)) into[o] = v; };
-      read('ratio', p.ratio); read('detune', p.detune);
+      read('detune', p.detune);
       read('attack', p.attack); read('decay', p.decay);
       read('sustain', p.sustain); read('release', p.release); read('velocity', p.velocity);
       // The ramped ones are AIMED rather than set, at where the block ends: a signal driving one
       // arrives as a whole block of values, and the last of them is where it has got to.
       p.level.aim(o, last(values[`${id}.level`]));
+      p.ratio.aim(o, exactRatio(last(values[`${id}.ratio`])));
       const fixed = num(values[`${id}.fixed`]); if (Number.isFinite(fixed)) p.fixed[o] = fixed >= 0.5 ? 1 : 0;
       const w = num(values[`${id}.wave`]); if (Number.isFinite(w)) p.wave[o] = Math.round(w);
       for (let t = 0; t < OPS; t++) p.matrix.aim(o * OPS + t, last(values[`mod.${o + 1}.${t + 1}`]));
@@ -5942,7 +5984,7 @@ const FORMANT = defineDevice({
       kind: 'adsr',
       group: 'Amp Env',
       title: 'envelope',
-      description: 'The amplitude envelope, drawn through the curve the voice shapes it with. Drag a point for its stage, the plateau for the sustain level.',
+      description: 'The amplitude envelope, drawn through the curve the voice shapes it with. Drag a point for its stage, the plateau for the sustain level. Shift-drag the decay point to move it along one axis.',
       params: {
         attack: 'ampenv.attack', decay: 'ampenv.decay', sustain: 'ampenv.sustain', release: 'ampenv.release',
         acurve: 'env.acurve', dcurve: 'env.dcurve', rcurve: 'env.rcurve',
@@ -6589,7 +6631,7 @@ const ADDITIVE = defineDevice({
       kind: 'adsr',
       group: 'Amp Env',
       title: 'envelope',
-      description: 'The amplitude envelope, drawn through the curve the voice shapes it with. Drag a point for its stage, the plateau for the sustain level.',
+      description: 'The amplitude envelope, drawn through the curve the voice shapes it with. Drag a point for its stage, the plateau for the sustain level. Shift-drag the decay point to move it along one axis.',
       params: {
         attack: 'ampenv.attack', decay: 'ampenv.decay', sustain: 'ampenv.sustain', release: 'ampenv.release',
         acurve: 'env.acurve', dcurve: 'env.dcurve', rcurve: 'env.rcurve',
@@ -8680,7 +8722,7 @@ const ANALOG = defineDevice({
       kind: 'adsr',
       group: ANALOG_FILTER_ENV,
       title: 'envelope',
-      description: 'The filter envelope, which Env Amount scales. Drag a point for its stage, the plateau for the sustain level.',
+      description: 'The filter envelope, which Env Amount scales. Drag a point for its stage, the plateau for the sustain level. Shift-drag the decay point to move it along one axis.',
       params: {
         attack: 'fenv.attack', decay: 'fenv.decay', sustain: 'fenv.sustain', release: 'fenv.release',
         acurve: 'fenv.acurve', dcurve: 'fenv.dcurve', rcurve: 'fenv.rcurve',
@@ -8692,7 +8734,7 @@ const ANALOG = defineDevice({
       kind: 'adsr',
       group: ANALOG_AMP_ENV,
       title: 'envelope',
-      description: 'The amplitude envelope. Drag a point for its stage, the plateau for the sustain level.',
+      description: 'The amplitude envelope. Drag a point for its stage, the plateau for the sustain level. Shift-drag the decay point to move it along one axis.',
       params: {
         attack: 'ampenv.attack', decay: 'ampenv.decay', sustain: 'ampenv.sustain', release: 'ampenv.release',
         acurve: 'env.acurve', dcurve: 'env.dcurve', rcurve: 'env.rcurve',

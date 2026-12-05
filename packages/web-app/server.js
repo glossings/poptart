@@ -7280,7 +7280,10 @@ async function setDeviceParam(body) {
   // would be, and the answer carries the pictures of all of them once.
   if (Array.isArray(body?.params)) {
     const done = [];
+    const mark = patternCore.moveMark();
     for (const one of body.params) done.push(await setDeviceParam({ ...one, trackId: trackLabel, slot, commit: false }));
+    // Moved together, so captured together (see pattern-core's paramMovesTogether).
+    patternCore.paramMovesTogether(mark, trackLabel, slot, done.map((r) => r.id));
     if (body.commit) {
       const after = await deviceInSlot(trackLabel, slot);
       for (const one of body.params) {
@@ -9243,8 +9246,10 @@ const routes = {
     patternCore.feedParamMove(patternCore.kitMove(body));
     return { status: 200, body: {} };
   },
-  // A seq() head slider moved, kept for the capture the same way (see pattern-core's seqMove).
+  // A seq() head slider moved: played now, ahead of the evaluation its let-go writes (see
+  // pattern-core's setSeqHand), and kept for the capture the same way (see pattern-core's seqMove).
   'POST /api/seqMove': async (body) => {
+    patternCore.setSeqHand(body?.deck === 'b' ? 'b' : 'a', Number(body?.at), body?.option, body?.value);
     patternCore.feedParamMove(patternCore.seqMove(body));
     return { status: 200, body: {} };
   },

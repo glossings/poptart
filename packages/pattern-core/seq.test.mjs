@@ -469,3 +469,71 @@ test('a call folded only as far as its `seq(` still reads its options: they are 
   const whole = callParsedFolded('seq()', () => assert.fail('not read on'), 3);
   assert.equal(whole.text, 'seq()');
 });
+
+test('a head slider under the hand plays at once: each value of a drag is heard and drawn, before any evaluation', () => {
+  const { seqDrawn, seqLiveOptions, setSeqHand, seqReach } = core;
+  const { sigs, widgets } = evalLines('seq(". . . . . . . .", { mono: false })', 0);
+  const at = widgets.inputs[0].at;
+  const sig = sigs[0];
+  const onsets = (c = 0) => played(sig, 8, c).map(([, s]) => s);
+  const drawnHits = () => seqDrawn(seqRestRow(8), seqLiveOptions('a', at, 0)).steps.map((s, i) => (s.kind === 'on' ? i : null)).filter((i) => i !== null);
+  assert.deepEqual(onsets(), []);
+  // Pulses dragged up through each value: what plays, and what the controller's pads draw, follow it.
+  for (const p of [1, 2, 3, 4, 5]) {
+    assert.ok(setSeqHand('a', at, 'pulses', p));
+    assert.equal(onsets().length, p, `pulses ${p} plays`);
+    assert.deepEqual(onsets(), drawnHits(), `pulses ${p} is drawn where it sounds`);
+  }
+  // Rotate dragged: the same hits, turned each step of the way.
+  const base = onsets();
+  for (const r of [1, 2, 3]) {
+    setSeqHand('a', at, 'rotate', r);
+    assert.deepEqual(onsets(), base.map((s) => (s + r) % 8).sort((x, y) => x - y), `rotate ${r} plays`);
+    assert.deepEqual(onsets(), drawnHits());
+  }
+  // Root and span dragged: the notes move at once.
+  const notes = () => sig.stepsForCycle(0).filter((s) => s.value != null).map((s) => s.value);
+  for (const root of [48, 55, 62]) {
+    setSeqHand('a', at, 'root', root);
+    assert.ok(notes().every((v) => v === seqReach('c minor', { root }).root), `root ${root} plays`);
+  }
+  setSeqHand('a', at, 'rotate', null);
+  setSeqHand('a', at, 'root', null);
+  assert.deepEqual(onsets(), base, 'let go of, the call\'s own value plays again');
+  // The let-go writes the value into the call and evaluates: what the code says plays, the hand forgotten.
+  const again = evalLines('seq(". . . . . . . .", { pulses: 2, mono: false })', 0);
+  assert.equal(played(again.sigs[0], 8).length, 2);
+  assert.deepEqual(seqLiveOptions('a', at, 0), { pulses: 2, rotate: 0 });
+  assert.equal(setSeqHand('a', 999, 'pulses', 3), false, 'no row there');
+  assert.equal(setSeqHand('a', at, 'mono', 1), false, 'not a head slider');
+});
+
+test('recording a pulses drag keeps every value it passed through, and plays them back cycle by cycle', () => {
+  const { setSeqHand } = core;
+  const { sigs, widgets } = evalLines('seq(". . . . . . . .", { mono: false })', 0);
+  const at = widgets.inputs[0].at;
+  let sec = 0;
+  core.clearCaptureHistory();
+  core.setMotionClock({ now: () => sec, cycleAt: (deck, s) => (deck === 'a' ? s / 2 : null) });
+  // A drag from 2 to 8 over eight cycles (a cycle is 2s), as the hosts' seqMove route takes each move.
+  const dragged = [2, 3, 4, 5, 6, 7, 8, 8];
+  const heard = [];
+  dragged.forEach((v, i) => {
+    sec = 10 + i * 2;
+    setSeqHand('a', at, 'pulses', v);
+    core.feedParamMove(core.seqMove({ deck: 'a', at, option: 'pulses', min: 0, max: 8, value: v }));
+    heard.push(played(sigs[0], 8, sec / 2).length);
+  });
+  assert.deepEqual(heard, dragged, 'each value is heard while the hand is on it');
+  sec = 40;
+  const [t] = core.captureMotion();
+  core.setMotionClock(null);
+  core.clearCaptureHistory();
+  assert.deepEqual(t.seq, { at, option: 'pulses' });
+  const levels = [...new Set(t.shapes[0].split(' ').map((p) => Math.round(Number(p.split(',')[1]) * 8)))].sort((x, y) => x - y);
+  assert.deepEqual(levels, [2, 3, 4, 5, 6, 7, 8], 'the take holds every value in between, not only the last');
+  // Written back as the client's writeSeqTake writes it, the take plays the drag over again.
+  core._shape('seq-pulses-take', t.shapes[0], { cycles: t.cycles });
+  const { sigs: back } = evalLines(`seq(". . . . . . . .", { pulses: knob(${t.value}, 0, 8, 1).record({ cycles: ${t.cycles}, take: "seq-pulses-take" }), mono: false })`, 0);
+  assert.deepEqual(dragged.map((_, i) => played(back[0], 8, 5 + i).length), dragged);
+});

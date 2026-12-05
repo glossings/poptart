@@ -7711,6 +7711,8 @@ export function acidLine(heights, scaleName) {
  */
 export function seqLine(heights, scaleName, pick = {}) {
   const at = (v, pos) => {
+    // A seq() row's root or span read now - a head slider under the hand, else what the call says.
+    if (typeof v === 'function') return at(v(), pos);
     if (!(v instanceof Sig)) return v ?? null;
     const got = readEvent(v, pos).value;
     // A note's name in a pattern of roots ("<c2 f2>") is its MIDI note.

@@ -6264,6 +6264,7 @@ function wireFigureDrag(canvas, entry, send) {
         rect.height,
         ev.clientX - rect.left,
         rect.width,
+        ev.shiftKey,
       );
     };
     // Which band the gesture is on, so the heading names the one under your hand rather than
@@ -6574,19 +6575,47 @@ function adsrGrab(f, x, y, w, h) {
 
   const scale = f.scale || 1;
   const startSec = { attack: f.attack, decay: f.decay, release: f.release }[best.role] ?? 0;
+  const xAt = (dx) => ({ id: movesX, value: Math.max(0, (startSec + dx * f.span) / scale) });
+  const yAt = (pointerY, height) => ({ id: movesY, value: figureLevelAt(pointerY, height) });
+  if (!movesX || !movesY) {
+    return {
+      ids: [movesX, movesY].filter(Boolean),
+      at: (dx, dy, pointerY, height) => (movesX ? xAt(dx) : yAt(pointerY, height)),
+    };
+  }
   // The decay point is two controls at once, exactly as it is in the sampler's panel: its x is
-  // the decay and its y the sustain. Which one the gesture means is decided once and held - see
-  // fieldGrab, and the same wobble that stuck a detune stuck a decay.
-  let axis = movesX && movesY ? null : (movesX ? 'x' : 'y');
+  // the decay and its y the sustain, and it follows the hand in both, in one request, as a field
+  // does. Held Shift locks it to one axis - whichever the hand has gone further along, decided once
+  // and held while Shift is (the same wobble that stuck a detune stuck a decay) - and puts the
+  // other back where the press found it. Nothing moves until the hand has gone AXIS_LATCH: a
+  // press is not a drag.
+  let started = false;
+  let axis = null;
+  const moved = new Set();
   return {
-    ids: [movesX, movesY].filter(Boolean),
-    at: (dx, dy, pointerY, height) => {
-      if (!axis) {
-        if (Math.max(Math.abs(dx), Math.abs(dy)) < AXIS_LATCH) return null;
-        axis = Math.abs(dy) > Math.abs(dx) ? 'y' : 'x';
+    ids: [movesX, movesY],
+    at: (dx, dy, pointerY, height, pointerX = x, width = w, shift = false) => {
+      // Measured from where the press was, unscaled, so the fine drag does not stretch the latch.
+      const ax = Math.abs(pointerX - x) / Math.max(1, width);
+      const ay = Math.abs(pointerY - y) / Math.max(1, height);
+      if (!started) {
+        if (Math.max(ax, ay) < AXIS_LATCH) return null;
+        started = true;
       }
-      if (axis === 'y') return { id: movesY, value: figureLevelAt(pointerY, height) };
-      return { id: movesX, value: Math.max(0, (startSec + dx * f.span) / scale) };
+      if (!shift) {
+        axis = null;
+        moved.add(movesX).add(movesY);
+        return { params: [xAt(dx), yAt(pointerY, height)] };
+      }
+      if (!axis) {
+        if (Math.max(ax, ay) < AXIS_LATCH) return null;
+        axis = ay > ax ? 'y' : 'x';
+      }
+      const params = [];
+      if (axis === 'x' || moved.has(movesX)) params.push(axis === 'x' ? xAt(dx) : xAt(0));
+      if (axis === 'y' || moved.has(movesY)) params.push(axis === 'y' ? yAt(pointerY, height) : { id: movesY, value: best.y });
+      moved.add(axis === 'x' ? movesX : movesY);
+      return params.length === 1 ? params[0] : { params };
     },
   };
 }
@@ -31307,7 +31336,7 @@ function envModDescriptor() {
     figures: [{
       id: 'envmod',
       kind: 'adsr',
-      description: 'The envelope, drawn through its curve. Drag a point for its stage, the plateau for the sustain level, and turn the wheel over a stage to bend the curve.',
+      description: 'The envelope, drawn through its curve. Drag a point for its stage, the plateau for the sustain level, and turn the wheel over a stage to bend the curve. Shift-drag the decay point to move it along one axis.',
       params: { attack: 'attack', decay: 'decay', sustain: 'sustain', release: 'release', acurve: 'curve', dcurve: 'curve', rcurve: 'curve' },
       subsumes: [],
     }],

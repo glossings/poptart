@@ -269,6 +269,55 @@ test("sweeping an FM operator's level is smooth", () => {
   assertSynthSmooth('op 1 level', 'op1.level', 0.2, 1, { 'mod.2.1': 0.3 });
 });
 
+// An operator's RATIO is its pitch, so sweeping it moves the carrier the sidebands above are
+// measured either side of. It is measured against its own yardstick instead: the same sine, under
+// the same LFO on its frequency, written out here once tuned per sample and once per block.
+const RATIO_CENTER = FM_CARRIER / 100;
+const RATIO_SWING = 0.5;
+const RATIO_LFO_HZ = 0.7;
+const ratioAt = (n) => RATIO_CENTER + RATIO_SWING * Math.sin((2 * Math.PI * RATIO_LFO_HZ * n) / SR);
+
+function ratioReference(stepped) {
+  const out = new Float32Array(N);
+  let phase = 0;
+  for (let n = 0; n < N; n++) {
+    out[n] = Math.sin(2 * Math.PI * phase);
+    phase += (100 * ratioAt(stepped ? n - (n % BLOCK) : n)) / SR;
+  }
+  return sidebandsDb(out.subarray(BLOCK * 8), FM_CARRIER);
+}
+
+test("an LFO on an FM operator's ratio is smooth, and its phase does not jump", () => {
+  const smooth = ratioReference(false);
+  const stepped = ratioReference(true);
+  assert.ok(stepped - smooth > 12, `a ratio tuned once a block measured ${stepped.toFixed(1)} dB and one tuned per sample ${smooth.toFixed(1)} - too close to tell apart`);
+
+  const synth = new FmSynth(SR);
+  const values = fmFlat();
+  const out = new Float32Array(N);
+  const right = new Float32Array(N);
+  synth.setParams(values);
+  synth.queueNoteOn(60, 1, 0);
+  for (let b = 0; b < BLOCKS; b++) {
+    const swept = new Float64Array(BLOCK);
+    for (let i = 0; i < BLOCK; i++) swept[i] = ratioAt(b * BLOCK + i);
+    synth.setParams({ ...values, 'op1.ratio': swept });
+    synth.process(out.subarray(b * BLOCK, (b + 1) * BLOCK), right.subarray(b * BLOCK, (b + 1) * BLOCK), BLOCK);
+  }
+  const measured = sidebandsDb(out.subarray(BLOCK * 8), FM_CARRIER);
+  assert.ok(
+    measured < (smooth + stepped) / 2,
+    `op 1 ratio: an LFO put ${measured.toFixed(1)} dB of block-rate sidebands into the output, against `
+    + `${smooth.toFixed(1)} for a smooth sweep and ${stepped.toFixed(1)} for a stepped one - it is stepping`,
+  );
+  // A continuous phase: no sample moves further than the fastest the swept sine can.
+  const peak = Math.max(...out.subarray(BLOCK * 8).map(Math.abs));
+  const most = peak * 2 * Math.PI * (100 * (RATIO_CENTER + RATIO_SWING)) / SR;
+  for (let n = BLOCK * 8 + 1; n < N; n++) {
+    assert.ok(Math.abs(out[n] - out[n - 1]) <= most * 1.001, `a jump at sample ${n}`);
+  }
+});
+
 // An operator's FEEDBACK is ramped by the same machinery and is deliberately NOT tested here:
 // self-modulation smears its artifact across the spectrum instead of putting it either side of
 // the carrier, so this instrument cannot see it, and an assertion that passes whatever the code

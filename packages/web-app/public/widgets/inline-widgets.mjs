@@ -2425,6 +2425,9 @@ export function createInlineWidgets({
         const at = optionsAt();
         return at?.opts ? calls.optionNumber(at.opts.text, key) : null;
       };
+      // A head slider's value while the hand is on it (see optionSlider), else null.
+      let dragged = null;
+      const handOf = (key) => (dragged?.key === key && dragged.value != null ? dragged.value : null);
       // A root or span the code writes as a pattern or a signal - "<36 41>", a knob(), an lfo - is
       // the code's: its slider shows what it reads now and takes no hand, as any control the code
       // drives. What it reads is the knob's place, or asked of the host (see optionAt) at most every
@@ -2477,8 +2480,8 @@ export function createInlineWidgets({
       // Where the heights start and how far they reach, as the code says them or by default (see
       // seq.mjs's seqReach): root 60 and two octaves of the scale.
       const reachNow = () => {
-        const root = drivenOf('root') ? drivenNow.root : optOf('root');
-        const span = drivenOf('span') ? drivenNow.span : optOf('span');
+        const root = handOf('root') ?? (drivenOf('root') ? drivenNow.root : optOf('root'));
+        const span = handOf('span') ?? (drivenOf('span') ? drivenNow.span : optOf('span'));
         let size = 7;
         try {
           size = calls.parseScaleName(scaleNow()).intervals.length;
@@ -2492,10 +2495,11 @@ export function createInlineWidgets({
         };
       };
       // The loop's rhythm as it plays: `{ pulses }` (null when not written: the row's own) and
-      // `{ rotate }`, a number, or what a pattern or signal reads now (see askDriven).
+      // `{ rotate }`, the head slider's under the hand, a number, or what a pattern or signal reads
+      // now (see askDriven).
       const liveNow = () => {
-        const pulses = drivenOf('pulses') ? drivenNow.pulses : optOf('pulses');
-        const rotate = drivenOf('rotate') ? drivenNow.rotate : optOf('rotate');
+        const pulses = handOf('pulses') ?? (drivenOf('pulses') ? drivenNow.pulses : optOf('pulses'));
+        const rotate = handOf('rotate') ?? (drivenOf('rotate') ? drivenNow.rotate : optOf('rotate'));
         return { pulses: Number.isFinite(pulses) ? Math.max(0, Math.round(pulses)) : null, rotate: Number.isFinite(rotate) ? Math.round(rotate) : 0 };
       };
       // The last thing touched owns the rhythm: an edit by hand while `{ pulses }` is written first
@@ -2535,17 +2539,23 @@ export function createInlineWidgets({
       const rotateSpec = { key: 'rotate', min: 0, max: 15, step: 1 };
       const rootSpec = { key: 'root', min: 0, max: 127, step: 1 };
       const spanSpec = { key: 'span', min: 0, max: 28, step: 1 };
-      // A head slider for an option: a drag shows its value as it goes and writes it at the let-go
-      // - an option written into a call that had none changes what folds, which a write under the
-      // hand would pull away from it - left out at `fallback()` (null: never). A click alone writes
-      // nothing. One the code drives with a pattern or a signal shows what it reads and takes no hand.
-      let dragged = null;
+      // A head slider for an option: a drag draws and plays its value as it goes (the host plays it
+      // ahead of the code, see pattern-core's setSeqHand) and writes it at the let-go - an option
+      // written into a call that had none changes what folds, which a write under the hand would
+      // pull away from it - left out at `fallback()` (null: never). A click alone writes nothing.
+      // One the code drives with a pattern or a signal shows what it reads and takes no hand.
       const optionSlider = (container, spec, { now, fallback, show }) => {
         const el = headSlider(container, spec, {
           jump: false,
           locked: () => drivenOf(spec.key),
           hold: () => (dragged = { key: spec.key, value: null, fallback: fallback() }),
-          set: (v, d) => { d.value = v; show(v); moved(spec, v); },
+          set: (v, d) => {
+            const was = d.value;
+            d.value = v;
+            show(v);
+            if (v !== was) w.dirty = true;
+            moved(spec, v);
+          },
           done: (wasMoved) => {
             const d = dragged;
             dragged = null;

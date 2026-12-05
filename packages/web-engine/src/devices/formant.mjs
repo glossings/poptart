@@ -141,7 +141,7 @@ export const FORMANT = defineDevice({
       kind: 'adsr',
       group: 'Amp Env',
       title: 'envelope',
-      description: 'The amplitude envelope, drawn through the curve the voice shapes it with. Drag a point for its stage, the plateau for the sustain level.',
+      description: 'The amplitude envelope, drawn through the curve the voice shapes it with. Drag a point for its stage, the plateau for the sustain level. Shift-drag the decay point to move it along one axis.',
       params: {
         attack: 'ampenv.attack', decay: 'ampenv.decay', sustain: 'ampenv.sustain', release: 'ampenv.release',
         acurve: 'env.acurve', dcurve: 'env.dcurve', rcurve: 'env.rcurve',

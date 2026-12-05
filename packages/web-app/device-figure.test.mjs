@@ -165,8 +165,8 @@ test('a press picks up the handle it is on, and nothing when it is on none', () 
     const at = handleAt(f, role);
     const grabbed = adsrGrab(f, at.x, at.y, W, H);
     assert.ok(grabbed, `${role} is grabbable where it is drawn`);
-    const moved = grabbed.at(0.1, 0, at.y, H);
-    assert.equal(moved.id, `ampenv.${role}`, `and moves the ${role}`);
+    const moved = grabbed.at(0.1, 0, at.y, H, at.x + 0.1 * W, W);
+    assert.equal((moved.params?.[0] ?? moved).id, `ampenv.${role}`, `and moves the ${role}`);
   }
   // Empty space is NOT nothing any more: a press away from the handles is on a SEGMENT, and a
   // vertical drag there bends it - the gesture the shape editor and the bend lane already use.
@@ -199,20 +199,59 @@ test('a time is drawn scaled and written back unscaled', () => {
   assert.ok(Math.abs(g.at(0, 0, at.y, H).value - 0.1) < 1e-12, 'and written back as the parameter');
 });
 
-test('the decay point is two controls at once, the way the sampler\'s is', () => {
+test('the decay point is two controls at once, the way the sampler\'s is, and follows the hand in both', () => {
+  const f = envFig();
+  const at = handleAt(f, 'decay');
+  const g = adsrGrab(f, at.x, at.y, W, H);
+  // A drag that goes along and up: the decay and the sustain both, in one request.
+  const y = figureLevelY(0.5, H);
+  const both = g.at(0.2, (y - at.y) / H, y, H, at.x + 0.2 * W, W);
+  assert.deepEqual(both.params.map((p) => p.id), ['ampenv.decay', 'ampenv.sustain']);
+  assert.ok(Math.abs(both.params[0].value - (f.decay + 0.2 * f.span)) < 1e-9, 'the decay by how far it went');
+  assert.ok(Math.abs(both.params[1].value - 0.5) < 1e-9, 'and the sustain where the pointer is');
+  // Mostly sideways is still both: nothing is decided for the hand any more.
+  const later = g.at(0.3, 0.01, at.y + 0.01 * H, H, at.x + 0.3 * W, W);
+  assert.deepEqual(later.params.map((p) => p.id), ['ampenv.decay', 'ampenv.sustain']);
+});
+
+test('a press on the decay point that has not gone anywhere moves nothing', () => {
+  const f = envFig();
+  const at = handleAt(f, 'decay');
+  const g = adsrGrab(f, at.x, at.y, W, H);
+  assert.equal(g.at(0, 0, at.y + 1, H, at.x + 1, W), null);
+});
+
+test('held Shift locks the decay point to the axis the hand went further along, and holds it', () => {
   const f = envFig();
   const at = handleAt(f, 'decay');
   const fresh = () => adsrGrab(f, at.x, at.y, W, H);
-  assert.equal(fresh().at(0.2, 0.02, at.y, H).id, 'ampenv.decay', 'sideways is the decay');
-  const up = fresh().at(0.02, -0.2, figureLevelY(0.9, H), H);
-  assert.equal(up.id, 'ampenv.sustain', 'and up is the sustain');
+  const side = fresh().at(0.2, 0.02, at.y + 0.02 * H, H, at.x + 0.2 * W, W, true);
+  assert.equal(side.id, 'ampenv.decay', 'sideways is the decay alone');
+  const y = figureLevelY(0.9, H);
+  const up = fresh().at(0.02, (y - at.y) / H, y, H, at.x + 0.02 * W, W, true);
+  assert.equal(up.id, 'ampenv.sustain', 'and up is the sustain alone');
   assert.ok(Math.abs(up.value - 0.9) < 1e-9, 'which follows the pointer rather than a delta');
 
-  // Decided once, like a field's: a decay dragged out sideways stays the decay even where the
-  // hand drifts up more than it went along.
+  // Decided once: a decay dragged out sideways stays the decay even where the hand drifts up more
+  // than it went along.
   const g = fresh();
-  assert.equal(g.at(0.2, 0, at.y, H).id, 'ampenv.decay');
-  assert.equal(g.at(0.21, 0.5, at.y, H).id, 'ampenv.decay');
+  assert.equal(g.at(0.2, 0, at.y, H, at.x + 0.2 * W, W, true).id, 'ampenv.decay');
+  assert.equal(g.at(0.21, 0.5, at.y + 0.5 * H, H, at.x + 0.21 * W, W, true).id, 'ampenv.decay');
+});
+
+test('Shift pressed partway through a free drag puts the other axis back where the press found it', () => {
+  const f = envFig();
+  const at = handleAt(f, 'decay');
+  const g = adsrGrab(f, at.x, at.y, W, H);
+  const y = figureLevelY(0.3, H);
+  g.at(0.25, (y - at.y) / H, y, H, at.x + 0.25 * W, W); // free: both moved
+  const locked = g.at(0.3, (y - at.y) / H, y, H, at.x + 0.3 * W, W, true);
+  const byId = Object.fromEntries(locked.params.map((p) => [p.id, p.value]));
+  assert.ok(Math.abs(byId['ampenv.decay'] - (f.decay + 0.3 * f.span)) < 1e-9, 'the decay, which it went further along, still follows');
+  assert.ok(Math.abs(byId['ampenv.sustain'] - f.sustain) < 1e-9, 'the sustain goes back to where it was');
+  // Let go of Shift and it is free again.
+  const free = g.at(0.3, (y - at.y) / H, y, H, at.x + 0.3 * W, W, false);
+  assert.ok(Math.abs(free.params[1].value - 0.3) < 1e-9);
 });
 
 test('the plateau sets the sustain level and only that', () => {
@@ -240,7 +279,7 @@ test('an envelope whose times something else is driving does not drag by them', 
   // The decay handle still has the sustain to move, so it is grabbable for that alone.
   const d = handleAt(f, 'decay');
   const g = adsrGrab(f, d.x, d.y, W, H);
-  assert.equal(g.at(0.3, 0, d.y, H).id, 'ampenv.decay');
+  assert.deepEqual(g.at(0.3, 0, d.y, H, d.x + 0.3 * W, W).params.map((p) => p.id), ['ampenv.decay', 'ampenv.sustain']);
 });
 
 // --- the readouts -----------------------------------------------------------------------------

@@ -615,6 +615,28 @@ function rowOption(kind, key, raw, out, at = null) {
 }
 
 const seqLives = new Map(); // seq() key -> (cycle) => { pulses, rotate } as the call says them then
+// seq() key -> { pulses, rotate, root, span }: a head slider under the hand, played ahead of the
+// evaluation that writes it into the call at the let-go (see setSeqHand).
+const seqHands = new Map();
+const SEQ_HAND_KEYS = new Set(['pulses', 'rotate', 'root', 'span']);
+
+/**
+ * A seq() head slider at `value` while the hand drags it: the row at `at` on `deck` plays it now -
+ * its `pulses`, `rotate`, `root` or `span` - over what the call says, until the next evaluation
+ * builds the row again from the code. Null lets the call's own value play again. False when there
+ * is no such row or option.
+ */
+export function setSeqHand(deck, at, option, value) {
+  const key = keyOf(deck === 'b' ? 'b' : 'a', Number(at));
+  if (!seqKeys.has(key) || !SEQ_HAND_KEYS.has(option)) return false;
+  const v = value === null || value === undefined ? null : Math.round(Number(value));
+  if (v !== null && !Number.isFinite(v)) return false;
+  const was = { ...seqHands.get(key) };
+  if (v === null) delete was[option];
+  else was[option] = v;
+  seqHands.set(key, was);
+  return true;
+}
 
 /**
  * The `{ pulses, rotate }` the seq() at `at` on `deck` plays in cycle `cycle`: a number as written, or
@@ -1405,16 +1427,27 @@ function seqWidget(where, [cells], plainOpts = {}) {
   const text = cells === undefined ? seqRestRow(SEQ_DEFAULT_STEPS) : rowOf('seq', cells, seqRestRow, 'seq("0 . 0.4:3 . 0.7*2") or seq(16)');
   let read = () => text;
   let litAt = () => -1;
+  // A head slider the hand is on (see setSeqHand): its value, or undefined.
+  let hand = () => undefined;
   if (where) {
     const key = seed(where.at, text, where.lit);
     seqKeys.add(key);
+    seqHands.delete(key); // the code says what the hand wrote now
     register({ input: true, kind: 'seq', at: where.at, value: text, opts: where.opts ?? {} });
     read = () => values.get(key) ?? text;
     litAt = () => litOf(key);
+    hand = (k) => seqHands.get(key)?.[k];
+    // Read at each note, so a root or span under the hand is heard as it moves.
+    for (const k of ['root', 'span']) {
+      const said = pick[k];
+      pick[k] = () => hand(k) ?? said;
+    }
   }
-  // `{ pulses }` and `{ rotate }` as they stand at cycle `c`: a number, or a pattern or signal read
-  // where the cycle begins (see seq.mjs's seqLoopSteps).
+  // `{ pulses }` and `{ rotate }` as they stand at cycle `c`: the hand's, a number, or a pattern or
+  // signal read where the cycle begins (see seq.mjs's seqLoopSteps).
   const liveAt = (key, c) => {
+    const held = hand(key);
+    if (held !== undefined) return held;
     const sig = driven[key];
     if (!sig) return opts[key] ?? null;
     const v = Number(readEvent(sig, c).value);

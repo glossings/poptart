@@ -701,6 +701,32 @@ export function feedParamMove(p) {
   sourceFedOne(key, src, position, clock.now());
 }
 
+/** How many moves have been heard so far: a mark for paramMovesTogether to count from. */
+export function moveMark() {
+  return moveCount;
+}
+
+/**
+ * Device controls one gesture moved at once - the decay point of an envelope, an x-y figure - as one
+ * move rather than two, so a capture takes them together, over the same cycles, the way a single
+ * control would be taken: each of `ids` on `trackId`'s `slot` that moved since `since` (moveMark)
+ * is marked as moved with the last of them. One that did not move is left out: a gesture held to one
+ * axis takes that axis alone.
+ */
+export function paramMovesTogether(since, trackId, slot, ids) {
+  const keys = ids.map((id) => `source:param:${trackId}|${slot}|${id}`);
+  let last = null;
+  for (const k of keys) {
+    const m = lastMoved.get(k);
+    if (m && m.order > since && (!last || m.order > last.order)) last = m;
+  }
+  if (!last) return;
+  for (const k of keys) {
+    const m = lastMoved.get(k);
+    if (m && m.order > since) lastMoved.set(k, last);
+  }
+}
+
 /**
  * A kit() setting turned in the Kit's window, as feedParamMove takes it: the kit's own option
  * (`{ trackId, option, ... }`: pitch, decay) or a row's sound's setting (`{ trackId, row, field,
@@ -852,10 +878,13 @@ export function captureMotion() {
   if (!last) return [];
   const now = clock?.now?.();
   const ago = last.sec !== null && Number.isFinite(now) ? Math.max(0, now - last.sec) : null;
+  const chosen = found.filter((f) => lastMoved.get(f.moved) === last);
+  // Several things moved as one (see paramMovesTogether) are taken over ONE phrase, so their takes
+  // line up: the window of all their movement together.
+  const together = new Set(chosen.map((f) => f.moved)).size > 1 ? motionCaptureWindow(chosen.flatMap((f) => f.runs)) : null;
   const out = [];
-  for (const f of found) {
-    if (lastMoved.get(f.moved) !== last) continue;
-    const win = motionCaptureWindow(f.runs);
+  for (const f of chosen) {
+    const win = together ?? motionCaptureWindow(f.runs);
     const take = win && f.make(win);
     if (take) out.push({ ...take, ago });
   }

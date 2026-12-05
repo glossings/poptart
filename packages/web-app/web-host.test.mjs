@@ -1429,6 +1429,49 @@ test('capture: a knob dragged in a device window comes back as a param take in t
   shutdown(rig);
 });
 
+test('capture: the decay point dragged in both axes at once comes back as two param takes, side by side', async () => {
+  patternCore.clearCaptureHistory();
+  const rig = makeHost();
+  await rig.host.call('POST', '/api/evaluate', { code: 'pad: note("c3").synth("Wavetable")', start: true });
+  const tick = (sec) => {
+    rig.ctx.advance(sec);
+    for (const s of rig.evaluator.schedulers.values()) s._tick();
+  };
+  for (let i = 0; i < 20; i++) tick(0.05);
+  // What the envelope figure's decay point sends on each move of a free drag: both controls, in
+  // one request (see adsrGrab in public/client.js).
+  for (let i = 0; i <= 10; i++) {
+    await rig.host.call('POST', '/api/deviceParam', {
+      trackId: 'pad', slot: 0, commit: i === 10,
+      params: [{ id: 'ampenv.decay', value: 0.1 + i * 0.05 }, { id: 'ampenv.sustain', value: 0.9 - i * 0.08 }],
+    });
+    tick(0.05);
+  }
+  for (let i = 0; i < 20; i++) tick(0.05);
+  const { takes } = await rig.host.call('POST', '/api/captureMotion', {});
+  const byId = Object.fromEntries(takes.map((t) => [t.id, t]));
+  assert.deepEqual(Object.keys(byId).sort(), ['ampenv.decay', 'ampenv.sustain'], 'one take for each control');
+  const decay = byId['ampenv.decay'];
+  const sustain = byId['ampenv.sustain'];
+  assert.equal(decay.cycles, sustain.cycles, 'over the same stretch of time');
+  const pts = (t) => patternCore.parseShapePoints(t.shapes[0]);
+  // Where each starts moving and where it stops: a straight sweep is drawn with fewer points than
+  // a curved one, so the two are compared by their movement, not point by point.
+  const moving = (t) => {
+    const p = pts(t);
+    const first = p[0].y;
+    const final = p[p.length - 1].y;
+    const from = p.findIndex((q) => Math.abs(q.y - first) > 1e-9);
+    const to = p.findIndex((q) => Math.abs(q.y - final) < 1e-9);
+    return [p[from - 1].x, p[to].x].map((x) => x.toFixed(6));
+  };
+  assert.deepEqual(moving(decay), moving(sustain), `both start and stop at the same moment: ${decay.shapes[0]} / ${sustain.shapes[0]}`);
+  const d = pts(decay).map((q) => q.y);
+  const s = pts(sustain).map((q) => q.y);
+  assert.ok(Math.max(...d) - Math.min(...d) > 0.01 && Math.max(...s) - Math.min(...s) > 0.5, `both moved: ${decay.shapes[0]} / ${sustain.shapes[0]}`);
+  shutdown(rig);
+});
+
 test('the frames answer carries what a recording control is playing, so the editor draws it there', async () => {
   patternCore.clearCaptureHistory();
   const rig = makeHost();
