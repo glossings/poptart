@@ -23,8 +23,7 @@ import { curveShape } from './dsp/adsr.mjs';
 import { gainComputer } from './devices/compressor.mjs';
 import { drawnWindow, grainWindow } from './devices/granular.mjs';
 import { BIQUAD_TYPES, biquadMagnitude, biquadSections, sectionCoefficients } from './dsp/biquad.mjs';
-import { FILTER_MODES, MultiFilter } from './dsp/filters.mjs';
-import { ANALOG_MODELS } from './dsp/analog.mjs';
+import { DRIVEN_MODES, FILTER_MODES, MultiFilter } from './dsp/filters.mjs';
 import { fillUnison } from './dsp/oscillator.mjs';
 import { WARP_MODES, crossModOf, warpPhase } from './dsp/warp.mjs';
 import { SHAPER_MODES, autoGainFor, harmonicsOf, shape } from './dsp/shapers.mjs';
@@ -369,15 +368,13 @@ function responseFigure(read, sampleRate, descriptor) {
   const resonance = Math.min(1, Math.max(descriptor?.id === ANALOG.id ? 0 : -1, read('resonance') ?? 0));
   const modeName = FILTER_MODES[mode] ?? FILTER_MODES[0];
   const morph = read('morph') ?? 0;
-  const open = read('open') ?? 0.5;
 
   // ONE REAL FILTER, TUNED. Every coefficient below is read off it rather than recomputed here:
   // the prewarp, the resonance mapping, the cutoff clamps, the comb's delay length, the vowel
-  // the vowel the formant bank is on. A mode this does not know how to evaluate would draw the wrong
+  // the formant bank blended to. A mode this does not know how to evaluate would draw the wrong
   // picture, which is why `transfer` covers all of them and the test walks the whole list.
   const filter = new MultiFilter(sampleRate);
   filter.morph = morph;
-  filter.open = open;
   filter.setCutoff(cutoff, resonance, mode);
 
   const { lowHz, highHz } = RESPONSE_RANGE;
@@ -464,7 +461,7 @@ function transfer(filter, modeName, hz, sampleRate) {
 
 function transferRaw(filter, modeName, hz, sampleRate) {
   // The circuit models answer for themselves, from the equations they run.
-  if (ANALOG_MODELS.includes(modeName)) return filter.analog.transfer(hz);
+  if (DRIVEN_MODES.includes(modeName)) return filter.analog.transfer(hz);
   const omega = (2 * Math.PI * hz) / sampleRate;
   const t = Math.tan((Math.PI * hz) / sampleRate);
   const svf = filter.svf[0];
@@ -520,25 +517,12 @@ function transferRaw(filter, modeName, hz, sampleRate) {
       return cScale(cAdd(ONE, cScale(cDiv(chain, loop), filter.apMix)), 0.5);
     }
     case 'formant': {
-      // The five peaks, each normalized to its own height and mixed in at its signed gain, as
-      // the bank sums them. Drive's saturation is left out, as it is for the circuits.
       let sum = { re: 0, im: 0 };
-      for (let i = 0; i < filter.formant.length; i++) {
+      for (let i = 0; i < 3; i++) {
         const band = filter.formant[i];
-        sum = cAdd(sum, cScale(svfResponse(t / band.g, band.k, 'bandpass'), band.k * filter.formantGain[i]));
+        sum = cAdd(sum, cScale(svfResponse(t / band.g, band.k, 'bandpass'), filter.formantGain[i]));
       }
-      return sum;
-    }
-    case 'notches': {
-      // Six notches in series, each the signal less d·k times its band, then the makeup. The
-      // grab and the saturation are Drive's nonlinearity and are left out, as they are above.
-      let h = { re: filter.notchMakeup, im: 0 };
-      for (let i = 0; i < filter.notches.length; i++) {
-        const section = filter.notches[i];
-        const band = svfResponse(t / section.g, section.k, 'bandpass');
-        h = cMul(h, cAdd(ONE, cScale(band, -filter.notchDepth[i] * section.k)));
-      }
-      return h;
+      return cScale(sum, 1.4);
     }
     default:
       return svfResponse(w, k, 'lowpass');
@@ -554,15 +538,12 @@ function holesOf(filter, modeName, sampleRate) {
   const holes = [];
   if (filter.dipDepth > 0) holes.push(centerOf(filter.dip));
   if (modeName === 'notch') holes.push(centerOf(filter.svf[0]));
-  if (modeName === 'notches') {
-    filter.notches.forEach((section, i) => { if (filter.notchDepth[i] > 0) holes.push(centerOf(section)); });
-  }
   return holes;
 }
 
 /** The frequency the tuned filter is actually pointing at, for the line drawn through it. */
 function cornerOf(filter, modeName, cutoff, sampleRate) {
-  if (ANALOG_MODELS.includes(modeName)) return filter.analog.tuned;
+  if (DRIVEN_MODES.includes(modeName)) return filter.analog.tuned;
   switch (modeName) {
     case 'lowpass 6':
     case 'highpass 6':
@@ -576,11 +557,8 @@ function cornerOf(filter, modeName, cutoff, sampleRate) {
       return (Math.atan((1 + a) / (1 - a)) * sampleRate) / Math.PI;
     }
     case 'formant':
-      // The bank has five; the line marks the first, which the vowel's height moves.
+      // The bank has three; the line marks the one that carries the vowel.
       return (Math.atan(filter.formant[0].g) * sampleRate) / Math.PI;
-    case 'notches':
-      // The lowest notch, which is the one Cutoff names.
-      return (Math.atan(filter.notches[0].g) * sampleRate) / Math.PI;
     default:
       return (Math.atan(filter.svf[0].g) * sampleRate) / Math.PI;
   }

@@ -38,9 +38,8 @@
 // much a note's velocity scales that envelope, so a harder note opens it further.
 //
 // THE FILTER is the Filter device's own (dsp/filters.mjs's MultiFilter): Filter Type is any of its
-// modes, in its order - the classical shapes, the comb, allpass, formant and notches, and the analog circuit
-// models - Drive is the level into a circuit or the vowel, Morph the response of the multimode ones
-// or the vowel's back to front, Open the vowel's closed to open. A circuit
+// modes, in its order - the classical shapes, the comb, allpass and formant, and the analog circuit
+// models - Drive is the level into a circuit, Morph the response of the multimode ones. A circuit
 // has its own saturation and its own oversampling.
 //
 // MONO. With Voices at one the synth is a monosynth: a note played while another is held slides
@@ -56,7 +55,8 @@ import { defineDevice } from '../descriptor.mjs';
 import { at } from '../dsp/control.mjs';
 import { Adsr } from '../dsp/adsr.mjs';
 import { BlepLine } from '../dsp/blep.mjs';
-import { DRIVEN_MODES, FILTER_MODES, MORPHING_MODES, MultiFilter, OPENING_MODES } from '../dsp/filters.mjs';
+import { ANALOG_MORPHING } from '../dsp/analog.mjs';
+import { DRIVEN_MODES, FILTER_MODES, MultiFilter } from '../dsp/filters.mjs';
 import { midiToHz } from '../dsp/voice.mjs';
 import { Character, CharacterVoice } from '../dsp/character.mjs';
 import { LivePitch, sweepFactor, sweepNext } from '../dsp/livepitch.mjs';
@@ -161,13 +161,10 @@ export const ANALOG = defineDevice({
     { id: 'resonance', name: 'Resonance', min: 0, max: 1, default: 0.2, group: ANALOG_FILTER_GROUP },
     { id: 'drive', name: 'Drive', min: 1, max: 8, default: 1, unit: 'x', group: ANALOG_FILTER_GROUP,
       active: { param: 'filter.type', is: [...DRIVEN_MODES] },
-      description: 'Level into the circuit. Higher saturates its stages, and the resonance with them. On notches a loud notch tightens and saturates.' },
+      description: 'Level into the circuit. Higher saturates its stages, and the resonance with them.' },
     { id: 'morph', name: 'Morph', min: 0, max: 1, default: 0, group: ANALOG_FILTER_GROUP,
-      active: { param: 'filter.type', is: [...MORPHING_MODES] },
-      description: 'The response of the two-pole circuits: lowpass, bandpass, highpass from left to right. On statevar the middle is a notch. On formant, the vowel from back (oo, oh) to front (ee, eh). On notches, the ratio between neighboring notches: 1.2 at zero, 1.61 in the middle, an octave at one.' },
-    { id: 'open', name: 'Open', min: 0, max: 1, default: 0.5, group: ANALOG_FILTER_GROUP,
-      active: { param: 'filter.type', is: [...OPENING_MODES] },
-      description: 'On formant, the vowel from closed (oo, ee) to open (ah, ae).' },
+      active: { param: 'filter.type', is: [...ANALOG_MORPHING] },
+      description: 'The response of the two-pole circuits: lowpass, bandpass, highpass from left to right. On statevar the middle is a notch.' },
     { id: 'keytrack', name: 'Key Track', min: 0, max: 1, default: 0.5, group: ANALOG_FILTER_GROUP,
       description: 'How far the cutoff follows the note: at one it moves as far as the note does, from middle C.' },
     { id: 'envamount', name: 'Env Amount', min: -96, max: 96, default: 24, unit: 'st', group: ANALOG_FILTER_GROUP,
@@ -208,7 +205,7 @@ export const ANALOG = defineDevice({
       group: ANALOG_FILTER_GROUP,
       title: 'response',
       description: 'The filter at Cutoff, Resonance and Morph, before the note and the envelope move it. Drag across for the cutoff, up for the resonance.',
-      params: { mode: 'filter.type', cutoff: 'cutoff', resonance: 'resonance', drive: 'drive', morph: 'morph', open: 'open' },
+      params: { mode: 'filter.type', cutoff: 'cutoff', resonance: 'resonance', drive: 'drive', morph: 'morph' },
       drag: { x: 'cutoff', y: 'resonance' },
     },
     {
@@ -586,7 +583,6 @@ class AnalogVoice {
       const semis = at(p.keytrack, j) * (note - ANALOG_TRACK_NOTE) + amount * fenv;
       filter.drive = at(p.drive, j);
       filter.morph = at(p.morph, j);
-      filter.open = at(p.open, j);
       filter.setCutoff(at(p.cutoff, j) * cut * Math.pow(2, semis / 12), at(p.resonance, j), mode);
       y = filter.next(x, mode);
 

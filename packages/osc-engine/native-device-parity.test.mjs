@@ -447,21 +447,13 @@ const PINNED = {
   ],
   // Dry, a blend over a shift, and a blend over a shift and a formant move.
   VocalShift: [{ mix: 0 }, { mix: 0.5, pitch: 7 }, { mix: 0.3, pitch: -5, formant: 3 }],
-  // Every circuit model and the vowel at the ends of its controls: singing and driven hard low
-  // down, wide open and nearly singing, and shut at the bottom with a morph all the way over; and
-  // the vowel at the corners of its plane.
-  Filter: [
-    ...DRIVEN_MODES.flatMap((name) => [
-      { mode: FILTER_MODES.indexOf(name), cutoff: 300, resonance: 1, drive: 8, morph: 0.7, open: 0.9 },
-      { mode: FILTER_MODES.indexOf(name), cutoff: 18000, resonance: 0.95, drive: 1, morph: 0.25, open: 0.1 },
-      { mode: FILTER_MODES.indexOf(name), cutoff: 20, resonance: 0, drive: 4, morph: 1, open: 0 },
-    ]),
-    ...[[0, 0], [1, 0], [0, 1], [1, 1], [0.5, 0.5]].map(([morph, open]) => ({ mode: FILTER_MODES.indexOf('formant'), cutoff: 2000, resonance: 0.8, drive: 3, morph, open })),
-    // The notch bank static: every spacing, wide and narrow, clean and grabbing, and at the top
-    // where its notches fade out.
-    ...[0, 0.5, 1].flatMap((morph) => [0, 1].flatMap((resonance) => [1, 6].map((drive) => ({ mode: FILTER_MODES.indexOf('notches'), cutoff: 110, resonance, drive, morph })))),
-    { mode: FILTER_MODES.indexOf('notches'), cutoff: 9000, resonance: 0.9, drive: 2, morph: 1 },
-  ],
+  // Every circuit model at the ends of its controls: singing and driven hard low down, wide open
+  // and nearly singing, and shut at the bottom with a morph all the way over.
+  Filter: DRIVEN_MODES.flatMap((name) => [
+    { mode: FILTER_MODES.indexOf(name), cutoff: 300, resonance: 1, drive: 8, morph: 0.7 },
+    { mode: FILTER_MODES.indexOf(name), cutoff: 18000, resonance: 0.95, drive: 1, morph: 0.25 },
+    { mode: FILTER_MODES.indexOf(name), cutoff: 20, resonance: 0, drive: 4, morph: 1 },
+  ]),
   // Always-glide, with a glide long enough to still be moving when the chords change.
   Wavetable: [{ 'glide': 0.05, 'glide.mode': 1 }, { 'glide': 0.05, 'glide.mode': 0 }],
   // Every color, filtered and narrowed so the tone and width paths run too, and the digital
@@ -554,10 +546,6 @@ const PINNED = {
     ...[0, 1, 2, 3].map((shape) => ({ 'osc1.shape': shape, 'osc2.shape': 3 - shape, 'osc1.width': 0.2, 'osc2.width': 0.9, sync: 1, 'osc2.semi': 7, sub: 0.5, noise: 0.2 })),
     ...ANALOG_FILTER_TYPES.map((_, type) => ({ 'filter.type': type, resonance: 1, drive: 8, cutoff: 300, envamount: 60, morph: 0.7 })),
     ...ANALOG_FILTER_TYPES.map((_, type) => ({ 'filter.type': type, resonance: 0.5, morph: 0.4, cutoff: 2000 })),
-    // The vowel at the corners of its plane, under the filter envelope.
-    ...[[0, 0], [1, 0], [0, 1], [1, 1]].map(([morph, open]) => ({ 'filter.type': ANALOG_FILTER_TYPES.indexOf('formant'), resonance: 0.85, drive: 4, morph, open })),
-    // The notch bank at three spacings, under the filter envelope, clean and driven.
-    ...[[0, 1], [0.5, 5], [1, 1]].map(([morph, drive]) => ({ 'filter.type': ANALOG_FILTER_TYPES.indexOf('notches'), resonance: 0.8, drive, morph, cutoff: 200 })),
     { keytrack: 1, envamount: -96, velocity: 1, cutoff: 20000 },
     { keytrack: 0, envamount: 96, velocity: 0, cutoff: 20, 'fenv.attack': 0.01, 'fenv.decay': 0.02 },
     { voices: 1, glide: 0.03, drift: 1 },
@@ -595,11 +583,6 @@ const PINNED = {
     { attack: 0.005, wash: 1, shimmer: 1, size: 0, feedback: 0 },
     { attack: 0.005, wash: 0.7, shimmer: 0.5, size: 1, width: 1, feedback: 0 },
     ...ANALOG_FILTER_TYPES.map((_, type) => ({ attack: 0.005, 'filter.type': type, resonance: 1, drive: 8, cutoff: 600 })),
-    // Morph on a two-pole circuit, and the vowel at the corners of its plane.
-    { attack: 0.005, 'filter.type': ANALOG_FILTER_TYPES.indexOf('sallen'), resonance: 0.7, morph: 0.8 },
-    ...[[0, 0], [1, 0], [0, 1], [1, 1]].map(([morph, open]) => ({ attack: 0.005, 'filter.type': ANALOG_FILTER_TYPES.indexOf('formant'), resonance: 0.85, drive: 4, cutoff: 2000, morph, open })),
-    // The notch bank at three spacings, clean and driven.
-    ...[[0, 1], [0.5, 5], [1, 1]].map(([morph, drive]) => ({ attack: 0.005, 'filter.type': ANALOG_FILTER_TYPES.indexOf('notches'), resonance: 0.8, drive, morph, cutoff: 200 })),
     { attack: 0.005, release: 0.01, voices: 2, level: 1 },
   ],
   // The ends of every part: the most sweep on the longest pulse, all-noise click, the most drive,
@@ -1268,8 +1251,6 @@ const PATCHED = [
   { id: 'Drum', param: 'level' },
   { id: 'Analog', param: 'cutoff' },
   { id: 'Analog', param: 'mix' },
-  { id: 'Analog', param: 'morph', pin: { 'filter.type': 13, resonance: 0.8, cutoff: 3000 } },
-  { id: 'Analog', param: 'open', pin: { 'filter.type': 13, resonance: 0.8, cutoff: 3000 } },
   { id: 'Spring', param: 'drive' },
   { id: 'Spring', param: 'shake' },
   { id: 'Pluck', param: 'level' },
@@ -1280,8 +1261,6 @@ const PATCHED = [
   { id: 'Drone', param: 'cutoff', pin: { attack: 0.005 } },
   { id: 'Drone', param: 'level', pin: { attack: 0.005 } },
   { id: 'Drone', param: 'shape', pin: { attack: 0.005 } },
-  { id: 'Drone', param: 'morph', pin: { attack: 0.005, 'filter.type': 13, resonance: 0.8 } },
-  { id: 'Drone', param: 'open', pin: { attack: 0.005, 'filter.type': 13, resonance: 0.8 } },
 ];
 
 for (const { id, param, pin = {} } of PATCHED) {
@@ -1371,49 +1350,6 @@ for (const name of DRIVEN_MODES) {
     const browser = runBrowserSwept(device, { values, input, frames, notes: [], channels: 2, sweptId: 'cutoff', swept });
     const { rmsA } = compare('Filter', `${name} with its cutoff swept at audio rate`, native, browser);
     assert.ok(rmsA > 1e-3, `Filter ${name}: nothing came out`);
-  });
-}
-
-// The notch bank with its spacing and its width moved at audio rate, clean and driven - the
-// ripping sound: six notches, the depths, the fade, the makeup and the grab recomputed per sample
-// on both engines. (Its cutoff swept is in the driven-modes loop above.)
-for (const id of ['morph', 'resonance']) {
-  for (const drive of [1, 6]) {
-    test(`Filter's notches follows its ${id} swept at audio rate the same on both engines, at drive ${drive}`, { skip: compiler ? false : 'no clang++' }, () => {
-      const binary = buildHarness(devices);
-      const { device } = devices.find((d) => d.id === 'Filter');
-      const frames = BLOCK * 24;
-      const index = device.params.findIndex((p) => p.id === id);
-      const swept = sweptValues(device.params[index], frames);
-      const file = writeFile(path.join(WORK, `Filter-notches-${id}-${drive}-swept.f32`), swept);
-      const pin = { mode: FILTER_MODES.indexOf('notches'), cutoff: 120, resonance: 0.85, drive, morph: 0.5 };
-      const values = device.params.map((p) => (p.id in pin ? pin[p.id] : p.default));
-      const input = testSignal(frames, 2);
-      const native = runNative(binary, { id: 'Filter', values, input, frames, moving: [{ param: index, file }] });
-      const browser = runBrowserSwept(device, { values, input, frames, notes: [], channels: 2, sweptId: id, swept });
-      const { rmsA } = compare('Filter', `notches with its ${id} swept at audio rate, drive ${drive}`, native, browser);
-      assert.ok(rmsA > 1e-3, `Filter notches ${id}: nothing came out`);
-    });
-  }
-}
-
-// The vowel moved at audio rate along both of its axes, ringing and driven: the bilinear blend,
-// the trim and the saturation limits recomputed per sample on both engines.
-for (const id of ['morph', 'open']) {
-  test(`Filter's formant follows its ${id} swept at audio rate the same on both engines`, { skip: compiler ? false : 'no clang++' }, () => {
-    const binary = buildHarness(devices);
-    const { device } = devices.find((d) => d.id === 'Filter');
-    const frames = BLOCK * 24;
-    const index = device.params.findIndex((p) => p.id === id);
-    const swept = sweptValues(device.params[index], frames);
-    const file = writeFile(path.join(WORK, `Filter-formant-${id}-swept.f32`), swept);
-    const pin = { mode: FILTER_MODES.indexOf('formant'), cutoff: 900, resonance: 0.9, drive: 5, morph: 0.3, open: 0.6 };
-    const values = device.params.map((p) => (p.id in pin ? pin[p.id] : p.default));
-    const input = testSignal(frames, 2);
-    const native = runNative(binary, { id: 'Filter', values, input, frames, moving: [{ param: index, file }] });
-    const browser = runBrowserSwept(device, { values, input, frames, notes: [], channels: 2, sweptId: id, swept });
-    const { rmsA } = compare('Filter', `formant with its ${id} swept at audio rate`, native, browser);
-    assert.ok(rmsA > 1e-3, `Filter formant ${id}: nothing came out`);
   });
 }
 

@@ -66,7 +66,7 @@
 
 import { defineDevice } from '../descriptor.mjs';
 import { at } from '../dsp/control.mjs';
-import { DcBlocker, DRIVEN_MODES, FILTER_MODES, MORPHING_MODES, MultiFilter, OPENING_MODES } from '../dsp/filters.mjs';
+import { DcBlocker, DRIVEN_MODES, FILTER_MODES, MultiFilter } from '../dsp/filters.mjs';
 import { DelayLine } from '../dsp/reverb.mjs';
 import { CLOCKED_MODES, ClockedLine } from '../dsp/clockeddelay.mjs';
 import { midiToHz } from '../dsp/voice.mjs';
@@ -300,13 +300,7 @@ export const DRONE = defineDevice({
     { id: 'resonance', name: 'Resonance', min: 0, max: 1, default: 0.2, group: DRONE_TONE },
     { id: 'drive', name: 'Drive', min: 1, max: 8, default: 1.5, unit: 'x', group: DRONE_TONE,
       active: { param: 'filter.type', is: [...DRIVEN_MODES] },
-      description: 'Level into the circuit. Higher saturates its stages. On notches a loud notch tightens and saturates.' },
-    { id: 'morph', name: 'Morph', min: 0, max: 1, default: 0, group: DRONE_TONE,
-      active: { param: 'filter.type', is: [...MORPHING_MODES] },
-      description: 'The response of the two-pole circuits: lowpass, bandpass, highpass from left to right. On statevar the middle is a notch. On formant, the vowel from back (oo, oh) to front (ee, eh). On notches, the ratio between neighboring notches: 1.2 at zero, 1.61 in the middle, an octave at one.' },
-    { id: 'open', name: 'Open', min: 0, max: 1, default: 0.5, group: DRONE_TONE,
-      active: { param: 'filter.type', is: [...OPENING_MODES] },
-      description: 'On formant, the vowel from closed (oo, ee) to open (ah, ae).' },
+      description: 'Level into the circuit. Higher saturates its stages.' },
 
     { id: 'noise', name: 'Noise', min: 0, max: 1, default: 0.12, group: DRONE_NOISE,
       description: 'A band of noise around each oscillator\'s pitch.' },
@@ -350,7 +344,7 @@ export const DRONE = defineDevice({
       group: DRONE_TONE,
       title: 'response',
       description: 'The filter at Cutoff and Resonance, before the envelope and Motion move it. Drag across for the cutoff, up for the resonance.',
-      params: { mode: 'filter.type', cutoff: 'cutoff', resonance: 'resonance', drive: 'drive', morph: 'morph', open: 'open' },
+      params: { mode: 'filter.type', cutoff: 'cutoff', resonance: 'resonance', drive: 'drive' },
       drag: { x: 'cutoff', y: 'resonance' },
     },
   ],
@@ -362,7 +356,6 @@ export const DRONE = defineDevice({
 const DRONE_RAMPED = Object.freeze([
   'shape', 'sub', 'cross', 'feedback', 'envfm', 'cutoff', 'resonance', 'drive', 'noise', 'motion',
   'delay.time', 'delay.feedback', 'delay.mod', 'delay.mix', 'wash', 'shimmer', 'width', 'level',
-  'morph', 'open',
 ]);
 const R_SHAPE = 0;
 const R_SUB = 1;
@@ -382,9 +375,7 @@ const R_WASH = 14;
 const R_SHIMMER = 15;
 const R_WIDTH = 16;
 const R_LEVEL = 17;
-const R_MORPH = 18;
-const R_OPEN = 19;
-const DRONE_RAMP_COUNT = 20;
+const DRONE_RAMP_COUNT = 18;
 
 // --- small parts ------------------------------------------------------------------------------
 
@@ -893,8 +884,6 @@ class DroneVoice {
     const octaves = motion * DRONE_MOTION_OCTAVES * mCut - envfm * (1 - e) * DRONE_ENV_OCTAVES;
     const filter = this.filter;
     filter.drive = c[R_DRIVE];
-    filter.morph = c[R_MORPH];
-    filter.open = c[R_OPEN];
     const cut = on ? cv.cutoffRatio[0] : 1;
     filter.setCutoff(c[R_CUTOFF] * cut * Math.pow(2, octaves), c[R_RESONANCE], s.type);
     let y = filter.next(x, s.type);

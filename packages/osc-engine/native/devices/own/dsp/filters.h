@@ -10,7 +10,6 @@
 
 #include "own/pd-own.h"
 #include "own/dsp/analog.h"
-#include "own/dsp/notch-tables.h"
 
 namespace pd_own {
 
@@ -27,7 +26,7 @@ enum FilterMode {
   kBandpass12, kBandpass24,
   kModeNotch, kModePeak,
   kLadder,
-  kComb, kAllpassMode, kFormant, kNotchBank,
+  kComb, kAllpassMode, kFormant,
   // The circuit models after the ladder, in ANALOG_MODELS' order.
   kModeDiode, kModeSallen, kModeStatevar, kModeCmos, kModeOta, kModePolar, kModeDiodePair,
   kFilterModeCount,
@@ -48,107 +47,17 @@ inline int analogOfMode(int mode) {
   }
 }
 
-/**
- * The vowel plane the formant mode moves over (the browser's VOWEL_GRID): rows from closed to
- * open, each back then front, each vowel five peaks as frequency, bandwidth and level in dB.
- * Frequencies and bandwidths from Klatt, "Software for a cascade/parallel formant synthesizer",
- * JASA 67(3), 1980, Tables I and II; levels what that paper's cascade branch gives each peak.
- */
-constexpr int kFormantPeaks = 5;
-constexpr int kVowelRows = 3;
-struct Vowel { double hz[kFormantPeaks]; double bw[kFormantPeaks]; double db[kFormantPeaks]; };
-constexpr Vowel kVowelGrid[kVowelRows][2] = {
-  { { { 320, 900, 2200, 3300, 3750 }, { 65, 110, 140, 250, 200 }, { 0, -11.1, -29.9, -44.4, -52.0 } },     // oo
-    { { 290, 2070, 2960, 3300, 3750 }, { 60, 200, 400, 250, 200 }, { 0, -14.6, -15.3, -13.8, -25.6 } } },  // ee
-  { { { 540, 1100, 2300, 3300, 3750 }, { 80, 70, 70, 250, 200 }, { 0, -1.9, -15.0, -34.5, -42.4 } },       // oh
-    { { 530, 1680, 2500, 3300, 3750 }, { 60, 90, 200, 250, 200 }, { 0, -4.6, -14.5, -23.6, -32.5 } } },    // eh
-  { { { 700, 1220, 2600, 3300, 3750 }, { 130, 70, 160, 250, 200 }, { 0, 3.5, -14.4, -22.6, -31.6 } },      // ah
-    { { 620, 1660, 2430, 3300, 3750 }, { 70, 150, 320, 250, 200 }, { 0, -6.6, -16.6, -23.0, -31.6 } } },  // ae
+/** The five vowels the formant mode sweeps through, as the first three resonances of each. */
+constexpr double kFormants[5][3] = {
+  { 270, 2290, 3010 },   // ee
+  { 530, 1840, 2480 },   // eh
+  { 730, 1090, 2440 },   // ah
+  { 570, 840, 2410 },    // oh
+  { 300, 870, 2240 },    // oo
 };
-/** Where Cutoff leaves the peaks on the table: every decade from it is a third of a decade. */
-constexpr double kFormantNeutralHz = 2000.0;
-constexpr double kFormantTopHz = 20000.0;
-/** The level the bank is trimmed to. */
-constexpr double kFormantLevel = 0.11;
-/** Where each peak's state saturates, in units of that peak's own level in the trimmed bank. */
-constexpr double kFormantHeadroom = 6.0;
-/** The narrowest a peak gets, as damping. */
-constexpr double kFormantMinDamping = 0.002;
+constexpr int kFormantCount = 5;
 
 constexpr double kMinCutoffHz = 20.0;
-
-/**
- * The notch bank (the browser's NOTCH_COUNT and what follows it): six notches in series spaced by
- * one ratio - Cutoff the lowest, Morph the ratio, Resonance the width, Drive the level into
- * them and how hard a loud one tightens.
- */
-constexpr int kNotchCount = 6;
-/** Morph's spacing: a parabola in the log of the ratio through 1.2, 1.61 in the middle, and 2. */
-constexpr double kNotchRatioClose = 1.2;
-constexpr double kNotchRatioMiddle = 1.61;
-constexpr double kNotchRatioOctave = 2.0;
-/** Resonance is the width alone, damping exponential from widest to narrowest; every notch is
- *  kNotchDepthDb deep at its center at every Resonance (see the browser's notch-shape.mjs). */
-constexpr double kNotchWidest = 2.0;
-constexpr double kNotchNarrowest = 0.25;
-constexpr double kNotchDepthDb = -60.0;
-/** Faded out from the first share of the sample rate, gone at (and never tuned past) the second. */
-constexpr double kNotchFadeFrom = 0.4;
-constexpr double kNotchTop = 0.45;
-/** The most the loudness makeup lifts the bank. */
-constexpr double kNotchMaxMakeup = 4.0;
-/** Where each notch's band state saturates, as the input level at its frequency that reaches it. */
-constexpr double kNotchHeadroom = 8.0;
-/** Resonance grab: k' = k(1 - G·q·(e - t)/e) over the threshold t, G = (drive - 1)/7, q = 1 - k/2. */
-constexpr double kNotchGrabThreshold = 0.05;
-constexpr double kNotchGrabDriveRange = 7.0;
-/** Each notch's band-state saturation: exactly linear to half the limit, then bending to it. */
-constexpr double kNotchKnee = 0.5;
-inline double notchSaturate(double x) {
-  const double a = x < 0 ? -x : x;
-  if (a <= kNotchKnee) return x;
-  const double t = (a - kNotchKnee) / (1 - kNotchKnee);
-  const double y = kNotchKnee + ((1 - kNotchKnee) * t) / (1 + t);
-  return x < 0 ? -y : y;
-}
-/** How many points the notch tables (notch-tables.h) have along Resonance and along Morph. */
-constexpr int kNotchTablePoints = 17;
-
-/** The ratio between neighboring notches at a Morph of 0..1. */
-inline double notchRatio(double morph) {
-  const double m = clamp(morph, 0.0, 1.0);
-  const double logClose = std::log(kNotchRatioClose);
-  const double bend = 2 * (std::log(kNotchRatioClose) + std::log(kNotchRatioOctave) - 2 * std::log(kNotchRatioMiddle));
-  const double slope = std::log(kNotchRatioOctave) - std::log(kNotchRatioClose) - bend;
-  return std::exp(logClose + m * (slope + m * bend));
-}
-inline double notchDamping(double r) { return kNotchWidest * std::pow(kNotchNarrowest / kNotchWidest, r); }
-/** Every notch's depth, 0..1 of the way to a full notch: sixty decibels is a thousandth left. */
-constexpr double kNotchDepth = 0.999;
-
-static_assert(sizeof(kNotchLossTable) / sizeof(double) == kNotchTablePoints * kNotchTablePoints, "notch-tables.h is the wrong size");
-
-/** The loudness makeup for a loss, as a gain, held over eleven octaves (the browser's NOTCH_BAND). */
-inline double notchMakeupFor(double loss) {
-  return std::fmin(kNotchMaxMakeup, 1 / std::sqrt(std::fmax(1 / (kNotchMaxMakeup * kNotchMaxMakeup), 1 - loss / std::log(2000.0))));
-}
-
-/** The power the bank takes out, read bilinearly from kNotchLossTable (the browser's notchLossAt). */
-inline double notchLossAt(double r, double m) {
-  const int n = kNotchTablePoints;
-  const double y = clamp(r, 0.0, 1.0) * (n - 1);
-  const double x = clamp(m, 0.0, 1.0) * (n - 1);
-  int row = static_cast<int>(std::floor(y));
-  int col = static_cast<int>(std::floor(x));
-  if (row > n - 2) row = n - 2;
-  if (col > n - 2) col = n - 2;
-  const double fy = y - row;
-  const double fx = x - col;
-  const double* t = kNotchLossTable;
-  const double top = t[row * n + col] + (t[row * n + col + 1] - t[row * n + col]) * fx;
-  const double bottom = t[(row + 1) * n + col] + (t[(row + 1) * n + col + 1] - t[(row + 1) * n + col]) * fx;
-  return top + (bottom - top) * fy;
-}
 
 /**
  * A topology-preserving state-variable filter: lowpass, highpass, bandpass and notch off the
@@ -164,15 +73,10 @@ struct Svf {
 
   /** `resonance` is 0..1, mapped so that 1 is just short of self-oscillation. */
   void setCutoff(double hz, double resonance) {
-    setDamping(hz, 2.0 - 1.98 * clamp(resonance, 0.0, 1.0));
-  }
-
-  /** Tunes to a frequency and a damping `k` (one over the Q) directly. */
-  void setDamping(double hz, double damping) {
     const double nyquist = sampleRate * 0.5;
     const double f = std::fmin(nyquist * 0.99, std::fmax(kMinCutoffHz, hz));
     g = std::tan((M_PI * f) / sampleRate);
-    k = damping;
+    k = 2.0 - 1.98 * clamp(resonance, 0.0, 1.0);
     a1 = 1.0 / (1.0 + g * (g + k));
     a2 = g * a1;
     a3 = g * a2;
@@ -344,23 +248,8 @@ struct MultiFilter {
   double combFb = 0;
   Allpass1 allpass[kAllpassStages];
   double apGain = 0;
-  // The formant mode: five bandpasses, each one's signed gain and saturation limit, the level
-  // into them, and the point on the vowel plane.
-  Svf formant[kFormantPeaks];
-  double formantGain[kFormantPeaks] = { 0, 0, 0, 0, 0 };
-  double formantLimit[kFormantPeaks] = { 1, 1, 1, 1, 1 };
-  double formantDrive = 1;
-  double front = 0;
-  double openness = 0.5;
-  double vowelGain[kVowelRows][2][kFormantPeaks] = {};
-  // The notch bank: six notch sections, each one's depth, the band states' saturation limit, the
-  // makeup gain and how hard they grab.
-  Svf notches[kNotchCount];
-  double notchDepth[kNotchCount] = { 0, 0, 0, 0, 0, 0 };
-  double notchLimit = 1;
-  double notchMakeup = 1;
-  double notchGain = 1;
-  double notchGrab = 0;
+  Svf formant[3];
+  double formantGain[3] = { 0, 0, 0 };
   // Anti-resonance: the notch's bandpass and its depth, and the sign the comb's and the
   // allpass's copies are summed with.
   Svf dip;
@@ -377,10 +266,6 @@ struct MultiFilter {
     for (auto& f : svf) f.init(sr);
     analog.init(sr);
     for (auto& f : formant) f.init(sr);
-    for (auto& f : notches) f.init(sr);
-    for (int r = 0; r < kVowelRows; ++r)
-      for (int c = 0; c < 2; ++c)
-        for (int i = 0; i < kFormantPeaks; ++i) vowelGain[r][c][i] = std::pow(10.0, kVowelGrid[r][c].db[i] / 20.0);
     combSize = static_cast<int>(std::ceil(kCombMaxSec * sr)) + 4;
     if (combSize > kCombMax) combSize = kCombMax;
     reset();
@@ -395,91 +280,11 @@ struct MultiFilter {
     combAt = 0;
     for (auto& a : allpass) a.reset();
     for (auto& f : formant) f.reset();
-    for (auto& f : notches) f.reset();
     dip.reset();
   }
 
-  void setDrive(double value) { analog.setDrive(value); formantDrive = std::fmax(0.0, value); }
-  /** The circuits' multimode response, and the formant bank's vowel from back to front. */
-  void setMorph(double value) { analog.setMorph(value); front = clamp(value, 0.0, 1.0); }
-  /** The formant bank's vowel from closed to open. */
-  void setOpen(double value) { openness = clamp(value, 0.0, 1.0); }
-
-  /**
-   * The formant bank at a point on the vowel plane (see the browser's MultiFilter#_setFormant):
-   * the four vowels round it blended bilinearly, every peak scaled by Cutoff, every bandwidth by
-   * Resonance, lifted by the square root of the narrowing and trimmed to one loudness.
-   */
-  void setFormant(double hz, double resonance) {
-    const double scale = std::cbrt(std::fmin(kFormantTopHz, std::fmax(kMinCutoffHz, hz)) / kFormantNeutralHz);
-    const double r = clamp(resonance, 0.0, 1.0);
-    const double r3 = r * r * r;
-    const double narrow = std::pow(2.0, 3 - 5 * r - 3 * r3 * r3);
-    const double lift = 1 / std::sqrt(narrow);
-    const double x = front;
-    const double down = openness * (kVowelRows - 1);
-    int row = static_cast<int>(std::floor(down));
-    if (row > kVowelRows - 2) row = kVowelRows - 2;
-    const double y = down - row;
-    const Vowel& a = kVowelGrid[row][0];
-    const Vowel& b = kVowelGrid[row][1];
-    const Vowel& c = kVowelGrid[row + 1][0];
-    const Vowel& d = kVowelGrid[row + 1][1];
-    const double* ga = vowelGain[row][0];
-    const double* gb = vowelGain[row][1];
-    const double* gc = vowelGain[row + 1][0];
-    const double* gd = vowelGain[row + 1][1];
-    const double wa = (1 - x) * (1 - y);
-    const double wb = x * (1 - y);
-    const double wc = (1 - x) * y;
-    const double wd = x * y;
-    double power = 0;
-    for (int i = 0; i < kFormantPeaks; ++i) {
-      const double center = wa * a.hz[i] + wb * b.hz[i] + wc * c.hz[i] + wd * d.hz[i];
-      const double width = wa * a.bw[i] + wb * b.bw[i] + wc * c.bw[i] + wd * d.bw[i];
-      const double level = wa * ga[i] + wb * gb[i] + wc * gc[i] + wd * gd[i];
-      power += (level * level * width) / (center * center);
-      const double k = std::fmin(2.0, std::fmax(kFormantMinDamping, (width * narrow) / center));
-      formant[i].setDamping(center * scale, k);
-      formantGain[i] = ((i & 1) ? -level : level) * lift;
-    }
-    const double trim = kFormantLevel / std::sqrt(power);
-    for (int i = 0; i < kFormantPeaks; ++i) {
-      formantGain[i] *= trim;
-      formantLimit[i] = kFormantHeadroom / (formant[i].k * lift * trim);
-    }
-  }
-
-  /**
-   * The notch bank at a cutoff and a resonance, spaced by Morph (the browser's
-   * MultiFilter#_setNotches): one damping and depth for every notch, faded at the top, and lifted
-   * back by the power it takes out of a sound level in every octave over eleven octaves.
-   */
-  void setNotches(double hz, double resonance) {
-    const double r = clamp(resonance, 0.0, 1.0);
-    const double k = notchDamping(r);
-    const double depth = kNotchDepth;
-    const double ratio = notchRatio(front);
-    const double top = sampleRate * kNotchTop;
-    const double fadeFrom = sampleRate * kNotchFadeFrom;
-    double f = std::fmax(kMinCutoffHz, hz);
-    double kept = 0;
-    for (int i = 0; i < kNotchCount; ++i) {
-      const double fade = f <= fadeFrom ? 1.0 : f >= top ? 0.0 : (top - f) / (top - fadeFrom);
-      const double d = depth * fade;
-      notchDepth[i] = d;
-      kept += d * (2 - d);
-      notches[i].setDamping(std::fmin(top, f), k);
-      f *= ratio;
-    }
-    const double loss = (notchLossAt(r, front) * kept) / (kNotchCount * depth * (2 - depth));
-    notchMakeup = notchMakeupFor(loss);
-    // Drive is the level into the bank, taken back off at its output: it changes how hard the bands
-    // saturate and grab, not how loud the passband is.
-    notchGain = notchMakeup / std::fmax(1.0, formantDrive);
-    notchLimit = kNotchHeadroom / k;
-    notchGrab = clamp((formantDrive - 1) / kNotchGrabDriveRange, 0.0, 1.0);
-  }
+  void setDrive(double value) { analog.setDrive(value); }
+  void setMorph(double value) { analog.setMorph(value); }
 
   /** Tunes whichever structure the mode uses. Cheap for the ones it does not. */
   /** The anti-resonance's notch: `depth` 0..1 at `hz`. Starts from rest whenever it comes in. */
@@ -498,7 +303,7 @@ struct MultiFilter {
     const double nyquist = sampleRate * 0.5;
     const double f = std::fmin(nyquist * 0.49, std::fmax(kMinCutoffHz, hz));
     const bool turns = mode == kComb || mode == kAllpassMode;
-    const bool dips = !turns && mode != kModeNotch && mode != kFormant && mode != kNotchBank;
+    const bool dips = !turns && mode != kModeNotch && mode != kFormant;
     setDip(dips ? anti : 0.0, f);
     combMix = 1 - 2 * (turns ? anti : 0.0);
     apMix = combMix;
@@ -529,12 +334,25 @@ struct MultiFilter {
         apGain = clamp(resonance, 0.0, 1.0) * 0.7;
         return;
       }
-      case kFormant:
-        setFormant(hz, resonance);
+      case kFormant: {
+        // The cutoff sweeps THROUGH the vowels rather than moving one of them.
+        const double at = (std::log(f / kMinCutoffHz) / std::log((nyquist * 0.49) / kMinCutoffHz))
+            * (kFormantCount - 1);
+        int lo = static_cast<int>(std::floor(at));
+        if (lo < 0) lo = 0;
+        if (lo > kFormantCount - 1) lo = kFormantCount - 1;
+        const int hi = lo + 1 > kFormantCount - 1 ? kFormantCount - 1 : lo + 1;
+        const double mix = at - lo;
+        // Narrower as the resonance goes up, which is what makes a vowel read as a vowel.
+        const double q = 0.35 + 0.6 * clamp(resonance, 0.0, 1.0);
+        for (int i = 0; i < 3; ++i) {
+          const double center = kFormants[lo][i] + (kFormants[hi][i] - kFormants[lo][i]) * mix;
+          formant[i].setCutoff(center, q);
+          // The higher resonances are quieter in a real vowel, or the bank sounds like a whistle.
+          formantGain[i] = i == 0 ? 1.0 : (i == 1 ? 0.5 : 0.25);
+        }
         return;
-      case kNotchBank:
-        setNotches(hz, resonance);
-        return;
+      }
       default:
         svf[0].setCutoff(f, resonance);
         // THE SECOND SECTION OF A CASCADE TAKES NO RESONANCE: two resonant sections in series
@@ -560,22 +378,7 @@ struct MultiFilter {
     combFb = o.combFb;
     for (int i = 0; i < kAllpassStages; ++i) allpass[i].a = o.allpass[i].a;
     apGain = o.apGain;
-    for (int i = 0; i < kFormantPeaks; ++i) {
-      formant[i].follow(o.formant[i]);
-      formantGain[i] = o.formantGain[i];
-      formantLimit[i] = o.formantLimit[i];
-    }
-    formantDrive = o.formantDrive;
-    front = o.front;
-    openness = o.openness;
-    for (int i = 0; i < kNotchCount; ++i) {
-      notches[i].follow(o.notches[i]);
-      notchDepth[i] = o.notchDepth[i];
-    }
-    notchLimit = o.notchLimit;
-    notchMakeup = o.notchMakeup;
-    notchGain = o.notchGain;
-    notchGrab = o.notchGrab;
+    for (int i = 0; i < 3; ++i) { formant[i].follow(o.formant[i]); formantGain[i] = o.formantGain[i]; }
   }
 
   /** Reads the comb line `len` samples back, interpolated, so a swept pitch glides. */
@@ -634,50 +437,9 @@ struct MultiFilter {
         return (x + y * apMix) * 0.5;
       }
       case kFormant: {
-        // Drive is the level into the peaks, and each peak's first integrator saturates at its
-        // limit, so a driven or ringing vowel growls rather than climbing without end.
-        const double u = x * formantDrive;
         double y = 0;
-        for (int i = 0; i < kFormantPeaks; ++i) {
-          Svf& f = formant[i];
-          const double v3 = u - f.ic2;
-          const double v1 = f.a1 * f.ic1 + f.a2 * v3;
-          const double v2 = f.ic2 + f.a2 * f.ic1 + f.a3 * v3;
-          const double limit = formantLimit[i];
-          f.ic1 = limit * softClip((2 * v1 - f.ic1) / limit);
-          f.ic2 = 2 * v2 - f.ic2;
-          y += v1 * f.k * formantGain[i];
-        }
-        return y;
-      }
-      case kNotchBank: {
-        // Each section takes its band out of what the one below left, d of the way to a full
-        // notch; the band state saturates at the limit, and past Drive one a loud band tightens
-        // its own notch, retuned per sample from the state the last sample left.
-        double u = x * formantDrive;
-        const double limit = notchLimit;
-        const double grab = notchGrab;
-        for (int i = 0; i < kNotchCount; ++i) {
-          Svf& f = notches[i];
-          double k = f.k, a1 = f.a1, a2 = f.a2, a3 = f.a3;
-          if (grab > 0) {
-            const double e = std::fabs(f.ic1) / limit;
-            if (e > kNotchGrabThreshold) {
-              k *= 1 - grab * (1 - 0.5 * k) * ((e - kNotchGrabThreshold) / e);
-              const double g = f.g;
-              a1 = 1 / (1 + g * (g + k));
-              a2 = g * a1;
-              a3 = g * a2;
-            }
-          }
-          const double v3 = u - f.ic2;
-          const double v1 = a1 * f.ic1 + a2 * v3;
-          const double v2 = f.ic2 + a2 * f.ic1 + a3 * v3;
-          f.ic1 = limit * notchSaturate((2 * v1 - f.ic1) / limit);
-          f.ic2 = 2 * v2 - f.ic2;
-          u -= notchDepth[i] * k * v1;
-        }
-        return u * notchGain;
+        for (int i = 0; i < 3; ++i) y += formant[i].next(x, 2) * formantGain[i];
+        return y * 1.4;
       }
       case kHighpass12:
         return svf[0].next(x, 1);

@@ -119,7 +119,6 @@ constexpr double kPi = 3.141592653589793;
 constexpr int kRamped[] = {
   ids::shape, ids::sub, ids::cross, ids::feedback, ids::envfm, ids::cutoff, ids::resonance, ids::drive, ids::noise, ids::motion,
   ids::delay_time, ids::delay_feedback, ids::delay_mod, ids::delay_mix, ids::wash, ids::shimmer, ids::width, ids::level,
-  ids::morph, ids::open,
 };
 constexpr int R_SHAPE = 0;
 constexpr int R_SUB = 1;
@@ -139,9 +138,7 @@ constexpr int R_WASH = 14;
 constexpr int R_SHIMMER = 15;
 constexpr int R_WIDTH = 16;
 constexpr int R_LEVEL = 17;
-constexpr int R_MORPH = 18;
-constexpr int R_OPEN = 19;
-constexpr int kRampCount = 20;
+constexpr int kRampCount = 18;
 
 /** The soft clip every loop writes through (drone.mjs's droneClip). */
 inline double clip(double x) {
@@ -638,8 +635,6 @@ struct Voice {
 
     const double octaves = motion * kMotionOctaves * mCut - envfm * (1 - e) * kEnvOctaves;
     filter.setDrive(c[R_DRIVE]);
-    filter.setMorph(c[R_MORPH]);
-    filter.setOpen(c[R_OPEN]);
     const double cut = on ? cv.cutoffRatio[0] : 1;
     filter.setCutoff(c[R_CUTOFF] * cut * std::pow(2.0, octaves), c[R_RESONANCE], s.type);
     double y = filter.next(x, s.type);

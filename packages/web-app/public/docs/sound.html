@@ -90,40 +90,9 @@ pulse: note("e1*8").synth("Braids").param("Shape", "'Saw Sub'")
           <code>diodepair</code> has a squelchy peak. Below 0, down to -1, the <code>Resonance</code> notches
           instead of ringing: <code>.param("Resonance", -0.6)</code> dips the response at the cutoff, all
           the way at -1. On <code>comb</code> and
-          <code>allpass</code> the peaks turn into notches; <code>notch</code>, <code>formant</code> and
-          <code>notches</code> stay as they are at 0.
+          <code>allpass</code> the peaks turn into notches; <code>notch</code> and <code>formant</code> stay as
+          they are at 0.
         </p>
-        <p>
-          <code>formant</code> is a vowel: five peaks at the resonances of a voice, which stay put while the
-          note moves. <code>Morph</code> places it from back (oo, oh) to front (ee, eh) and <code>Open</code> from
-          closed (oo, ee) to open (ah, ae); anywhere between is a vowel too, and moving either glides from one
-          to the next. <code>Cutoff</code> is the size of the mouth: at 2 kHz the peaks sit where an adult
-          voice has them, and every decade above or below moves them all a third of a decade, from about a
-          fifth of that to about twice. <code>Resonance</code> narrows the peaks, a voice at about the middle,
-          ringing and whistling at the top, and <code>Drive</code> saturates them into a growl.
-        </p>
-        <p>
-          <code>notches</code> is six notches in series, each the same ratio above the last.
-          <code>Cutoff</code> is the lowest and moves them all together; <code>Morph</code> is the ratio,
-          1.2 at 0, 1.61 in the middle and an octave at 1. On a plain tone each notch takes out a
-          harmonic as it passes, and the harmonics left standing between them sound like the peaks of a
-          voice, so moving the cluster talks: slowly it says "wow" and "yi", moved fast by an envelope or
-          an audio-rate signal it rips. At 1.61 a sweep crosses a harmonic series one harmonic at a time.
-          Every notch is sixty decibels deep, so a harmonic in one is gone. <code>Resonance</code> is how
-          wide they are: at 0 each spans about two octaves and close together they make one broad, deep
-          scoop; at 1 each is about a quarter of its frequency across and the harmonics between them
-          stay. The level is held so a broad sound comes out about as loud at any width.
-          <code>Drive</code> is the level into the notches: past 1, a notch with a loud harmonic in it
-          tightens round it and its band saturates, so loud notes growl and push through. Notches past
-          the top of the range fade out rather than folding back down.
-        </p>
-        <pre data-run><code>voice: note("c2 ~ eb2 g1").synth("FM")
-  .fx("Distort").param("Mode", "asym").param("Drive", "24db").param("Auto Gain", 1)
-  .fx("Filter").param("Mode", "notches").param("Resonance", 0.4).param("Morph", 0.5)
-  .param("Cutoff", env({ attack: 0.01, decay: 0.4, sustain: 0.1 }).range(0.2, 0.55)).postgain(0.4)</code></pre>
-        <pre data-run><code>talk: note("c2*4").synth("Analog").param("Filter Type", "lowpass").param("Cutoff", 0.9)
-  .fx("Filter").param("Mode", "formant").param("Resonance", 0.6)
-  .param("Morph", sine(0.5).range(0, 1)).param("Open", saw(0.25).range(0, 1)).postgain(0.6)</code></pre>
         <pre data-run><code>acid: note("c2 c2 c3 &lt;eb2 g2&gt; c2 bb1 c3 f2").synth("Wavetable")
   .fx("Filter").param("Mode", "diode").param("Resonance", 0.85).param("Drive", 3)
   .param("Cutoff", saw(2).range(0.25, 0.6)).postgain(0.5)</code></pre>
@@ -391,8 +360,8 @@ wood: note("c3*8").synth("Drum").preset("clave")
           an octave down and <code>Noise</code> is white. <code>Drift</code> lets each oscillator wander slightly
           out of tune. Every voice has its own filter: <code>Filter Type</code> is any of the <code>Filter</code> effect's
           modes, by the same names - lowpass, highpass and bandpass at their slopes, notch, peak, comb,
-          allpass, formant, notches, and the analog circuits - and <code>Morph</code> turns the multimode circuits toward
-          bandpass and highpass, spaces the notches, or with <code>Open</code> places the formant vowel, as on the effect; <code>Cutoff</code> and
+          allpass, formant, and the analog circuits - and <code>Morph</code> turns the multimode circuits toward
+          bandpass and highpass; <code>Cutoff</code> and
           <code>Resonance</code> set it, <code>Drive</code> pushes into a circuit, <code>Key Track</code> moves it with
           the note, and <code>Env Amount</code> is how far the filter envelope sweeps it, up or down, in
           semitones. <code>Velocity</code> is how much a harder note opens the filter further. Both envelopes are
@@ -460,8 +429,7 @@ pad: note("&lt;[c3,eb3,g3,bb3] [ab2,c3,eb3,g3]&gt;").synth("Analog").preset("pad
           <code>Attack</code> and <code>Release</code> swell each note in and out, up to a minute each, and
           <code>Env &gt; FM</code> ties <code>Cross</code> and the filter to that swell: a voice opens up as it
           comes in. Each voice has a filter (<code>Filter Type</code> is any of the <code>Filter</code> effect's
-          modes, with <code>Cutoff</code>, <code>Resonance</code>, <code>Drive</code>, <code>Morph</code> and
-          <code>Open</code>, as on the effect) and a band of noise
+          modes, with <code>Cutoff</code>, <code>Resonance</code> and <code>Drive</code>) and a band of noise
           around every oscillator's pitch (<code>Noise</code>, and <code>Noise Width</code> from a flutter to
           air). <code>Motion</code> is how far each voice's own slow modulators move its pitch, its
           <code>Cross</code>, its cutoff and its place in the stereo field; <code>Motion Rate</code> runs down to
