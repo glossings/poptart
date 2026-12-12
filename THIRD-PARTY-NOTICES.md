@@ -93,6 +93,23 @@ Used by Ableton Link.
 
 License: Boost Software License 1.0.
 
+## Measured from recordings
+
+### VocalSet: A Singing Voice Dataset
+
+Julia Wilkins, Prem Seetharaman, Alison Wahl and Bryan Pardo, 2018.
+https://doi.org/10.5281/zenodo.1442513
+
+The Choir synth's singers. `packages/web-engine/build/choir/measure-singers.mjs` measures each
+singer's spectral envelope, breath and pitch movement from the dataset's held notes (VocalSet 1.1,
+`long_tones/straight` and `long_tones/pp`) and writes the measurements as tables:
+`packages/web-engine/src/devices/choir-data.mjs` and
+`packages/osc-engine/native/devices/own/dsp/choir-data.h`. No recording is included; the tables
+are derived from them.
+
+License: Creative Commons Attribution 4.0 International,
+https://creativecommons.org/licenses/by/4.0/
+
 ## Shipped sounds
 
 The two sample packs under `packages/web-engine/public/packs/` are rendered from Poptart's own

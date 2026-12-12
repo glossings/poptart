@@ -26,6 +26,7 @@ const COUNTS = [
   ['Wavetable', 'Osc 2 Unison'], ['Wavetable', 'Sub Octave'], ['Formant', 'Count'],
   ['Additive', 'Partials'], ['Drone', 'Stack'], ['Stutter', 'Repeats'], ['Stutter', 'Seed'],
   ['Looper', 'Slot'], ['Chorus', 'Voices'], ['Phaser', 'Stages'], ['Rings', 'Polyphony'],
+  ['Choir', 'Singers'],
 ];
 
 const webDevice = (id) => DEVICES.find((d) => d.id === id);

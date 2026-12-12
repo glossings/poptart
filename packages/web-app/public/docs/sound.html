@@ -43,6 +43,7 @@
           <tr><td><code>Noise</code></td><td>noise in eleven colors, from white to brown and on to velvet, crackle, digital, stepped, chaos and band</td></tr>
           <tr><td><code>Formant</code></td><td>a spectral peak that stays put while the note moves: VOSIM pulse trains, or a driven impulse fired every cycle</td></tr>
           <tr><td><code>Additive</code></td><td>up to sixty-four sine partials a voice, shaped by a slope, the balance of odd and even, a stretch toward bells, damping that darkens each note as it rings, a spectrum you draw as a named shape, and a movable peak that can latch partials</td></tr>
+          <tr><td><code>Choir</code></td><td>a choir resynthesized from twenty real singers: each note sung by a section chosen by its register, in five vowels that morph, at a normal or soft dynamic, with each singer's own breath and wobble</td></tr>
           <tr><td><code>Analog</code></td><td>two drifting oscillators, a sub and noise through an analog filter circuit with its own envelope on every voice: acid lines, basses, leads, pads, brass and strings (one voice is a monosynth)</td></tr>
           <tr><td><code>Acid</code></td><td>an acid bassline voice modeled from its circuit: saw or square into a diode ladder, with the accent sweep and the slide (monophonic)</td></tr>
           <tr><td><code>Drone</code></td><td>stacks of free-running oscillators tuned into chords and modulating each other, swelling in and out, through a worn delay and a diffuse wash whose output comes back as frequency modulation into every voice</td></tr>
@@ -474,6 +475,21 @@ ruin: note("&lt;d2 a1&gt;").slow(8).synth("Drone").preset("ruin").param("Shimmer
   .param("Peak", sine(0.1).range(0.02, 0.3))
   .param("Focus", 0.6)
   .param("Lock", "1 0 0 0 0 0 0 0").postgain(0.6)</code></pre>
+
+        <h3 id="choir">Choir: vowels and singers</h3>
+        <p>
+          Each note is sung by a section picked by its register: basses up to E3, tenors up to C#4, altos
+          up to G#4, sopranos above. <code>Singers</code> is how many sing each note. <code>Vowel</code> is
+          a, e, i, o or u, and takes a pattern; a new vowel takes <code>Morph</code> to arrive.
+          <code>Soft</code> moves from the singers at a normal dynamic to the same singers singing softly.
+          <code>Detune</code>, <code>Vibrato</code>, <code>Wobble</code> and <code>Scatter</code> set how far
+          apart the singers are in pitch, how much they waver and how loosely they come in. The singers
+          are measured from <a href="https://doi.org/10.5281/zenodo.1442513" target="_blank" rel="noopener">VocalSet</a>
+          (Wilkins, Seetharaman, Wahl and Pardo, CC BY 4.0).
+        </p>
+        <pre data-run><code>choir: note("&lt;[d3,a3,f#4,d5] [b2,a3,f#4,d5] [g2,b3,g4,d5] [a2,a3,e4,c#5]&gt;").slow(2)
+  .synth("Choir").param("Vowel", "&lt;a o u o&gt;")
+  .fx("Reverb").param("Mix", 0.3)</code></pre>
 
         <h2 id="params">Controls</h2>
         <p>

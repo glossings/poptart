@@ -57,6 +57,7 @@ import { GranularSynth } from '../web-engine/src/devices/granular.mjs';
 import { NoiseSynth } from '../web-engine/src/devices/noise.mjs';
 import { FormantSynth } from '../web-engine/src/devices/formant.mjs';
 import { AdditiveSynth } from '../web-engine/src/devices/additive.mjs';
+import { ChoirSynth } from '../web-engine/src/devices/choir.mjs';
 import { ANALOG, ANALOG_FILTER_TYPES, AnalogSynth } from '../web-engine/src/devices/analog.mjs';
 import { KickSynth } from '../web-engine/src/devices/kick.mjs';
 import { parseShapePoints, sampleShapeTable } from '../pattern-core/src/shape.mjs';
@@ -115,6 +116,7 @@ const PROCESSORS = {
   Noise: NoiseSynth,
   Formant: FormantSynth,
   Additive: AdditiveSynth,
+  Choir: ChoirSynth,
   Analog: AnalogSynth,
   Kick: KickSynth,
   Hat: HatSynth,
@@ -406,7 +408,7 @@ function testSignal(frames, channels = 2, seed = 7, keyed = true) {
 // A Pluck string rings past its release, and its voice is freed only once it is silent.
 // GrainEcho's shortest echo is 10 ms, its default 250 ms: long enough for that, and the grains fed back.
 // Grit's noise hangs on after the input's gap for as long as Noise Decay says: long enough to hear that.
-const LONG_RUN = { Grit: BLOCK * 96, Character: BLOCK * 240, VocalShift: BLOCK * 240, Stutter: BLOCK * 240, Spring: BLOCK * 240, Pluck: BLOCK * 240, GrainEcho: BLOCK * 1200 };
+const LONG_RUN = { Grit: BLOCK * 96, Character: BLOCK * 240, VocalShift: BLOCK * 240, Stutter: BLOCK * 240, Spring: BLOCK * 240, Pluck: BLOCK * 240, GrainEcho: BLOCK * 1200, Choir: BLOCK * 240 };
 
 // Settings a device is always ALSO played at, on top of its defaults and the seeded draws: a
 // mode the draws may never land on, with whatever it depends on turned up. Each is the defaults
@@ -537,6 +539,19 @@ const PINNED = {
     { partials: 24, peak: 5, focus: 1, tilt: 0 },
     { partials: 24, peak: 5.4, focus: 1, damp: 0.5, odd: 0.5 },
     { partials: 12, peak: 30, focus: 0.6, stretch: 0.03 },
+  ],
+  // Quick to speak, so the run hears the singers rather than their entries; every vowel; soft and
+  // breathy with a full section; one singer alone in the middle; the vowel changing at once; and
+  // the ensemble controls at their tops.
+  Choir: [
+    { 'ampenv.attack': 0.01, scatter: 0 },
+    { 'ampenv.attack': 0.01, scatter: 0.01, vowel: 1 },
+    { 'ampenv.attack': 0.01, vowel: 2, morph: 0 },
+    { 'ampenv.attack': 0.02, vowel: 3, soft: 0.5 },
+    { 'ampenv.attack': 0.01, vowel: 4, soft: 1, singers: 8, breath: 2 },
+    { 'ampenv.attack': 0.01, singers: 1, width: 0, scatter: 0 },
+    { 'ampenv.attack': 0.01, detune: 30, vibrato: 50, wobble: 2, width: 1 },
+    { 'ampenv.attack': 0.01, glide: 0.05, voices: 1 },
   ],
   // Every preset it ships; every shape on both oscillators with sync, sub and noise; each filter
   // type at the top of Resonance and Drive; the ends of Key Track and Env Amount; and one voice
@@ -891,7 +906,7 @@ for (const one of devices.filter((d) => !STOCK_NODES.has(d.id))) {
 // spread alone, tracking alone, and all three between.
 
 /** The synths character() reaches, and what it reaches in them (see each synth's header). */
-const CHARACTERFUL = ['Analog', 'FM', 'Wavetable', 'Additive', 'Acid', 'Formant', 'Pluck', 'Granular', 'Noise', 'Kick', 'Drum', 'Kit', 'Hat', 'Drone'];
+const CHARACTERFUL = ['Analog', 'FM', 'Wavetable', 'Additive', 'Choir', 'Acid', 'Formant', 'Pluck', 'Granular', 'Noise', 'Kick', 'Drum', 'Kit', 'Hat', 'Drone'];
 
 const CHARACTER_SETTINGS = [
   { seed: 12345, drift: 1, spread: 1, tracking: 1 },
@@ -1391,7 +1406,7 @@ test('Analog ends every note when Voices changes with notes held, the same on bo
 // synth's Glide and carries its envelopes on, overlapping or not, on every synth with a Glide. The
 // browser's side is spec'd in web-engine/slide.test.mjs; this holds the desktop's to it.
 
-const SLIDERS = ['FM', 'Wavetable', 'Formant', 'Additive', 'Analog', 'Acid'];
+const SLIDERS = ['FM', 'Wavetable', 'Formant', 'Additive', 'Choir', 'Analog', 'Acid'];
 const SLIDES = [
   { what: 'sliding legato', notes: [
     { frame: 0, note: 48, velocity: 0.9 },
@@ -3249,6 +3264,7 @@ const BENT_HITS = [
 const BENT = [
   { id: 'Acid', notes: [{ frame: 0, note: 45, velocity: 0.9 }, { frame: BLOCK * 34 + 90, note: 45, velocity: 0 }] },
   { id: 'Additive', notes: BENT_HELD },
+  { id: 'Choir', notes: BENT_HELD, pin: { 'ampenv.attack': 0.01, scatter: 0 } },
   { id: 'Drone', notes: BENT_HELD, pin: { attack: 0.05 } },
   { id: 'Drum', notes: BENT_HITS },
   { id: 'Formant', notes: BENT_HELD },
