@@ -288,6 +288,21 @@ test('the grid is deterministic, so a re-asked window is the same window', () =>
   shutdown(rig);
 });
 
+test('the grid carries the cells of a drawn row as the track reads them, rests too, under .rib()', () => {
+  const rig = makeRig();
+  const code = '$: seq("0 . 0.4:4 . 0.7 . . . 0.2 . . . 0.5:6 . . .").rib(0, 1).synth("Analog")';
+  const result = rig.evaluator.evaluate(code);
+  const grid = result.tracks[0].grid;
+  const cells = (g) => g.probed.map((p) => [p.start, p.end, p.locs[0][0]]);
+  assert.ok(grid[0].probed.length > 12, 'a cell a step of the bar, the rests too');
+  assert.deepEqual(cells(grid[1]), cells(grid[0]), 'bar 0 again every bar');
+  assert.deepEqual(cells(grid[5]), cells(grid[0]));
+  assert.ok(grid[0].probed.some((p) => p.locs[0][0] === code.indexOf('. 0.4') - result.tracks[0].start), 'the rest after the first hit is a cell');
+  const plain = rig.evaluator.evaluate('$: n("0 1")').tracks[0].grid;
+  assert.equal(plain[0].probed, undefined, 'nothing is shipped for a track with no drawn row');
+  shutdown(rig);
+});
+
 test('a grid can be built for a pattern with no clock at all', () => {
   const sig = patternCore.s('bd*2');
   const grid = highlightGrid(patternCore, sig, 0, 100, 0, 2, null);

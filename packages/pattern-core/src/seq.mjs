@@ -139,8 +139,12 @@ export function seqTimeline(text, mono = false, live = {}) {
   const source = [];
   const starts = [];
   const notes = [];
+  // Every step of the pass as a one-step hit - or, pushed, a hit as long as it is - on the step it
+  // is drawn on: what a ruler's playhead reads the row's place by (see widgets.mjs's seqWidget).
+  const probe = [];
   loop.forEach((s, j) => {
     const at = place.length;
+    probe.push({ index: mono ? at : j, length: mono && s.kind === 'on' ? s.length : 1, value: s.kind === 'on' ? s.value : 0, at: s.at });
     const len = mono && s.kind === 'on' ? s.length : 1;
     for (let k = 0; k < len; k++) {
       place.push(from + j);
@@ -153,7 +157,7 @@ export function seqTimeline(text, mono = false, live = {}) {
     if (s.repeat) for (let k = 0; k < s.length; k++) notes.push({ index: index + k, length: 1, value: s.value, at: s.at });
     else notes.push({ index, length: s.length, value: s.value, at: s.at });
   });
-  return { total, from, to, span: place.length || 1, place, source, starts, notes };
+  return { total, from, to, span: place.length || 1, place, source, starts, notes, probe };
 }
 
 /**

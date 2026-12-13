@@ -133,8 +133,33 @@ Promise.all([import('/widgets/inline-widgets.mjs'), import('/pattern-core/widget
     widgetMathMod = math;
     refoldAll();
     if (deckBCM) refoldAll(deckBCM);
+    followPerformance();
   })
   .catch((e) => logLine(`inline widgets failed to load: ${e.message}`, true));
+
+/**
+ * Performance mode and the open track, as the host has them (see pattern-core's performance-learn.mjs):
+ * told to the editors' controls, which follow a performance binding only there, and which learn only the
+ * controls of that track. Asked once, then told by the host as either changes.
+ */
+function followPerformance() {
+  api('GET', '/api/widgets/performance').then((s) => inlineWidgetsMod?.mod.setPerformanceState(s)).catch(() => {});
+  listenWidgetHardware((msg) => { if (msg?.type === 'performanceTrack') inlineWidgetsMod?.mod.setPerformanceState(msg); });
+}
+
+/** Performance mode switched on or off from the editor. */
+function togglePerformance() {
+  const on = !inlineWidgetsMod?.mod.performanceNow().on;
+  api('POST', '/api/widgets/performance', { on }).then((s) => inlineWidgetsMod?.mod.setPerformanceState(s)).catch((e) => logLine(e.message ?? String(e), true));
+  logLine(`performance mode ${on ? 'on' : 'off'}`, 'ok');
+}
+
+/** Tells the host which track's device window is open (none: null), for the open track. */
+function tellDeviceTrack() {
+  const at = devicePanelAt && !devicePanelEl.classList.contains('hidden') ? deckTrackParts(devicePanelAt.trackLabel) : null;
+  const device = at ? { deck: String(devicePanelAt.trackLabel).startsWith('b:') ? 'b' : 'a', label: at.label } : null;
+  api('POST', '/api/widgets/performance', { device }).catch(() => {});
+}
 
 // The MIDI that moves the controls drawn in the code (see pattern-core's widget-midi.mjs): one
 // stream for every editor, open while any of them has a control bound or is learning.
@@ -147,6 +172,8 @@ function listenWidgetHardware(fn) {
     widgetHardwareEvents.onmessage = (e) => {
       let msg;
       try { msg = JSON.parse(e.data); } catch { return; }
+      // A grid controller's Capture button: the header's own (see captureAll), once - not once an editor.
+      if (msg?.type === 'capture') captureAll();
       for (const f of widgetHardwareListeners) f(msg);
     };
   }
@@ -196,6 +223,18 @@ function inlineWidgetsFor(editor) {
         const out = [];
         for (const r of patternRegions) if (r.cm === editor && r.litSpans) out.push(...r.litSpans);
         return out;
+      },
+      // The cells of the drawn rows the track playing the block holding [from, to) is at now, as
+      // the track reads them (rests too), document offsets - or null while that track's grid has
+      // none to say. What the ruler playheads follow under .rib(), .fast(), .rev().
+      probedSpans: (from, to) => {
+        for (const r of patternRegions) {
+          if (r.cm !== editor || r.probedNow == null) continue;
+          const range = r.anchor.find();
+          if (!range) continue;
+          if (editor.indexFromPos(range.from) <= from && editor.indexFromPos(range.to) >= to) return r.probedNow;
+        }
+        return null;
       },
       gridChanged: () => refetchGrid(deck),
       // How a value typed into a knob() or slider() reads (see units.mjs typedValue).
@@ -5079,6 +5118,7 @@ function hideDevicePanel() {
     api('POST', '/api/deviceWatch', { trackId: trackLabel, slot, on: false }).catch(() => {});
   }
   devicePanelAt = null;
+  tellDeviceTrack();
   stopDeviceLive();
   deviceFigureEls.clear();
   deviceLiveEls.clear();
@@ -8136,7 +8176,9 @@ function wrappedSpans(from, to) {
  */
 function showDevicePanel(trackLabel, slot, panel, { raise = true } = {}) {
   closeDeviceShapeList(); // the list belongs to the controls about to be rebuilt
+  const sameTrack = devicePanelAt?.trackLabel === trackLabel;
   devicePanelAt = { trackLabel, slot, deviceId: panel.id };
+  if (!sameTrack) setTimeout(tellDeviceTrack, 0);
   devicePanelRelayout = new Set(panel.relayoutOn ?? []);
   deviceTitleEl.textContent = panel.title;
   deviceTargetEl.textContent = `${trackLabel} · slot ${slot}`;
@@ -8374,6 +8416,44 @@ function deviceControlItems(trackLabel, slot, widget) {
 }
 
 /**
+ * Learn, in performance mode, for a control of a device window: the control is drawn in the code as a
+ * knob (a toggle, a button) in its `.param()` - as the right-click menu does - and that control is
+ * the one learned, so the binding is written where the code names the parameter. True when the press
+ * was learn's (learn and performance mode are both on), whether or not it could be learned.
+ */
+function learnDeviceControl(trackLabel, slot, widget) {
+  const iw = inlineWidgetsMod?.mod;
+  if (!iw?.widgetLearnOn() || !iw.performanceNow().on) return false;
+  const { ed, label } = deckTrackParts(trackLabel);
+  const deck = String(trackLabel).startsWith('b:') ? 'b' : 'a';
+  const perf = iw.performanceNow();
+  if (!ed || !inlineWidgetsMod.calls.inOpenTrack(perf, deck, label)) {
+    logLine(`performance mode learns the controls of ${perf.label ?? 'the open track'} only`, 'warn');
+    return true;
+  }
+  const drawn = /^(?:knob|slider|toggle|button)\s*\(/;
+  const existing = codeParamCall(trackLabel, slot, widget);
+  if (!existing || !drawn.test(existing.text)) {
+    const item = deviceControlItems(trackLabel, slot, widget).find((it) => Array.isArray(it) && ['knob', 'toggle', 'button'].includes(it[0]));
+    if (!item) {
+      logLine(`${widget.name} cannot be moved from a knob`, 'warn');
+      return true;
+    }
+    item[1]();
+  }
+  // The evaluation draws the control a moment later: learned once it is there.
+  let tries = 0;
+  const pick = () => {
+    const call = codeParamCall(trackLabel, slot, widget);
+    if (call && inlineWidgetsFor(call.ed)?.learnAt(call.start)) return;
+    if (++tries < 40) setTimeout(pick, 100);
+    else logLine(`${widget.name} could not be drawn as a control to learn`, 'warn');
+  };
+  setTimeout(pick, 100);
+  return true;
+}
+
+/**
  * `text` as the value of the control's `.param()` in its track's code: in place of a plain value
  * already there, or a new call under the device's. One the code sets with something else - a
  * pattern, a signal, another control - is left alone, and the console line about it goes there.
@@ -8560,6 +8640,13 @@ function deviceWidget(trackLabel, slot, widget, { bare = false } = {}) {
   const builtValue = widget.value; // where it was when the window was drawn (see kitOwnsParam)
   const cell = document.createElement('div');
   cell.className = bare ? 'device-widget device-widget-bare' : 'device-widget';
+  if (widget.modulatedBy) cell.classList.add('driven');
+  // While learning in performance mode, a press on a control picks it to learn instead of moving it.
+  cell.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || !learnDeviceControl(trackLabel, slot, widget)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }, true);
   if (widget.modulatedBy) cell.classList.add('driven');
   // Asked on the click, so what it writes is where the control was last turned to.
   if (deviceControlItems(trackLabel, slot, widget).length) {
@@ -21494,7 +21581,7 @@ function setupHighlighting(tracks, from, count, deck = 'a', editor = cm) {
     const anchor = editor.markText(editor.posFromIndex(t.start), editor.posFromIndex(t.end), {});
     const region = {
       label: t.key ?? t.label, deck, cm: editor,
-      anchor, grid: new Map(), gates: new Map(), maxEnd: 1, lastKey: '', marks: [], atoms: new Map(),
+      anchor, grid: new Map(), gates: new Map(), probed: new Map(), maxEnd: 1, probedEnd: 1, probedNow: null, lastKey: '', marks: [], atoms: new Map(),
     };
     ingestGrid(region, t.grid);
     patternRegions.push(region);
@@ -21510,6 +21597,10 @@ function ingestGrid(region, grid) {
       // The track's note onsets, kept apart from the lit spans: they are what a note-gated lfo()
       // shape restarts on, and nothing else on this side needs them (see lfoPhaseNow).
       region.gates.set(g.cycle, g.gates ?? []);
+      // The cells of the block's drawn rows as the track reads them, apart from the lit spans: the
+      // rulers' playheads follow these (see highlightTick's probedNow).
+      region.probed.set(g.cycle, g.probed ?? []);
+      for (const s of g.probed ?? []) if (s.end > region.probedEnd) region.probedEnd = s.end;
       for (const s of g.steps) {
         if (s.end > region.maxEnd) region.maxEnd = s.end;
         for (const l of s.locs) markAtom(region, l);
@@ -21568,6 +21659,7 @@ function maybePrefetchGrid(cycle, deck = 'a') {
         if (grid) ingestGrid(r, grid);
         for (const c of r.grid.keys()) if (c < pruneBefore) r.grid.delete(c);
         for (const c of r.gates.keys()) if (c < pruneBefore) r.gates.delete(c);
+        for (const c of r.probed.keys()) if (c < pruneBefore) r.probed.delete(c);
       }
       win.from = Math.max(win.from, pruneBefore);
       win.to = Math.max(win.to, res.gridFrom + res.gridCount);
@@ -21640,6 +21732,19 @@ function highlightTick() {
     }
 
     const base = r.cm.indexFromPos(range.from);
+    // The drawn rows' cells sounding now, as the track reads them: null until the grid has said
+    // anything about the cycle (the rulers then count steps from the clock), and then what it says -
+    // none, for a row the track does not play.
+    if (r.probed.has(cycle)) {
+      const cells = [];
+      const back = Math.min(64, Math.ceil(r.probedEnd));
+      for (let k = 0; k <= back; k++) {
+        for (const s of r.probed.get(cycle - k) ?? []) {
+          if (cyclePos >= cycle - k + s.start && cyclePos < cycle - k + s.end) for (const l of s.locs) cells.push([base + l[0], base + l[1]]);
+        }
+      }
+      r.probedNow = cells;
+    } else r.probedNow = null;
     // A held slot is not playing its `.preset(...)` names - its plugin window is open, or the panel
     // has it - and the grid deliberately says nothing about that: a grid is computed in windows and
     // shipped ahead of the sound, while a hold comes and goes between them (see server.js's
@@ -21686,6 +21791,7 @@ function stopHighlighting() {
     r.marks = [];
     r.lastKey = '';
     r.litSpans = []; // nothing is sounding, and the projector reads these rather than the marks
+    r.probedNow = null;
   }
 }
 
@@ -43608,6 +43714,9 @@ function openEditorMenu(ed, e) {
       }
     }]);
   }
+  const performing = !!inlineWidgetsMod?.mod.performanceNow().on;
+  items.push('-', [performing ? 'performance mode off' : 'performance mode on', togglePerformance,
+    performing ? 'the controller\'s knobs go back to what the code binds them to' : 'the controls of the open track can be learned to knobs, and follow them only while it is open']);
   // No blanket `after` handing focus back: two of these items open a dialog and would have it
   // taken away again the moment they returned at their first await. The clipboard items below ask
   // for the editor back themselves, because they are the ones that want it.

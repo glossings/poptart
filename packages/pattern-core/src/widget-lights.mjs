@@ -30,8 +30,10 @@ import {
   focusTrackPage, pageFocusTracks, setFocus, acidPads, acidKnobLit, ACID_PAD_KNOBS, focusStepScroll,
   scrollFocusSteps, focusSelected, selectFocusStep, focusKnobs, focusPool, seqPads, focusSeqSpan, focusSeqHeight,
   setFocusSeqHeight, keysPads, keysScaleOf, keysTrackFor, focusKeysOctave, shiftKeysOctave, KEYS_OCTAVE_RANGE,
-  keysTable,
+  keysTable, performanceOn, setPerformance, performanceQuant, setPerformanceQuant, performancePads, tapCell,
+  PERFORMANCE_QUANTS, FOCUS_KINDS,
 } from './grid-focus.mjs';
+import { textColumns, scrollFrame, scrollSpan, scrollAscii, SCROLL_COLUMNS_PER_SEC } from './scroll-text.mjs';
 import { globalScale } from './notes.mjs';
 import { parseAcidRow, acidKnob, ACID_KNOBS } from './acid.mjs';
 import { parseSeqRow, seqDrawn, seqHeightFor, seqHeightOfNote, seqNoteOfHeight } from './seq.mjs';
@@ -86,8 +88,20 @@ function usedNotes() {
 let cyclePos = () => null;
 const cycleOf = (deck) => cyclePos(deck) ?? 0;
 
-/** What the focused widget shows on a controller of profile `p` now, or null with nothing in focus. */
+/**
+ * What the focused widget shows on a controller of profile `p` now: its editing layout, or - in
+ * performance mode - `perf`, the pads that play it (see grid-focus.mjs's performancePads), with the
+ * widget's rows and steps kept for a tap to read.
+ */
 export function focusView(p) {
+  const v = editingView(p);
+  if (!performanceOn() || !v.f || !FOCUS_KINDS.includes(v.f.kind)) return v;
+  const rows = v.f.kind === 'matrix' || v.f.kind === 'kit' ? v.rows.length : 1;
+  const perf = performancePads(v.f.kind, v.free, { cols: p.grid.cols, rows });
+  return { ...v, acid: undefined, seq: undefined, perf, view: { cells: perf.cells, canUp: false, canDown: false } };
+}
+
+function editingView(p) {
   const f = focusNow();
   const free = freePadRows(p.grid, usedNotes());
   if (!f) return { f: null, free, rows: [], lines: [], view: focusCells([], free, 0) };
@@ -131,7 +145,14 @@ onUnboundMessage((msg) => {
       return;
     }
     if (focusDown.has(key)) return;
-    const { f, view, steps, acid, seq, keys } = focusView(p);
+    // a press on the pads ends a name scrolling over them
+    scrollCommands.push({ cancel: true, device: msg.device });
+    const { f, view, steps, drawn, rows, acid, seq, keys, perf } = focusView(p);
+    if (perf) {
+      performancePress(f, p, perf, perf.cells.find((c) => p.grid.note(c.padRow, c.col) === msg.num), { rows, steps, drawn });
+      focusDown.add(key);
+      return;
+    }
     if (f?.kind === 'keys') {
       keysPress(f, keys.cells.find((c) => p.grid.note(c.padRow, c.col) === msg.num), key, msg);
       focusDown.add(key);
@@ -153,8 +174,19 @@ onUnboundMessage((msg) => {
     if (cell) toEditors({ type: 'focusPress', deck: f.deck, at: f.at, item: cell.item });
     return;
   }
+  if (msg.type === 'cc' && p.buttons?.capture === msg.num) captureHeld = msg.value > 0;
   if (msg.type !== 'cc' || !(msg.value > 0) || !p.buttons) return;
   const b = p.buttons;
+  if (msg.num === b.capture) {
+    // the header's Capture: the client does what its button does (see client.js's captureAll)
+    toEditors({ type: 'capture' });
+    return;
+  }
+  if (msg.num === b.performance) {
+    setPerformance(!performanceOn());
+    toEditors({ type: 'performance', on: performanceOn() });
+    return;
+  }
   if (msg.num === b.up || msg.num === b.down) {
     const { lines, free, acid, seq, f } = focusView(p);
     const by = msg.num === b.up ? -1 : 1;
@@ -182,7 +214,50 @@ onUnboundMessage((msg) => {
   if (!t) return;
   setFocus({ deck: t.deck, at: t.at, kind: t.kind, color: t.color ?? trackColorOf(t.deck, t.label), label: t.label });
   toEditors({ type: 'focused', deck: t.deck, at: t.at });
+  // its name, across the pads in its color, once
+  scrollCommands.push({ device: msg.device, text: t.label, rgb: hexToRgb127(t.color ?? trackColorOf(t.deck, t.label)) ?? WHITE });
 });
+
+// The scrolls asked for and the ones ended by a press, for the lights to carry out (see createWidgetLights).
+const scrollCommands = [];
+let captureHeld = false; // the Capture button is down: its light is full while it is
+// Where the row at `key` is heard now, `{ item, frac }`, or null: set by the lights that follow the schedulers.
+let heardHook = () => null;
+
+// Performance mode (see grid-focus.mjs's performancePads): what a pad does. A tap writes a hit on the
+// step nearest the place the row is heard at, snapped to the quantization; what changes in the row is
+// the editor's to do, the widget's own way (see inline-widgets.mjs).
+function performancePress(f, p, perf, cell, { rows, steps, drawn }) {
+  if (!cell) return;
+  if (cell.role === 'randomize') return toEditors({ type: 'performanceOp', deck: f.deck, at: f.at, op: 'randomize' });
+  if (cell.role === 'reroll') return toEditors({ type: 'performanceOp', deck: f.deck, at: f.at, op: 'reroll' });
+  if (cell.role === 'quant') return setPerformanceQuant(PERFORMANCE_QUANTS[cell.index]);
+  const heard = heardHook(`${f.deck}:${f.at}`);
+  if (!heard) return; // the row is not playing: there is no place to tap at
+  const q = performanceQuant();
+  if (f.kind === 'acid' || f.kind === 'seq') {
+    // seq(): the playhead names a step of the text, the pads and the editor count them as drawn
+    const col = f.kind === 'seq' ? drawn.map.indexOf(heard.item) : heard.item;
+    const row = f.kind === 'seq' ? drawn.steps : steps;
+    if (col < 0 || col >= row.length) return;
+    const at = tapCell({ col, frac: heard.frac, len: row.length }, row.length, q);
+    if (row[at].kind === 'on') return; // a hit is there already
+    if (f.kind === 'acid') return toEditors({ type: 'acidEdit', deck: f.deck, at: f.at, op: { step: at, rest: true } });
+    return seqEdit(f, at, { value: focusSeqHeight() ?? seqHeightFor(row, at), length: 1, repeat: false });
+  }
+  const lens = rows.map((r) => r.length);
+  let start = 0;
+  const from = lens.findIndex((n) => {
+    if (heard.item < start + n) return true;
+    start += n;
+    return false;
+  });
+  if (from < 0) return;
+  const target = Math.min(cell.index, lens.length - 1);
+  const at = tapCell({ col: heard.item - start, frac: heard.frac, len: lens[from] }, lens[target], q);
+  const item = lens.slice(0, target).reduce((a, n) => a + n, 0) + at;
+  toEditors({ type: 'focusPress', deck: f.deck, at: f.at, item, on: true });
+}
 
 // A press on the keys layout (see grid-focus.mjs's keysPads). The engine plays it - its own MIDI input
 // maps the pad to the layout's note on the focused track's route (see padKeysFor) - so all that is
@@ -244,7 +319,11 @@ function acidPress(f, steps, acid, cell, key) {
 // pad of the roll plays its step on that note, or - the note it already plays - takes it off when let go,
 // unless a later pad in its row was pressed meanwhile: that holds the note over the steps between.
 // What changes in the row is the editor's to do, the widget's own way (see inline-widgets.mjs's seq).
+// A step held down, meanwhile, shows its note on every roll row: a press on a roll row then sets that note.
 const seqHeld = new Map(); // "device|channel|num" -> { step, note, off, extended } for a roll pad held down
+const seqStepHeld = new Map(); // "device|channel|num" -> { step, off, f } for a step pad held down
+/** The step of the seq() in focus held down on the pads, or null: the roll's rows pick its note. */
+const heldSeqStep = () => [...seqStepHeld.values()].at(-1)?.step ?? null;
 function seqEdit(f, step, change) {
   toEditors({ type: 'seqEdit', deck: f.deck, at: f.at, op: { step, change } });
 }
@@ -253,10 +332,23 @@ function seqPress(f, steps, seq, cell, key) {
   const cur = steps[cell.index];
   if (!cur) return;
   if (cell.role === 'step') {
-    if (cur.kind === 'on') return seqEdit(f, cell.index, '.');
+    // a lit step goes off when let go, unless a note was picked from the roll meanwhile
+    if (cur.kind === 'on') {
+      seqStepHeld.set(key, { step: cell.index, off: true, f });
+      return;
+    }
+    seqStepHeld.set(key, { step: cell.index, off: false, f });
     // the height last set from the pads, else the nearest hit before it, the first hit, 0
     const h = focusSeqHeight() ?? seqHeightFor(steps, cell.index);
     return seqEdit(f, cell.index, { value: h, length: 1, repeat: false });
+  }
+  const holding = [...seqStepHeld.values()].at(-1);
+  if (holding) {
+    // a step is held: any pad of a roll row is that row's note for it
+    const h = seqHeightOfNote(cell.note, seq.span);
+    holding.off = false;
+    setFocusSeqHeight(h);
+    return seqEdit(f, holding.step, { value: h });
   }
   const h = seqHeightOfNote(cell.note, seq.span);
   const before = [...seqHeld.values()].find((x) => x.note === cell.note && x.step < cell.index);
@@ -274,6 +366,9 @@ function seqPress(f, steps, seq, cell, key) {
   seqEdit(f, cell.index, cur.kind === 'on' ? { value: h } : { value: h, length: 1, repeat: false });
 }
 function seqRelease(key) {
+  const step = seqStepHeld.get(key);
+  seqStepHeld.delete(key);
+  if (step?.off) seqEdit(step.f, step.step, '.');
   const held = seqHeld.get(key);
   seqHeld.delete(key);
   if (held?.off && !held.extended) seqEdit(held.f, held.step, '.');
@@ -330,7 +425,16 @@ function seqLights(p, f, steps, drawn, seq, playhead, put) {
   // the playhead names a step of the text; the pads are drawn where the step sounds
   const said = playhead(`${f.deck}:${f.at}`);
   const playing = said == null ? null : drawn.map.indexOf(said);
+  const held = heldSeqStep();
   for (const cell of seq.cells) {
+    if (held != null && cell.role === 'note') {
+      // a step is held: the roll's rows are its note, in every column
+      const st = steps[held];
+      const n = p.grid.note(cell.padRow, cell.col);
+      if (st?.kind === 'on' && seqNoteOfHeight(st.value, seq.span) === cell.note) put(n, ON_COLOR, own);
+      else put(n, 0, dim(own));
+      continue;
+    }
     const n = p.grid.note(cell.padRow, cell.col);
     const st = steps[cell.index];
     const on = st.kind === 'on';
@@ -360,12 +464,28 @@ function keysLights(name, p, f, keys, put) {
   }
 }
 
+// Performance mode's lights: randomize, re-roll and the tap pads in the track's color (a matrix's or
+// a kit's drums each a shade of it), the quantization in force lit and the others dim.
+function performanceLights(p, f, rows, perf, put) {
+  const own = hexToRgb127(f.color ?? trackColorOf(f.deck, f.label)) ?? WHITE;
+  const tints = rows.length > 1 ? shades(own, rows.length) : [own];
+  for (const cell of perf.cells) {
+    const n = p.grid.note(cell.padRow, cell.col);
+    if (cell.role === 'quant') {
+      const lit = PERFORMANCE_QUANTS[cell.index] === performanceQuant();
+      put(n, lit ? ON_COLOR : 0, lit ? own : dim(own, 0.25));
+    } else if (cell.role === 'tap') put(n, ON_COLOR, tints[cell.index] ?? own);
+    else put(n, ON_COLOR, own);
+  }
+}
+
 // The lights of focus on one controller: its free pads, its track list and its arrows.
 function focusLights(name, p, playhead, put) {
-  const { f, free, rows, view, steps, drawn, acid, seq, keys } = focusView(p);
+  const { f, free, rows, view, steps, drawn, acid, seq, keys, perf } = focusView(p);
   // every free pad dark first: what the focused widget does not reach is off
   for (const r of free) for (let c = 0; c < p.grid.cols; c++) put(p.grid.note(r, c), 0, BLACK);
   if (keys) keysLights(name, p, f, keys, put);
+  else if (perf) performanceLights(p, f, rows, perf, put);
   else if (acid) acidLights(name, p, f, steps, acid, playhead, put);
   else if (seq) seqLights(p, f, steps, drawn, seq, playhead, put);
   else if (f) {
@@ -393,6 +513,12 @@ function focusLights(name, p, playhead, put) {
       : t.at === f.at || (f.label != null && t.label === f.label));
     put(cc, mine ? ON_COLOR : 0, mine ? rgb : dim(rgb, 0.25));
   });
+  if (b.capture != null) put(b.capture, captureHeld ? ON_COLOR : 0, captureHeld ? WHITE : dim(WHITE, 0.25));
+  if (b.performance != null) {
+    const on = performanceOn();
+    const own = hexToRgb127(f?.color ?? (f ? trackColorOf(f.deck, f.label) : null)) ?? WHITE;
+    put(b.performance, on ? ON_COLOR : 0, on ? own : dim(WHITE, 0.25));
+  }
   const arrow = (cc, lit) => put(cc, lit ? 2 : 0, lit ? dim(WHITE, 0.4) : BLACK);
   arrow(b.up, view.canUp);
   arrow(b.down, view.canDown);
@@ -507,11 +633,59 @@ export function createWidgetLights(send, {
 
   const deckOf = (key) => key.slice(0, key.indexOf(':'));
 
+  // Where the row at `key` is heard at this moment - the cell, and how far through it - as the track
+  // reads it (a .rib or a .slow is in it), for a tap in performance mode.
+  scrollCommands.length = 0; // what was asked before these lights were here is not theirs to carry out
+  heardHook = (key) => {
+    const t = now();
+    advance(t);
+    const h = playheads.get(key);
+    if (!h) return null;
+    const span = h.until - h.at;
+    return { item: h.item, frac: span > 0 ? Math.min(1, Math.max(0, (t - h.at) / span)) : 0 };
+  };
+
+  // Names scrolling across the pads: a controller with a message for it is told (and told to stop);
+  // one without has them drawn here, over the pads, until the text has gone.
+  const scrolls = new Map(); // device -> { until } (its firmware's) or { columns, start, rgb } (drawn here)
+  function runScrolls(driven, t, want) {
+    for (const c of scrollCommands.splice(0)) {
+      const p = profileOf(c.device);
+      if (!p?.grid) continue;
+      const was = scrolls.get(c.device);
+      if (c.cancel) {
+        if (was?.until != null && p.scrollStop) sendSysex(c.device, p.scrollStop);
+        scrolls.delete(c.device);
+        continue;
+      }
+      if (!driven.includes(c.device) || !scrollAscii(c.text)) continue;
+      const columns = textColumns(c.text);
+      if (p.scrollText) {
+        sendSysex(c.device, p.scrollText(c.text, c.rgb));
+        scrolls.set(c.device, { until: t + scrollSpan(columns, p.grid.cols) / SCROLL_COLUMNS_PER_SEC });
+      } else scrolls.set(c.device, { columns, start: t, rgb: c.rgb });
+    }
+    for (const [device, sc] of scrolls) {
+      const p = profileOf(device);
+      if (sc.until != null) {
+        if (t >= sc.until) scrolls.delete(device);
+        continue;
+      }
+      const offset = Math.floor((t - sc.start) * SCROLL_COLUMNS_PER_SEC);
+      if (offset >= scrollSpan(sc.columns, p.grid.cols)) {
+        scrolls.delete(device);
+        continue;
+      }
+      const frame = scrollFrame(sc.columns, offset, { rows: p.grid.rows, cols: p.grid.cols });
+      frame.forEach((line, r) => line.forEach((lit, c) => want.set(`${device}|1|${p.grid.note(r, c)}`, { vel: lit ? ON_COLOR : 0, rgb: lit ? sc.rgb : BLACK })));
+    }
+  }
+
   // Playhead changes due by `t`, and playheads past their step's end.
   function advance(t) {
     while (queue.length && queue[0].at <= t + 1e-4) {
       const e = queue.shift();
-      playheads.set(e.key, { item: e.item, until: e.until });
+      playheads.set(e.key, { item: e.item, until: e.until, at: e.at });
     }
     for (const [key, p] of playheads) if (p.until <= t || pos(deckOf(key)) === null) playheads.delete(key);
   }
@@ -567,6 +741,7 @@ export function createWidgetLights(send, {
     const driven = focusDevices();
     tellPadKeys(driven);
     const want = desiredLights({ playhead: (key) => playheads.get(key)?.item ?? null, nowMs: nowMs(), focusDevices: driven, pos });
+    runScrolls(driven, t, want);
     const gen = bindingsGeneration();
     const full = gen !== seen;
     seen = gen;
@@ -611,6 +786,7 @@ export function createWidgetLights(send, {
       if (interval) clearTimer(interval);
       if (timer !== null) clearTimeoutFn(timer);
       timer = null;
+      heardHook = () => null;
       onRowStep(null);
     },
   };

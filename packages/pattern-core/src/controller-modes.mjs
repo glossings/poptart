@@ -8,6 +8,8 @@
 // One profile per controller, matched by the name of its output port. Adding a controller is adding
 // a row here.
 
+import { SCROLL_COLUMNS_PER_SEC, scrollAscii } from './scroll-text.mjs';
+
 const sysex = (...bytes) => Object.freeze([0xf0, ...bytes, 0xf7]);
 
 // A grid's LED message: its header (the model's byte in it), command 03h, then one spec a pad -
@@ -35,9 +37,13 @@ const RIGHT_COLUMN = Object.freeze([89, 79, 69, 59, 49, 39, 29, 19]);
  * that system names its interfaces otherwise (see setControllerPlatform); `on` and `off`: the messages that
  * switch the mode in and back out; `lights`: how it takes colors - 'rgb' exact, by `rgbMessages(specs)`
  * (`specs` is `[[num, r, g, b], ...]`, a redraw in as few messages as it takes), or 'palette', a
- * note-on's velocity picking from the common palette. A controller with no profile is lit plainly:
+ * note-on's velocity picking from the common palette. `knobs`, for a controller of knobs with
+ * rings: `{ count, first, channel }`, its knobs' CCs and channel (1-16). A controller with no profile is lit plainly:
  * a velocity for on, 0 for off. `grid` and `buttons`, for a controller focus can use (see
- * grid-focus.mjs): its pads' numbers (`note(row, col)`, row 0 the top) and its buttons' CCs.
+ * grid-focus.mjs): its pads' numbers (`note(row, col)`, row 0 the top) and its buttons' CCs, among them
+ * Capture and performance mode's. `scrollText(text, rgb)`: the message that makes its firmware scroll a
+ * name across the pads once (`scrollStop` ends it), or null for a model with no such message: the
+ * lights draw it then.
  */
 export const CONTROLLER_PROFILES = Object.freeze([
   Object.freeze({
@@ -52,7 +58,10 @@ export const CONTROLLER_PROFILES = Object.freeze([
     // Its buttons (CCs): the right column lists the tracks; the up and down arrows, at the top of
     // the left column (CC 80, 70), scroll the focused widget; the left and right arrows, first in
     // the top row after Shift's corner (CC 91, 92), page the track list.
-    buttons: Object.freeze({ tracks: RIGHT_COLUMN, up: 80, down: 70, back: 91, on: 92 }),
+    // Capture and performance mode take the last two of the top row (CC 98, 97), free in programmer mode.
+    // The firmware has no text of its own to scroll a track's name (see scroll-text.mjs for ours).
+    buttons: Object.freeze({ tracks: RIGHT_COLUMN, up: 80, down: 70, back: 91, on: 92, capture: 98, performance: 97 }),
+    scrollText: null,
   }),
   Object.freeze({
     id: 'LPMiniMK3',
@@ -69,7 +78,22 @@ export const CONTROLLER_PROFILES = Object.freeze([
     // No left column: the top row starts with up, down, left and right arrows (CC 91..94) - up and
     // down scroll the focused widget, left and right page the track list; the right column lists
     // the tracks.
-    buttons: Object.freeze({ tracks: RIGHT_COLUMN, up: 91, down: 92, back: 93, on: 94 }),
+    // Capture and performance mode take the last two of the top row (CC 98, 97).
+    buttons: Object.freeze({ tracks: RIGHT_COLUMN, up: 91, down: 92, back: 93, on: 94, capture: 98, performance: 97 }),
+    // Its firmware scrolls text across the pads (command 07h of the programmer's reference): one
+    // message, no loop, `SCROLL_COLUMNS_PER_SEC` pads a second, in an RGB color; an empty one stops it.
+    scrollText: (text, [r, g, b]) => [0xf0, 0x00, 0x20, 0x29, 0x02, 0x0d, 0x07, 0x00, SCROLL_COLUMNS_PER_SEC, 0x01, r & 0x7f, g & 0x7f, b & 0x7f, ...[...scrollAscii(text)].map((c) => c.charCodeAt(0)), 0xf7],
+    scrollStop: sysex(0x00, 0x20, 0x29, 0x02, 0x0d, 0x07),
+  }),
+  // A knob controller: nothing to switch, but its rings take talk-back (see knob-lights.mjs). Its 16
+  // encoders send CC 0-15 on MIDI channel 1, and a CC sent back on the same channel and number sets
+  // the encoder's ring to that value (0..127) - the factory setup, no switching of modes needed.
+  Object.freeze({
+    id: 'MFTwister',
+    port: /Midi Fighter Twister/i,
+    skip: null,
+    lights: 'plain',
+    knobs: Object.freeze({ count: 16, first: 0, channel: 1 }),
   }),
 ]);
 
@@ -116,7 +140,7 @@ export function createControllerModes({ outputs, send, say = () => {} }) {
       }
       for (const name of names) {
         const p = profileOf(name);
-        if (!p) continue;
+        if (!p?.on) continue; // a knob controller has no mode to switch into
         try {
           await send(name, p.on);
           if (!inMode.has(name)) say(`${name}: switched to its programmer mode while controls are bound to it`, 'ok');

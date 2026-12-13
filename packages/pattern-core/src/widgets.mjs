@@ -215,6 +215,22 @@ export function rowCellSpans(deck, at) {
   return out;
 }
 
+/**
+ * The drawn rows of `deck` whose cells are written inside `[start, end]` of its document: `[{ key,
+ * spans }]`, each as rowCellSpans gives it, spans absolute. What a track follows for the ruler
+ * playhead of the rows in its block (see probed-grid.mjs).
+ */
+export function rowsInBlock(deck, start, end) {
+  const d = deck === 'b' ? 'b' : 'a';
+  const out = [];
+  for (const key of values.keys()) {
+    if (!key.startsWith(`${d}:`)) continue;
+    const spans = rowCellSpans(d, Number(key.slice(2))).filter(([a, b]) => a >= start && b <= end);
+    if (spans.length) out.push({ key, spans });
+  }
+  return out;
+}
+
 /** A widget's current value, or undefined. For the host's reports and for tests. */
 export function widgetValue(deck, at) {
   return values.get(keyOf(deck === 'b' ? 'b' : 'a', Number(at)));
@@ -1329,8 +1345,10 @@ function acidWidget(where, [cells]) {
   const text = cells === undefined ? throwAcidRow(ACID_DEFAULT_STEPS, {}, thrownSeed) : rowOf('acid', cells, (n) => throwAcidRow(n, {}, thrownSeed), 'acid("0 0! . 0.25 0~ 0.5") or acid(16)');
   let read = () => text;
   let litAt = () => -1;
+  let probed = () => false; // whether a controller or the editor's ruler follows this row now (see row-probe.mjs)
   if (where) {
     const key = seed(where.at, text, where.lit);
+    probed = () => rowProbed(key);
     acidKeys.add(key);
     register({ input: true, kind: 'acid', at: where.at, value: text, seed: thrownSeed, opts: where.opts ?? {} });
     read = () => values.get(key) ?? text;
@@ -1345,6 +1363,19 @@ function acidWidget(where, [cells]) {
   const current = () => {
     const t = read();
     const base = litAt();
+    // Followed by a ruler: every step of the loop is a one-step hit carrying its own span - a rest, a
+    // held step too - so the track's reading says where the row is at each step. Not cached, and
+    // read by no one else (see probeSafe).
+    if (probed()) {
+      const row = parseAcidRow(t);
+      const { from, to } = acidLoop(t);
+      const notes = row.slice(from, to).map((st, i) => {
+        const step = { value: st.kind === 'on' ? st.value : 0 };
+        if (base >= 0) step.loc = [base + st.from, base + st.to];
+        return { index: i, length: 1, step };
+      });
+      return { total: row.length || 1, span: to - from || 1, notes };
+    }
     if (t !== lastText || base !== lastBase) {
       lastText = t;
       lastBase = base;
@@ -1429,8 +1460,10 @@ function seqWidget(where, [cells], plainOpts = {}) {
   let litAt = () => -1;
   // A head slider the hand is on (see setSeqHand): its value, or undefined.
   let hand = () => undefined;
+  let probed = () => false; // whether a controller or the editor's ruler follows this row now (see row-probe.mjs)
   if (where) {
     const key = seed(where.at, text, where.lit);
+    probed = () => rowProbed(key);
     seqKeys.add(key);
     seqHands.delete(key); // the code says what the hand wrote now
     register({ input: true, kind: 'seq', at: where.at, value: text, opts: where.opts ?? {} });
@@ -1460,6 +1493,20 @@ function seqWidget(where, [cells], plainOpts = {}) {
     const t = read();
     const base = litAt();
     const live = { pulses: liveAt('pulses', c), rotate: liveAt('rotate', c) ?? 0 };
+    // Followed by a ruler: every step of the pass is a hit - a rest a one-step one - carrying the span
+    // of the token it is drawn on, so the track's reading says where the row is at each step. A
+    // hit keeps its length when the row plays pushed, and is one step on the grid (poly) so the steps
+    // under a long one are heard too. Not cached (see probeSafe).
+    if (probed()) {
+      const row = parseSeqRow(t);
+      const { total, from, span, probe } = seqTimeline(t, opts.mono !== false, live);
+      const notes = probe.map((nt) => {
+        const step = { value: nt.value };
+        if (base >= 0) step.loc = [base + row[nt.at + from].from, base + row[nt.at + from].to];
+        return { index: nt.index, length: nt.length, step };
+      });
+      return { total, span, notes, varies };
+    }
     const id = `${t}|${base}|${live.pulses}|${live.rotate}`;
     let shape = shapes.get(id);
     if (!shape) {

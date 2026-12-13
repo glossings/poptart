@@ -1531,3 +1531,14 @@ test('a device window is told the scale its device is on, and the degrees picked
   assert.deepEqual(await rig.host.call('POST', '/api/deviceScale', { trackId: 'lead', slot: 0 }), { list: null, label: null, degrees: null });
   shutdown(rig);
 });
+
+test('performance mode: the browser build answers its state, the open device window and the rings like the desktop', async () => {
+  const rig = makeHost();
+  try {
+    assert.equal((await rig.host.call('GET', '/api/widgets/performance')).on, false);
+    const s = await rig.host.call('POST', '/api/widgets/performance', { on: true, device: { deck: 'a', label: 'pad' }, deck: 'a', rings: [{ channel: null, cc: 3, position: 0.5 }] });
+    assert.deepEqual(s, { on: true, deck: 'a', label: 'pad' });
+  } finally {
+    await rig.host.call('POST', '/api/widgets/performance', { on: false, device: null, deck: 'a', rings: [] });
+  }
+});

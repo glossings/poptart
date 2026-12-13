@@ -47,6 +47,12 @@ class El {
       this.children.push(n);
     }
   }
+  prepend(...nodes) {
+    const rest = this.children;
+    this.children = [];
+    this.append(...nodes);
+    this.children.push(...rest);
+  }
   replaceChildren(...nodes) { this.children = []; this.text = ''; this.append(...nodes); }
   contains(n) { for (let x = n; x; x = x.parentNode) if (x === this) return true; return false; }
   closest(sel) {
@@ -262,3 +268,34 @@ test('a recorded pulses drag holds every value in between, not only the last', (
     core.clearCaptureHistory();
   }
 });
+
+// The loop ruler's playhead of an acid() row - kit()'s is the same loopRuler (see its play): while the track's own
+// reading of the row is not there yet (no grid from the host), the steps are counted from the clock.
+for (const [kind, code] of [['acid', 'acid("0 . 0 .")']]) {
+  test(`${kind}(): the ruler playhead counts steps from the clock while the grid has no reading, and follows it when it has`, () => {
+    const cm = fakeCm(code);
+    let spans = null;
+    const iw = createInlineWidgets({
+      cm, calls, deck: 'a', doc: fakeDoc(), win: null,
+      api: () => Promise.resolve({}),
+      evaluate: () => {},
+      probedSpans: () => spans,
+    });
+    const snap = iw.beforeEval(cm.text);
+    core.beginWidgets('a');
+    const names = Object.keys(core);
+    new Function(...names, `return ${core.injectLocations(cm.text, 0)}`)(...names.map((n) => core[n]));
+    iw.afterEval(snap, core.takeWidgets());
+    const c = calls.findWidgetCalls(code).find((x) => x.kind === kind);
+    const span = calls.foldRange(kind, c, calls.callArgs(code, c.open));
+    const fold = iw.makeFold(kind);
+    fold.attach(cm.markText(cm.posFromIndex(span.from), cm.posFromIndex(span.to)));
+    fold.render();
+    const heads = () => fold.el.all().filter((n) => n.classList.contains('iw-acid-playhead'));
+    assert.doesNotThrow(() => fold.tick(0.3, true), 'a tick with no reading counts from the clock');
+    assert.doesNotThrow(() => fold.tick(0.3, false));
+    assert.ok(heads().every((h) => h.hidden), 'nothing plays: no playhead');
+    spans = [];
+    assert.doesNotThrow(() => fold.tick(0.3, true), 'a reading of no cell at all hides the playhead');
+  });
+}

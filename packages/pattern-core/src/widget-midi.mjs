@@ -10,7 +10,7 @@ import { onSourceFed } from './sources.mjs';
 import { onMidiNote, registerMidiDevice } from './midi.mjs';
 import { hardwareMatches } from './widget-hardware.mjs';
 import { padHit } from './pads.mjs';
-import { anyFocusable } from './grid-focus.mjs';
+import { anyFocusable, performanceOn } from './grid-focus.mjs';
 
 const DECKS = ['a', 'b'];
 
@@ -174,6 +174,8 @@ function forward(msg) {
   for (const d of DECKS) {
     for (const [at, b] of binds[d]) {
       if (!hardwareMatches(b, msg)) continue;
+      // A performance binding follows only in performance mode: otherwise the knob is the code's other bindings' alone.
+      if (b.performance && !performanceOn()) continue;
       bound = true;
       if (msg.device != null) devices.set(sig(b), String(msg.device));
       if (b.kind === 'pads' && msg.type === 'note') {

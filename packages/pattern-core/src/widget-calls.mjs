@@ -14,7 +14,7 @@
 // The curve a knob() or slider() turns on, shared with the editor that draws it.
 export { CURVES, positionOnCurve, valueOnCurve } from './curves.mjs';
 // A MIDI controller moving the controls, and learning which one does: the editor drives them.
-export { HARDWARE_KINDS, HARDWARE_OPTIONS, BINDING_KEYS, HARDWARE_RELEASE_MS, GRID_KINDS, MIDI_OPTION, MIDI_KEYED, MIDI_KEYS, OLD_BINDING_KEYS, bindingOptions, midiObjectText, hardwareBinding, hardwareMatches, gridNumber, gridItem, driveHardware, learnHardware, traceHardware, withBinding } from './widget-hardware.mjs';
+export { HARDWARE_KINDS, HARDWARE_OPTIONS, BINDING_KEYS, HARDWARE_RELEASE_MS, GRID_KINDS, MIDI_OPTION, MIDI_KEYED, MIDI_KEYS, OLD_BINDING_KEYS, bindingOptions, midiObjectText, hardwareBinding, hardwareMatches, gridNumber, gridItem, driveHardware, learnHardware, traceHardware, withBinding, inOpenTrack } from './widget-hardware.mjs';
 // acid()'s row and the randomize that throws it, which the editor runs with the same code.
 // kit()'s sounds and grooves, thrown by the editor with the same code (see kit.mjs).
 export { KIT_SOUNDS, KIT_STEPS, KIT_FIELDS, kitNoteOf, KIT_TYPES, parseKitSound, throwKitSounds, throwKitGroove, kitRowsText, newKitSeed, kitPartOf, kitSound, KIT_PRESETS } from './kit.mjs';

@@ -302,6 +302,10 @@ export async function boot({
     now: () => context.currentTime,
     latency: () => (context.baseLatency || 0) + (context.outputLatency || 0),
   });
+  // The rings of a knob controller show the controls its knobs are mapped to in performance mode (see
+  // pattern-core's knob-lights.mjs); the editors are told when performance mode or the open track changes.
+  patternCore.createKnobLights((device, list) => midi.sendTo(device, list), { outputs: async () => (midi.enabled ? midi.outputs() : []) });
+  patternCore.watchPerformance((state) => patternCore.toWidgetEditors({ type: 'performanceTrack', ...state }));
   // A grid controller with a programmer mode is switched into it while controls are bound to its
   // notes, and back when nothing is - or the page goes away (see pattern-core's controller-modes.mjs).
   // Only once there is MIDI access: listing the outputs never asks for it.

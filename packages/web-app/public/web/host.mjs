@@ -748,6 +748,14 @@ export function createHost({
       }
       return { binds };
     },
+    // Performance mode, the open track and the rings of a knob controller (see the desktop's route).
+    'GET /api/widgets/performance': async () => patternCore.performanceState(),
+    'POST /api/widgets/performance': async (body) => {
+      if (body?.on !== undefined) patternCore.setPerformance(!!body.on);
+      if (body?.device !== undefined) patternCore.setDeviceTrack(body.device?.deck, body.device?.label ?? null);
+      if (body?.rings !== undefined) patternCore.setKnobRings(body?.deck === 'b' ? 'b' : 'a', body.rings);
+      return patternCore.performanceState();
+    },
     // Focus: the widget the editor is on, and each deck's tracks with such a widget (see the desktop's route).
     'POST /api/widgets/focus': async (body) => {
       if (body?.tracks !== undefined) patternCore.setFocusTracks(body?.deck === 'b' ? 'b' : 'a', body.tracks);

@@ -411,3 +411,70 @@ export const focusKnobs = (deck, at) => knobs.get(`${deck === 'b' ? 'b' : 'a'}:$
 export const focusPool = (deck, at) => pools.get(`${deck === 'b' ? 'b' : 'a'}:${Number(at)}`) ?? null;
 
 export const focusChanges = () => changes;
+
+// --- performance mode -----------------------------------------------------------------------------
+//
+// Performance mode is on or off for the track in focus: on a grid controller its pads play the focused
+// widget (randomize, tap steps in, re-roll a kit), and a knob controller's knobs are learnable to any
+// control of that track. Toggled from the controller or the editor; leaving focus empty turns nothing
+// off - the mode follows whichever track is focused next.
+
+let performance = false;
+
+/** Whether performance mode is on. */
+export const performanceOn = () => performance;
+
+/** Turns performance mode on or off. */
+export function setPerformance(on) {
+  if (performance === !!on) return;
+  performance = !!on;
+  changes++;
+}
+
+// The pads of performance mode, for a controller's free rows, from the top: the first row holds
+// Randomize (its first pad), Re-roll (the second, a kit only) and the four quantizations (the last
+// four); the second holds the tap pads - one, or for a matrix or a kit one a row (a drum).
+
+/** The quantizations of a tap, as a fraction of a bar: 1/4, 1/8, 1/16, 1/32. */
+export const PERFORMANCE_QUANTS = Object.freeze([4, 8, 16, 32]);
+let quant = 16;
+/** The quantization of a tap now (the number under 1/): 16 until another is chosen. */
+export const performanceQuant = () => quant;
+export function setPerformanceQuant(q) {
+  if (!PERFORMANCE_QUANTS.includes(q) || q === quant) return;
+  quant = q;
+  changes++;
+}
+
+/**
+ * The pads of performance mode: `{ cells: [{ padRow, col, role, index }] }`, `role` one of 'randomize',
+ * 'reroll', 'quant' (`index` its place in PERFORMANCE_QUANTS) and 'tap' (`index` the row of the widget
+ * it writes to). `rows` is how many rows a matrix or a kit has.
+ */
+export function performancePads(kind, freeRows, { cols = 8, rows = 1 } = {}) {
+  const cells = [];
+  const top = freeRows[0];
+  const taps = freeRows[1];
+  if (top != null) {
+    cells.push({ padRow: top, col: 0, role: 'randomize', index: 0 });
+    if (kind === 'kit') cells.push({ padRow: top, col: 1, role: 'reroll', index: 0 });
+    PERFORMANCE_QUANTS.forEach((_, i) => cells.push({ padRow: top, col: cols - PERFORMANCE_QUANTS.length + i, role: 'quant', index: i }));
+  }
+  if (taps != null) {
+    const n = kind === 'matrix' || kind === 'kit' ? Math.min(cols, Math.max(1, rows)) : 1;
+    for (let i = 0; i < n; i++) cells.push({ padRow: taps, col: i, role: 'tap', index: i });
+  }
+  return { cells };
+}
+
+/**
+ * The cell a tap writes: `heard` is where the row is heard - `{ col, frac, len }`, its cell, how far
+ * through that cell, and its length - and `len` the length of the row tapped on (a drum's). The row is
+ * a bar: the place in it is snapped to the nearest 1/`q` of it, then to the nearest cell (a 1/`q` finer
+ * than the cells is just the cell).
+ */
+export function tapCell(heard, len, q = quant) {
+  const at = ((heard.col + heard.frac) / heard.len) * len; // in cells of the row tapped on
+  const unit = len / q; // a grid finer than the cells is the cells
+  return Math.round(unit > 1 ? Math.round(at / unit) * unit : at) % len;
+}

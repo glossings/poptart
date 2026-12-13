@@ -71,7 +71,7 @@ export function paramLabels(sig) {
  * warped where the scheduler warps them, so a swung note flashes with the sound rather than with
  * the grid it sits on.
  */
-export function highlightGrid(patternCore, sig, start, end, from, count, clock = null) {
+export function highlightGrid(patternCore, sig, start, end, from, count, clock = null, deck = null) {
   const sigs = patternSigs(sig).filter((s) => s.stepsForCycle);
   const grid = [];
   const base = Math.max(0, from);
@@ -138,7 +138,15 @@ export function highlightGrid(patternCore, sig, start, end, from, count, clock =
         });
       }
     }
-    grid.push({ cycle: c, steps: out, ...(gates.length ? { gates: gates.sort((a, b) => a - b) } : {}) });
+    // The cells of the drawn rows in the block (seq(), acid(), kit(), steps()) as the track reads
+    // them this cycle, rests too - what their ruler playheads follow under .rib()/.fast()/.rev().
+    const probed = deck ? patternCore.probedCellSteps?.(sig, deck, start, end, c, clock) : null;
+    grid.push({
+      cycle: c,
+      steps: out,
+      ...(gates.length ? { gates: gates.sort((a, b) => a - b) } : {}),
+      ...(probed?.length ? { probed } : {}),
+    });
   }
   return grid;
 }
@@ -745,7 +753,7 @@ export function createEvaluator({ patternCore, engine, transport, prebakeDefs = 
         route: patternCore.routeSlots?.(b.sig) ?? null,
         sample: b.sig.sampler ? trackSampleInfo(b.sig) : null,
         paramNames: paramLabels(b.sig),
-        grid: playing ? highlightGrid(patternCore, b.sig, b.start, b.end, gridFrom, HL_WINDOW, b.trackClock ?? d.arrangeClock) : null,
+        grid: playing ? highlightGrid(patternCore, b.sig, b.start, b.end, gridFrom, HL_WINDOW, b.trackClock ?? d.arrangeClock, deck) : null,
       };
     });
 
@@ -843,7 +851,7 @@ export function createEvaluator({ patternCore, engine, transport, prebakeDefs = 
     const tracks = [];
     for (const [label, t] of hlTracks) {
       if (only && deckOfKey(label) !== only) continue;
-      tracks.push({ label, grid: highlightGrid(patternCore, t.sig, t.start, t.end, base, span, t.clock ?? decks[deckOfKey(label)].arrangeClock) });
+      tracks.push({ label, grid: highlightGrid(patternCore, t.sig, t.start, t.end, base, span, t.clock ?? decks[deckOfKey(label)].arrangeClock, deckOfKey(label)) });
     }
     return { gridFrom: base, gridCount: span, tracks };
   }

@@ -89,6 +89,7 @@ chords: note("&lt;[c3,eb3,g3] [ab2,c3,eb3]&gt;").synth("Wavetable")
           <tr><td><code>{ midi: { cc: [12, 13] } }</code></td><td>on <code>xy()</code>: an xy pad, or two knobs, x then y</td></tr>
           <tr><td><code>{ midi: { note: 36 } }</code></td><td>on a toggle or button: a key or pad</td></tr>
           <tr><td><code>{ midi: { channel: 2 } }</code></td><td>that channel only, 1 to 16; any channel without it. Learn writes it in when the controller is not on channel 1</td></tr>
+          <tr><td><code>{ midi: { performance: true } }</code></td><td>followed only while performance mode is on and the control's track is the open one (see below)</td></tr>
           <tr><td><code>{ midi: { pickup: true } }</code></td><td>the knob does nothing until it reaches the control's value, then takes over, so the first touch does not jump it</td></tr>
         </table>
         <pre data-run><code>setbpm(120)
@@ -101,6 +102,24 @@ arp: n("0 4 7 11").advance(button({ midi: { note: 37 } })).scale("C minor").synt
           <code>.record()</code> works from the controller as from the mouse. A key held on a
           <code>button()</code> holds it down, and each press is a trigger like a click. A control the
           DJ desk has learned stays the desk's.
+        </p>
+        <h3 id="performance">Performance mode</h3>
+        <p>
+          Performance mode is on or off for the track you are working in. <strong>performance mode
+          on</strong> on the editor's right-click menu switches it. The open track is the one with the
+          cursor in a <code>steps()</code>, <code>seq()</code> or other row of cells - or, for a track
+          with none, the one whose device window is open. While it is on, learn takes every control of
+          the open track: a knob or slider in its code, or a control of its synth's device window, which
+          is drawn into its <code>.param()</code> as a knob when you click it. Click a control, then move a
+          knob: what is written carries <code>performance: true</code>.
+        </p>
+        <pre><code>.param("Cutoff", 0.4)
+.param("Cutoff", knob(0.4, { midi: { cc: 3, performance: true } }))</code></pre>
+        <p>
+          Such a binding follows its knob only while performance mode is on and its track is open; at any
+          other time the knob does whatever the rest of the code binds it to. On a controller with rings
+          around its knobs, each ring shows where the control it is mapped to is, and the knobs are the
+          code's again when you leave.
         </p>
         <p>
           A row of cells or bars follows a controller's grid, one pad or knob an item: a pad pressed
@@ -167,7 +186,28 @@ arp: n("0 4 7 11").advance(button({ midi: { note: 37 } })).scale("C minor").synt
           the notes when the span has more than fit, or, with two free rows or fewer, the whole layout;
           the left and right arrows move the roll eight steps along a line longer than eight, and the
           rows of steps above show the sixteen it is in. For a line of eight steps or fewer they page
-          the track list as before.
+          the track list as before. Hold a step and the rows of the roll show its note, in every
+          column: press a row and the step plays that note. A lit step held turns off when let go,
+          unless a note was picked.
+        </p>
+        <p>
+          Two buttons at the end of the top row (CC 97 and 98) are the same on both Launchpads.
+          <strong>Capture</strong> (98) does what the header's capture does. <strong>Performance</strong>
+          (97) is lit in the track's color while it is on, and turns the focused row of cells,
+          <code>acid()</code> line or <code>seq()</code> line's pads into pads to play it: the first pad
+          of the top row is <strong>randomize</strong>, as the right-click menu's, and on a
+          <code>kit()</code> the next is <strong>re-roll</strong>, new sounds for the slots not held;
+          the last four are the quantization, 1/4, 1/8, 1/16 and 1/32 of a bar, the one in force lit,
+          1/16 to start. In the row under, a tap pad - one, or for a grid of rows or a
+          <code>kit()</code> one a row, in shades of the track's color - writes a hit on the step nearest
+          the tap, quantized, at the place the row is heard at that moment, so <code>.slow()</code> and
+          <code>.rib()</code> are followed. A tap while the row is not playing does nothing. Track list and
+          arrows work as before; press performance again to get the editing pads back.
+        </p>
+        <p>
+          Picking a track from the right-hand column scrolls its name across the pads once, in its
+          color; any pad pressed ends it. The Mini [MK3] scrolls it itself; the Pro [MK3] has no such
+          message, so it is drawn on its pads.
         </p>
         <p>
           A track that plays live from a pad controller, <code>midikeys("…")()</code> with the

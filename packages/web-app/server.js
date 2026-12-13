@@ -74,6 +74,8 @@ const DEFAULT_CPS = 0.5; // 120 bpm at 4 beats/cycle - overridable from code via
 
 let patternCore = null; // loaded via dynamic import() since it's an ESM package
 let widgetLights = null; // the controls' lights on their controllers (see the engine's start)
+let knobLights = null; // the rings of a knob controller (see pattern-core's knob-lights.mjs)
+let stopPerformanceWatch = null; // tells the editors when performance mode or the open track changes
 // Grid controllers switched into their programmer mode while controls are bound to their notes
 // (pattern-core's controller-modes.mjs), through whichever engine is up. Synced on learn and on
 // every evaluation, and switched back when the server stops.
@@ -4683,6 +4685,13 @@ function wireEngine() {
     now: () => engine?.getTime() ?? Date.now() / 1000,
     latency: () => engine?.outputLatency?.() ?? 0,
   });
+  // The rings of a knob controller show the controls its knobs are mapped to in performance mode, sent on
+  // the controller's own output (see pattern-core's knob-lights.mjs). One for the server's life.
+  knobLights ??= patternCore.createKnobLights((device, list) => {
+    try { engine?.midiOutTo?.(device, list); } catch { /* engine between restarts */ }
+  }, { outputs: async () => (engine ? (await engine.getMidiDestinations()) ?? [] : []) });
+  // Performance mode on or off, and the open track: told to every editor as either changes.
+  stopPerformanceWatch ??= patternCore.watchPerformance((state) => patternCore.toWidgetEditors({ type: 'performanceTrack', ...state }));
   // Plugin-GUI knob gestures - what conf capture writes into the code.
   engine.onParamAutomated = (trackId, slot, name, index, value) => handleParamAutomated(trackLabel(trackId), slot, name, index, value);
   // Any edit inside a plugin's own window - what auto-pin captures back into the code.
@@ -5707,7 +5716,7 @@ function trackSampleInfo(sig, cps) {
 // `from` and each grid entry's `cycle` are TRANSPORT cycles - the clock the editor mirrors - but the
 // steps in one are read where the deck's song `clock` is then (see pattern-core's songSteps), the
 // way the scheduler plays them: a track started from the painter's marker lights the bars it plays.
-function highlightGrid(sig, start, end, from, count, clock = null) {
+function highlightGrid(sig, start, end, from, count, clock = null, deck = null) {
   const sigs = patternSigs(sig).filter((s) => s.stepsForCycle);
   const grid = [];
   const base = Math.max(0, from);
@@ -5793,7 +5802,15 @@ function highlightGrid(sig, start, end, from, count, clock = null) {
         }
       }
     }
-    grid.push({ cycle: c, steps: out, ...(gates.length ? { gates: gates.sort((a, b) => a - b) } : {}) });
+    // The cells of the drawn rows in the block (seq(), acid(), kit(), steps()) as the track reads
+    // them this cycle, rests too - what their ruler playheads follow under .rib()/.fast()/.rev().
+    const probed = deck ? patternCore.probedCellSteps?.(sig, deck, start, end, c, clock) : null;
+    grid.push({
+      cycle: c,
+      steps: out,
+      ...(gates.length ? { gates: gates.sort((a, b) => a - b) } : {}),
+      ...(probed?.length ? { probed } : {}),
+    });
   }
   return grid;
 }
@@ -8781,7 +8798,7 @@ const routes = {
       route: patternCore.routeSlots(b.sig),
       sample: b.sig.sampler ? trackSampleInfo(b.sig, clockOf(deck).cps) : null,
       paramNames: paramLabels(b.sig),
-      grid: active.includes(b) ? highlightGrid(b.sig, b.start, b.end, gridFrom, HL_WINDOW, b.trackClock ?? arrangeClocks[deck]) : null,
+      grid: active.includes(b) ? highlightGrid(b.sig, b.start, b.end, gridFrom, HL_WINDOW, b.trackClock ?? arrangeClocks[deck], deck) : null,
     }));
     // Pairs with the event-loop watchdog above: an evaluation that held the process this long
     // starved the scheduler of the OTHER deck too, and the terminal should name the culprit.
@@ -9104,6 +9121,17 @@ const routes = {
     return { status: 200, body: { binds: settings.trackMidi ?? [] } };
   },
 
+  // Performance mode (pattern-core's performance-learn.mjs): GET answers { on, deck, label } - on, and the open
+  // track. Body { on } switches it; { device: { deck, label } | null } is the track whose device window is
+  // open; { deck, rings } the rings the knob controller shows (`[{ channel, cc, position }]`).
+  'GET /api/widgets/performance': async () => ({ status: 200, body: patternCore.performanceState() }),
+  'POST /api/widgets/performance': async (body) => {
+    if (body?.on !== undefined) patternCore.setPerformance(!!body.on);
+    if (body?.device !== undefined) patternCore.setDeviceTrack(body.device?.deck, body.device?.label ?? null);
+    if (body?.rings !== undefined) patternCore.setKnobRings(body?.deck === 'b' ? 'b' : 'a', body.rings);
+    return { status: 200, body: patternCore.performanceState() };
+  },
+
   // Focus (pattern-core's grid-focus.mjs): the widget the editor is on - body { deck, at, kind,
   // color, label }, or { focus: null } - and each deck's tracks with such a widget - { deck, tracks }.
   'POST /api/widgets/focus': async (body) => {
@@ -9145,7 +9173,7 @@ const routes = {
       label,
       // Through the track's own clock where it has one (clip-relative time - see the arrangement
       // pass of /api/evaluate), which holds the deck's clock and so follows its releases and seeks.
-      grid: highlightGrid(t.sig, t.start, t.end, from, count, t.clock ?? arrangeClocks[deckOfKey(label)]),
+      grid: highlightGrid(t.sig, t.start, t.end, from, count, t.clock ?? arrangeClocks[deckOfKey(label)], deckOfKey(label)),
     }));
     return { status: 200, body: { gridFrom: from, gridCount: count, tracks } };
   },

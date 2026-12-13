@@ -232,7 +232,7 @@ test('every atom the grid can light is split off when the grid arrives, not when
     posFromIndex: (i) => i,
     markText: (from, to, opts) => { made.push([from, to, opts.className]); return { clear() {} }; },
   };
-  const region = { cm, anchor: { find: () => ({ from: 100 }) }, grid: new Map(), gates: new Map(), maxEnd: 1, atoms: new Map() };
+  const region = { cm, anchor: { find: () => ({ from: 100 }) }, grid: new Map(), gates: new Map(), probed: new Map(), maxEnd: 1, probedEnd: 1, atoms: new Map() };
   ingestGrid(region, [
     { cycle: 0, steps: [{ start: 0, end: 0.5, locs: [[3, 6], [20, 21]] }, { start: 0.5, end: 1, locs: [[3, 6]] }] },
   ]);

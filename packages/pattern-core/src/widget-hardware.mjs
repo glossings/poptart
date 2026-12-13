@@ -50,17 +50,17 @@ export const MIDI_KEYED = Object.freeze(new Set(HARDWARE_KINDS));
 
 /** The keys of a `{ midi }` object, by kind. */
 export const MIDI_KEYS = Object.freeze({
-  slider: ['cc', 'channel', 'pickup'],
-  knob: ['cc', 'channel', 'pickup'],
-  xy: ['cc', 'channel', 'pickup'],
-  toggle: ['note', 'cc', 'channel'],
-  button: ['note', 'cc', 'channel'],
-  pads: ['note', 'channel'],
-  steps: ['note', 'width', 'row', 'channel'],
-  matrix: ['note', 'width', 'row', 'channel'],
-  sliders: ['cc', 'width', 'row', 'channel', 'pickup'],
+  slider: ['cc', 'channel', 'pickup', 'performance'],
+  knob: ['cc', 'channel', 'pickup', 'performance'],
+  xy: ['cc', 'channel', 'pickup', 'performance'],
+  toggle: ['note', 'cc', 'channel', 'performance'],
+  button: ['note', 'cc', 'channel', 'performance'],
+  pads: ['note', 'channel', 'performance'],
+  steps: ['note', 'width', 'row', 'channel', 'performance'],
+  matrix: ['note', 'width', 'row', 'channel', 'performance'],
+  sliders: ['cc', 'width', 'row', 'channel', 'pickup', 'performance'],
   // A pad per pattern, laid out as a row of cells is - or one knob stepping through them.
-  switcher: ['note', 'width', 'row', 'cc', 'channel', 'pickup'],
+  switcher: ['note', 'width', 'row', 'cc', 'channel', 'pickup', 'performance'],
 });
 
 /** The options a learn replaces in a call: its `{ midi }` object. */
@@ -71,6 +71,15 @@ export const BINDING_KEYS = Object.freeze([MIDI_OPTION]);
  * at `{ midi }`, rather than read.
  */
 export const OLD_BINDING_KEYS = Object.freeze(['cc', 'note', 'channel', 'pickup']);
+
+/**
+ * Whether a control in track `label` of `deck` is in the open track of performance mode: `state` is
+ * `{ on, deck, label }` as the host tells it (see performance-learn.mjs). A performance binding
+ * (`{ midi: { performance: true } }`) is followed, and learn takes a control, only then.
+ */
+export function inOpenTrack(state, deck, label) {
+  return !!state?.on && label != null && state.deck === deck && state.label === label;
+}
 
 /** Where a control's binding is written in its options: its `{ midi }` object. */
 export function bindingOptions(kind, opts) {
@@ -130,6 +139,7 @@ function gridBinding(kind, o, { num, warn, count }) {
     else warn(`[widgets] ${kind}({ midi: { channel } }) is from 1 to 16`);
   }
   if (o.pickup != null && type === 'cc') b.pickup = !!o.pickup;
+  if (o.performance != null) b.performance = !!o.performance;
   const out = [];
   for (let k = 0; k < n; k++) if (!midiNumber(gridNumber(b, k))) out.push(k);
   if (out.length) warn(`[widgets] ${kind}({ midi: { ${type}: ${first} } }) puts ${out.length === 1 ? `item ${out[0]}` : `${out.length} of its items`} past 0 to 127 - ${out.length === 1 ? 'it has' : 'they have'} no ${type}`);
@@ -143,7 +153,8 @@ const midiNumber = (v) => Number.isInteger(v) && v >= 0 && v <= 127;
  * What a control's hardware options say, checked: `{ cc: [n] | [x, y] | null, note, channel,
  * pickup }`, or null when it names no hardware. `o` is the options object as evaluated, `num(x)` a
  * value as a plain number (NaN when it is none), `warn(text)` says what is wrong with one - it is
- * left out and the rest still bind. Pads take `count` as well: their notes are `note` up, one a pad.
+ * left out and the rest still bind. `performance: true` in it makes the binding follow only while its
+ * track is open in performance mode (the result has `performance` then). Pads take `count` as well: their notes are `note` up, one a pad.
  * steps(), matrix() and sliders() take it too: how many items the grid has; their `o` is their
  * `{ midi }` object (see bindingOptions and gridBinding).
  */
@@ -194,6 +205,8 @@ export function hardwareBinding(kind, o, { num = Number, warn = () => {}, count 
     if (isGate(kind)) warn(`[widgets] ${kind}({ midi: { pickup } }) is for a knob, a slider or a pad`);
     else b.pickup = !!o.pickup;
   }
+  // Followed only while the track the control is in is open in performance mode (see performance-learn.mjs).
+  if (o.performance != null) b.performance = !!o.performance;
   return b.cc || b.note != null ? { ...b, kind } : null;
 }
 

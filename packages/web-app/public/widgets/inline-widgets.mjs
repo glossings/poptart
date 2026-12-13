@@ -125,6 +125,24 @@ const MOVE_WHAT = {
   switcher: 'the pad for its first pattern, or turn a knob',
 };
 
+// Performance mode (see pattern-core's performance-learn.mjs), as the host tells it: `{ on, deck, label }` -
+// on or off, and the open track. A binding written `{ midi: { performance: true } }` is followed only
+// while it is on and its control is in the open track; and learn, while it is on, takes the controls of
+// the open track only, writing that into what it learns. Each editor's repaint of its bindings when it changes.
+let perf = { on: false, deck: null, label: null };
+const perfRepaints = new Set();
+
+/** Performance mode and the open track, from the host. */
+export function setPerformanceState(s) {
+  const next = { on: !!s?.on, deck: s?.deck ?? null, label: s?.label ?? null };
+  if (next.on === perf.on && next.deck === perf.deck && next.label === perf.label) return;
+  perf = next;
+  for (const fn of perfRepaints) fn();
+}
+
+/** `{ on, deck, label }`: performance mode and the open track. */
+export const performanceNow = () => ({ ...perf });
+
 /** Whether learn mode is on. */
 export function widgetLearnOn() {
   return !!learning;
@@ -149,7 +167,10 @@ function loadCss() {
  * One editor's widgets. `cm` is the CodeMirror instance, `calls` pattern-core's widget-calls.mjs,
  * `api(method, path, body)` the editor's request helper, `deck` which deck the buffer is.
  * `cyclePos()` is the deck's clock now, `cycleAtMs(ms)` the same at a wall-clock time, and
- * `isPlaying()` whether it runs. `litSpans()` is what the playback highlighter is lighting in
+ * `isPlaying()` whether it runs. `probedSpans(from, to)` is the cells of the drawn rows the track
+ * playing the block holding that range of the document is at now, as it reads them - rests too, and
+ * under .rib(), .fast(), .rev() where the track goes rather than the transport - or null while the
+ * grid has none to say; the ruler playheads follow it. `litSpans()` is what the playback highlighter is lighting in
  * this document right now, as `[from, to)` offsets: the folded controls light the cells whose
  * text it names, so a cell is lit when it sounds and not otherwise; `gridChanged()`, when given,
  * is told once a folded control's new row has reached the host, so the highlighter can fetch the
@@ -174,6 +195,7 @@ export function createInlineWidgets({
   cycleAtMs = null,
   isPlaying = () => false,
   litSpans = () => [],
+  probedSpans = () => null,
   gridChanged = null,
   trackColor = null,
   listenHardware = null,
@@ -724,6 +746,23 @@ export function createInlineWidgets({
     return spans.filter(([a, b]) => a >= from && b <= to);
   }
 
+  // The cell of a row the track's own reading has playing now, for its ruler's playhead: its index
+  // in `cells` (parseCells' read of the row's text, which starts at `abs`), null when no cell of
+  // the row is playing (a row the track does not play has no playhead), undefined when there is no
+  // reading to follow yet - the row is not written out, or the grid has not said - and the playhead
+  // counts steps from the clock instead.
+  function probedCell(w, abs, cells) {
+    if (abs < 0) return undefined;
+    const found = w.mark?.find();
+    if (!found?.from || !found.to) return undefined;
+    const from = cm.indexFromPos(found.from);
+    const to = cm.indexFromPos(found.to);
+    const spans = probedSpans(from, to);
+    if (spans == null) return undefined;
+    const lit = M.litCells(spans.filter(([a, b]) => a >= from && b <= to), abs, cells);
+    return lit.length ? lit[0] : null;
+  }
+
   // Lights the cells (`'now'`) whose text is sounding, as the highlighter would light the text
   // under the fold; `els` are the cells' elements. Cheap when nothing changed.
   function lightCells(w, els, on) {
@@ -943,9 +982,13 @@ export function createInlineWidgets({
     // The step playing at cycle position `pos` while `running` - or, given `stepAt`, the one it says
     // (seq()'s mono row, pushed) - marked on the ruler. A step is 1/(the row's steps) of a cycle and
     // the loop's steps play over and over from cycle 0, as acid(), kit() and seq() play them.
-    lr.play = (pos, running, stepAt = null) => {
+    // `probed()`, when given, is what the track's own reading says (see probedCell): a step, or null
+    // for none, wins over the count; undefined leaves it to the count.
+    lr.play = (pos, running, stepAt = null, probed = null) => {
       let step = null;
-      if (running && lr.els.length) {
+      const probe = running && lr.els.length ? probed?.() : undefined;
+      if (probe !== undefined) step = probe;
+      else if (running && lr.els.length) {
         if (stepAt) step = stepAt(pos);
         else {
           const { from, to } = loopOf(read());
@@ -1457,7 +1500,7 @@ export function createInlineWidgets({
       // A pad on a controller: a click on its cell (see hardware below).
       w.hw = {
         count: () => calls.parseCells(row().text).length,
-        flip: (i) => setCell(i, !calls.parseCells(row().text)[i]?.on),
+        flip: (i, on) => setCell(i, on ?? !calls.parseCells(row().text)[i]?.on),
         press() {},
         release() {},
       };
@@ -1804,9 +1847,9 @@ export function createInlineWidgets({
       };
       w.hw = {
         count: () => rowsNow().reduce((sum, r) => sum + calls.parseCells(r.text).length, 0),
-        flip: (item) => {
+        flip: (item, on) => {
           const at = cellOf(item);
-          if (at) toggleAt(at.r, at.c, !at.on);
+          if (at) toggleAt(at.r, at.c, on ?? !at.on);
         },
         press() {},
         release() {},
@@ -1942,7 +1985,7 @@ export function createInlineWidgets({
         return calls.matrixRows(a.text, 0).map((r) => ({ ...r, abs: at.base + a.from }));
       };
       // New sounds for the slots not held, each row renamed in place, then heard.
-      roll.addEventListener('click', () => {
+      w.reroll = () => {
         const rows = rowsNow();
         if (!rows.length) return;
         const names = rows.map((r) => r.key);
@@ -1955,7 +1998,8 @@ export function createInlineWidgets({
         }));
         w.dirty = true;
         evaluate?.();
-      });
+      };
+      roll.addEventListener('click', () => w.reroll());
       // Spread and drift: the value where the hand is across the box, written into the call's
       // options and heard once the hand lets go.
       const KNOBS = [{ key: 'spread', def: 0.2 }, { key: 'drift', def: 0.2 }];
@@ -2018,7 +2062,8 @@ export function createInlineWidgets({
       const tick = w.tick;
       w.tick = (pos, running) => {
         lr.place();
-        lr.play(pos, running && keyOf(w) != null);
+        const r = rowsNow()[0];
+        lr.play(pos, running && keyOf(w) != null, null, () => (r ? probedCell(w, r.form === 'text' ? r.abs + r.from : -1, calls.parseCells(r.text)) : undefined));
         tick(pos, running);
       };
       const render = w.render;
@@ -2314,7 +2359,10 @@ export function createInlineWidgets({
       w.tick = (pos, running) => {
         adoptRow(w);
         lr.place();
-        lr.play(pos, running && keyOf(w) != null);
+        lr.play(pos, running && keyOf(w) != null, null, () => {
+          const s = state();
+          return probedCell(w, s.abs, calls.parseAcidRow(s.text));
+        });
         const spans = running ? litWithin(w) : [];
         if (!spans.length) return lightCells(w, noteEls, []);
         const s = state();
@@ -2808,7 +2856,12 @@ export function createInlineWidgets({
       w.tick = (pos, running) => {
         lr.place();
         // In mono the row plays pushed: the playhead follows the step sounding (see seqPlayStep).
-        lr.play(pos, running && keyOf(w) != null, (p) => calls.seqPlayStep(state().text, p, monoOf(), liveNow()));
+        lr.play(pos, running && keyOf(w) != null, (p) => calls.seqPlayStep(state().text, p, monoOf(), liveNow()), () => {
+          const s = state();
+          const t = probedCell(w, s.abs, stepsOf(s.text));
+          // The cells are drawn where they sound: the text's step is at the drawn step that comes from it.
+          return t == null ? t : calls.seqDrawn(s.text, liveNow()).map.indexOf(t);
+        });
         askDriven();
         tap.classList.toggle('idle', !running);
         const s = state();
@@ -3909,7 +3962,8 @@ export function createInlineWidgets({
     // A row's binding counts its items as the code has them now, cells added or taken since.
     // ...all but the one being traced: its pads are saying where it is, not clicking it.
     controls: () => [...widgets, ...folds, ...switchers]
-      .filter((w) => !w.gone && w.hw && HARDWARE.has(w.kind) && bindingOf(w) && !(learning?.tracing != null && learning.tracing === keyOf(w)))
+      .filter((w) => !w.gone && w.hw && HARDWARE.has(w.kind) && bindingOf(w) && !(learning?.tracing != null && learning.tracing === keyOf(w))
+        && (!bindingOf(w).performance || inOpenTrack(w)))
       .map((w) => {
         const bind = bindingOf(w);
         return { key: w, kind: w.kind, bind: bind.grid && w.hw.count ? { ...bind, count: w.hw.count() } : bind };
@@ -3939,6 +3993,43 @@ export function createInlineWidgets({
     }
     driver?.sync();
     bindingColors();
+    syncRings();
+  }
+
+  // --- performance mode ----------------------------------------------------------------------------
+
+  // Whether a control is in the track open in performance mode.
+  const inOpenTrack = (w) => calls.inOpenTrack(perf, deck, labelOf(w));
+  perfRepaints.add(() => syncHardware());
+
+  // The ring of each knob mapped for performance shows where its control is: told to the host, which
+  // sends it to the knob controller. A knob whose performance control is not live shows the control the
+  // rest of the code binds it to, if there is one; otherwise it is left as it is. Followed while one is
+  // mapped, and told only when it changes.
+  let ringTimer = null;
+  let sentRings = '[]';
+  const RING_POLL_MS = 100;
+  const ringKey = (b) => `${b.channel ?? 0}|${b.cc[0]}`;
+  const ringable = (w, b) => (w.kind === 'knob' || w.kind === 'slider') && b?.cc?.length === 1 && w.hw?.position;
+  function syncRings() {
+    const all = [...widgets, ...folds].filter((w) => !w.gone && w.hw);
+    const mapped = new Set(all.filter((w) => bindingOf(w)?.performance && ringable(w, bindingOf(w))).map((w) => ringKey(bindingOf(w))));
+    if (mapped.size && ringTimer == null) ringTimer = setInterval(syncRings, RING_POLL_MS);
+    if (!mapped.size && ringTimer != null) {
+      clearInterval(ringTimer);
+      ringTimer = null;
+    }
+    const rings = [];
+    const seen = new Set();
+    for (const { key: w, bind } of hand.controls()) {
+      if (!ringable(w, bind) || !mapped.has(ringKey(bind)) || seen.has(ringKey(bind))) continue;
+      seen.add(ringKey(bind));
+      rings.push({ channel: bind.channel ?? null, cc: bind.cc[0], position: Math.round(w.hw.position(0) * 1000) / 1000 });
+    }
+    const text = JSON.stringify(rings);
+    if (text === sentRings) return;
+    sentRings = text;
+    Promise.resolve(api('POST', '/api/widgets/performance', { deck, rings })).catch(() => {});
   }
 
   // Each control bound to a controller, in its track's color: ringed so on screen (theme's colors,
@@ -4063,7 +4154,12 @@ export function createInlineWidgets({
       focusUnlisten = listenHardware((msg) => {
         if (msg?.type === 'focusPress' && msg.deck === deck) {
           const w = [...folds, ...widgets].find((x) => !x.gone && keyOf(x) === msg.at);
-          w?.hw?.flip?.(msg.item);
+          w?.hw?.flip?.(msg.item, msg.on);
+        } else if (msg?.type === 'performanceOp' && msg.deck === deck) {
+          // Performance mode's Randomize and Re-roll pads: what the right-click menu's randomize and the kit's [new] do.
+          const w = [...folds, ...widgets].find((x) => !x.gone && keyOf(x) === msg.at);
+          if (msg.op === 'randomize') w?.randomize?.();
+          else if (msg.op === 'reroll') w?.reroll?.();
         } else if (msg?.type === 'acidEdit' && msg.deck === deck) {
           const w = [...folds, ...widgets].find((x) => !x.gone && keyOf(x) === msg.at);
           w?.acidOp?.(msg.op);
@@ -4078,6 +4174,8 @@ export function createInlineWidgets({
             focusMark?.clear();
             const start = w ? startOf(w) : null;
             focusMark = start ? cm.setBookmark(start, { insertLeft: false }) : null;
+            // Picked on the controller: the code scrolls to it, with room around it.
+            if (start) cm.scrollIntoView(start, Math.round(cm.getScrollInfo().clientHeight / 3));
           }
           for (const fn of focusRepaints) fn();
         }
@@ -4136,9 +4234,21 @@ export function createInlineWidgets({
     learning?.stopFor(true);
   }
 
+  // What learn writes: in performance mode, a binding that follows only in performance mode.
+  const learnedOpts = (opts) => (perf.on ? { ...opts, performance: true } : opts);
+
   function learnControl(w) {
     if (!learning) startLearn();
     if (!learning) return;
+    // Performance mode learns the controls of the open track, and no others.
+    if (perf.on && !inOpenTrack(w)) {
+      learning.learner?.stop();
+      learning.learner = null;
+      learning.w?.el?.classList.remove('iw-learning');
+      learning.w = null;
+      learnSay(`performance mode learns the controls of ${perf.label ?? 'the open track'} only`, 'warn');
+      return;
+    }
     learning.learner?.stop();
     learning.w?.el?.classList.remove('iw-learning');
     learning.w = w;
@@ -4175,6 +4285,7 @@ export function createInlineWidgets({
           // gone after it.
           const at = now ? keyOf(now) : null;
           const count = now?.hw?.count?.();
+          opts = learnedOpts(opts);
           if (learning !== mine || !now || !writeBinding(now, opts)) return;
           bindLearned(now, opts, device, at, count, true);
           if (mine.w !== now) {
@@ -4206,6 +4317,7 @@ export function createInlineWidgets({
         mine.learner = null;
         mine.w = null;
         w.el?.classList.remove('iw-learning');
+        opts = learnedOpts(opts);
         if (!writeBinding(w, opts)) return;
         bindLearned(w, opts, device);
         learnSay(`${w.kind}() follows ${label} - click another control, or esc to finish`, 'prompt');
@@ -4824,6 +4936,22 @@ export function createInlineWidgets({
     learnableAt(target) {
       const w = [...widgets, ...folds].find((x) => !x.gone && HARDWARE.has(x.kind) && x.hw && x.el?.contains(target));
       return w ? { kind: w.kind, learn: () => learnControl(w) } : null;
+    },
+    /**
+     * Picks the control whose call holds document index `index` (the innermost) to learn: true when
+     * there is one - the call may not be drawn yet, right after an evaluation.
+     */
+    learnAt(index) {
+      let best = null;
+      for (const w of [...folds, ...widgets]) {
+        if (w.gone || !HARDWARE.has(w.kind) || !w.hw) continue;
+        const at = locate(w);
+        if (!at || at.close < 0 || index < at.base || index > at.base + at.close + 1) continue;
+        if (!best || at.base >= best.base) best = { w, base: at.base };
+      }
+      if (!best) return false;
+      learnControl(best.w);
+      return true;
     },
     /**
      * The switcher() whose call holds document index `index` (the innermost, when they nest):
