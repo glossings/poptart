@@ -41,6 +41,7 @@ let mixctlMod = null; // mixctl.mjs - the mixer's gain/pan trim reads and code e
 let groupsMod = null; // groups.mjs - the track tree: who is in which group, and in what order
 let recordMod = null; // record.mjs - a live take into a roll (the ● rec and capture paths)
 let keysCaptureMod = null; // keys-capture.mjs - the header capture's reads of midikeys() tracks
+let seqMiniMod = null; // seq-mini.mjs - a seq() as mini notation and back, for the editor menu
 let slicesMod = null; // slices.mjs - reading, tidying and writing a _slices() set's positions
 let sliceGridMod = null; // osc-engine's slice-grid-core.mjs - where .slices(8)/.slices("1/4") cut a file
 let samplerctlMod = null; // samplerctl.mjs - the envelope panel's sampler-control reads and code edits
@@ -72,9 +73,11 @@ const coreReady = Promise.all([
   import('/osc-engine/slice-grid-core.mjs'),
   import('/pattern-core/character.mjs'),
   import('/pattern-core/keys-capture.mjs'),
+  import('/pattern-core/seq-mini.mjs'),
 ])
-  .then(([m, l, s, pr, nt, mx, rc, ar, hm, ro, sl, gr, sc, gv, lr, ec, un, sg, ch, kc]) => {
+  .then(([m, l, s, pr, nt, mx, rc, ar, hm, ro, sl, gr, sc, gv, lr, ec, un, sg, ch, kc, sm]) => {
     keysCaptureMod = kc;
+    seqMiniMod = sm;
     envctlMod = ec;
     characterMod = ch;
     unitsMod = un;
@@ -147,6 +150,22 @@ function followPerformance() {
   listenWidgetHardware((msg) => { if (msg?.type === 'performanceTrack') inlineWidgetsMod?.mod.setPerformanceState(msg); });
 }
 
+/** The grid controller's Learn button: learn on, in performance mode for the track picked; or learn off. */
+async function learnFromController() {
+  const mod = inlineWidgetsMod?.mod;
+  if (!mod) return;
+  if (!mod.widgetLearnOn() && !mod.performanceNow().on) {
+    try {
+      mod.setPerformanceState(await api('POST', '/api/widgets/performance', { on: true }));
+    } catch (e) {
+      logLine(e.message ?? String(e), true);
+      return;
+    }
+  }
+  const perf = mod.performanceNow();
+  toggleWidgetLearn(editorOfDeck(perf.deck ?? (mixModeOn ? djActiveDeck : 'a')) ?? cm);
+}
+
 /** Performance mode switched on or off from the editor. */
 function togglePerformance() {
   const on = !inlineWidgetsMod?.mod.performanceNow().on;
@@ -174,6 +193,16 @@ function listenWidgetHardware(fn) {
       try { msg = JSON.parse(e.data); } catch { return; }
       // A grid controller's Capture button: the header's own (see captureAll), once - not once an editor.
       if (msg?.type === 'capture') captureAll();
+      // ...and its Learn button: learn mode on or off, as the learn key does.
+      // The controller's Learn learns for the track picked on it: performance mode goes on with it, so
+      // what is learned follows only in that track, and only in performance mode.
+      if (msg?.type === 'learn') learnFromController();
+      // ...and its Map button: the controller map, open or shut.
+      if (msg?.type === 'map') toggleControllerMap();
+      // ...and its Quantize button: the capture's quantize, a step along (see stepCaptureQuantize).
+      if (msg?.type === 'quantize') stepCaptureQuantize();
+      // ...and step record on a midikeys() track: on, off, and each step to write (see stepRecordMessage).
+      if (msg?.type === 'stepRecord') stepRecordMessage(msg);
       for (const f of widgetHardwareListeners) f(msg);
     };
   }
@@ -3229,6 +3258,35 @@ function writeSeqTake(ed, iw, t) {
   return name;
 }
 
+/**
+ * An env() setting's take, moved in the envelope editor: the setting written in the call as
+ * `knob(value, min, max).record({ cycles, take })`, as a seq() option's take is. One the code sets
+ * with anything but a number is left alone and said so. The take's shape name, or null.
+ */
+function writeEnvTake(ed, t) {
+  if (!envctlMod) return null;
+  const code = ed.getValue();
+  const call = envctlMod.findEnvCallAt(code, t.env.at);
+  if (!call || call.start !== t.env.at) {
+    logLine(`capture: the env() whose ${t.env.key} moved is no longer there`, true);
+    return null;
+  }
+  const field = envctlMod.readEnvCall(code, call).fields[t.env.key];
+  const name = freeTakeName(ed, call.start, ['']);
+  const range = { min: t.min, max: t.max, curve: t.curve, curveExp: t.curveExp };
+  const text = `${controlCallText('knob', formatInRange(t.value, range), range)}.record({ cycles: ${t.cycles}, take: ${JSON.stringify(name)} })`;
+  const { edits, skipped } = envctlMod.envCallEdits(code, call, { [t.env.key]: { text } });
+  if ((field && !field.literal) || skipped.length || !edits.length) {
+    logLine(`capture: ${t.env.key} of env() is already set by code - left as it is`, true);
+    return null;
+  }
+  ed.operation(() => {
+    for (const e of edits) ed.replaceRange(e.text, ed.posFromIndex(e.from), ed.posFromIndex(e.to));
+  });
+  writeTakeShapes(ed, [name], t.shapes, t.cycles);
+  return name;
+}
+
 /** `knob(value, min, max, step, { curve, curveExp })` - a ranged control's call, as short as it can be. */
 function controlCallText(kind, valueText, { min, max, step = null, curve = 'lin', curveExp = null }) {
   const args = [valueText, String(min), String(max)];
@@ -3312,7 +3370,7 @@ async function captureAll() {
         if (t.source === 'param') {
           // A device control moved in its window: `.param("Name", knob(...).record(...))` - or, for
           // a kit() setting, the take written in its place in the call (see writeKitTake).
-          const id = t.seq ? writeSeqTake(ed, iw, t) : kitTakeTarget(t) ? writeKitTake(ed, t) : writeParamTake(ed, t);
+          const id = t.seq ? writeSeqTake(ed, iw, t) : t.env ? writeEnvTake(ed, t) : kitTakeTarget(t) ? writeKitTake(ed, t) : writeParamTake(ed, t);
           if (id) { ids.push(id); lengths.add(t.cycles); byHand = true; }
           continue;
         }
@@ -8634,7 +8692,12 @@ function deviceScaleWidget(trackLabel, slot, widget, cell) {
 /** One control: its name, the widget itself, and what it currently reads. */
 function deviceWidget(trackLabel, slot, widget, { bare = false } = {}) {
   const plain = !widget.modulatedBy && !widget.takes && widget.widget !== 'button';
-  if (plain && setByCodeOnly(trackLabel, slot, widget)) widget = { ...widget, modulatedBy: 'code' };
+  if (plain && setByCodeOnly(trackLabel, slot, widget)) {
+    widget = { ...widget, modulatedBy: 'code' };
+    // Set by a call - a knob() just written by learn - that the engine has not started playing
+    // yet: the window asks again in a moment (see refreshDevicePanel), so it follows the control.
+    if ((codeParamCall(trackLabel, slot, widget)?.text ?? '').includes('(')) devicePanelSettling = true;
+  }
   deviceWidgetSpecs.set(widget.id, widget);
   if (widget.text != null) deviceParamTexts.set(widget.id, widget.text);
   const builtValue = widget.value; // where it was when the window was drawn (see kitOwnsParam)
@@ -9429,7 +9492,12 @@ function saveKitPreset(trackLabel, id) {
  * slot. An evaluation is the usual something else: it can load a different device there, or set
  * the very parameter the panel is showing.
  */
-function refreshDevicePanel() {
+// A control in the window is set by a call the engine is not playing yet (see deviceWidget).
+let devicePanelSettling = false;
+const DEVICE_SETTLE_MS = 250;
+const DEVICE_SETTLE_TRIES = 4;
+
+function refreshDevicePanel(settle = 0) {
   if (!devicePanelAt) return;
   // Not under a hand: a kit setting dragged in the window is evaluated as it moves, and the
   // window rebuilt then would take the knob out from under it. Redrawn once it is let go.
@@ -9437,7 +9505,18 @@ function refreshDevicePanel() {
   const { trackLabel, slot } = devicePanelAt;
   // A redraw, not an opening: the slot is not taken by hand again (see the hosts' showEditor).
   api('POST', '/api/showEditor', { trackId: trackLabel, slot, refresh: true })
-    .then((res) => { if (res?.panel) showDevicePanel(trackLabel, slot, res.panel, { raise: false }); })
+    .then((res) => {
+      if (!res?.panel) return;
+      devicePanelSettling = false;
+      showDevicePanel(trackLabel, slot, res.panel, { raise: false });
+      // A refresh right after an evaluation can beat the engine to a control just written as a
+      // call: asked again until the engine plays it, or a few tries have gone by.
+      if (devicePanelSettling && settle < DEVICE_SETTLE_TRIES) {
+        setTimeout(() => {
+          if (devicePanelAt?.trackLabel === trackLabel && devicePanelAt?.slot === slot) refreshDevicePanel(settle + 1);
+        }, DEVICE_SETTLE_MS);
+      }
+    })
     // The track may have been renamed or deleted by the edit that triggered this - that is not
     // an error worth a console line, it just means there is nothing to show any more.
     .catch(() => hideDevicePanel());
@@ -21879,6 +21958,62 @@ captureBtn.addEventListener('click', () => captureAll());
 /** The quantize the rec options ask for: slots per cycle, 0 = off. */
 const recQuantize = () => Number(recGrid.value) || 0;
 
+// Step record on a midikeys() track (pattern-core's stepRecordEdge), live: while Record is on the
+// track plays on as it was, and each key, or the keys held together, is the next step of the take - a
+// 16th each, whenever it is pressed - with the Launchpad's rest and tie buttons a step off and a note
+// held on. Record again swaps the take in as the seq()'s loop (see keys-capture's stepRecordTake),
+// made beside the keys when the track has no seq().
+let stepRec = null; // { deck, label, steps, scale }: the take so far
+const stepRecEvalSoon = { timer: null, ed: null };
+// `next` as the editor's text, the one span that differs replaced, then evaluated.
+function stepRecordWrite(ed, next) {
+  const was = ed.getValue();
+  if (next === was) return;
+  let a = 0;
+  while (a < was.length && a < next.length && was[a] === next[a]) a++;
+  let b = 0;
+  while (b < was.length - a && b < next.length - a && was[was.length - 1 - b] === next[next.length - 1 - b]) b++;
+  ed.replaceRange(next.slice(a, next.length - b), ed.posFromIndex(a), ed.posFromIndex(was.length - b));
+  deckEvalSoon(stepRecEvalSoon, ed, 60);
+}
+function stepRecordMessage(msg) {
+  const ed = deckEditor(msg.deck);
+  if (!ed || !keysCaptureMod) return;
+  const mine = stepRec && stepRec.deck === msg.deck && stepRec.label === msg.label;
+  if (msg.on === true) {
+    stepRec = { deck: msg.deck, label: msg.label, steps: [], scale: null };
+    logLine(`step record: ${msg.label}`, 'ok');
+    return;
+  }
+  if (msg.on === false) {
+    if (!mine) return;
+    const take = stepRec;
+    stepRec = null;
+    if (take.steps.length) stepRecordWrite(ed, keysCaptureMod.stepRecordTake(ed.getValue(), take.label, take.steps, take.scale));
+    logLine(`step record off: ${take.label} - ${take.steps.length} step${take.steps.length === 1 ? '' : 's'}`, 'ok');
+    return;
+  }
+  if (!msg.step || !mine) return;
+  stepRec.steps.push(msg.step);
+  stepRec.scale = msg.scale ?? stepRec.scale;
+  logLine(`step record: ${msg.label} - ${stepRec.steps.map(keysCaptureMod.stepWord).join(' ')}`, 'ok');
+}
+
+// The capture's quantize, told to the host so a controller's Quantize button lights with it (see
+// pattern-core's setCaptureQuantize), and stepped from that button: off, 1/16, 1/8, 1/4, off again.
+function sendCaptureQuantize() {
+  api('POST', '/api/widgets/focus', { quantize: recQuantize() }).catch(() => {});
+}
+function stepCaptureQuantize() {
+  const steps = [0, 16, 8, 4];
+  const at = steps.indexOf(recQuantize());
+  recGrid.value = String(steps[(at + 1) % steps.length]);
+  recGrid.dispatchEvent(new Event('change'));
+  logLine(`capture quantize: ${recGrid.selectedOptions[0].textContent}`, 'ok');
+}
+recGrid.addEventListener('change', sendCaptureQuantize);
+setTimeout(sendCaptureQuantize, 500);
+
 let recStarting = false; // a second click before the first start answers would arm twice
 
 async function startMidiRecord() {
@@ -26598,6 +26733,123 @@ document.getElementById('aboutClose').onclick = () => aboutPanelEl.classList.add
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !aboutPanelEl.classList.contains('hidden')) aboutPanelEl.classList.add('hidden');
 });
+// The controller map: a floating panel of what each connected controller's pads, buttons and knobs do now,
+// as the host works it out (GET /api/widgets/map - the same code that decides the lights). Opened by its
+// hotkey, a Launchpad's top row button 95 and the like; kept in step by polling while it is open.
+const controllerMapEl = document.getElementById('controllerMap');
+const controllerMapBody = document.getElementById('controllerMapBody');
+let controllerMapTimer = null;
+let controllerMapDrawn = '';
+
+function cmapTextColor(hex) {
+  if (!hex) return null;
+  const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+  return (0.299 * r + 0.587 * g + 0.114 * b) / 255 > 0.55 ? '#111' : '#fff';
+}
+
+function drawControllerMap(devices) {
+  const text = JSON.stringify(devices);
+  if (text === controllerMapDrawn) return;
+  controllerMapDrawn = text;
+  controllerMapBody.textContent = '';
+  if (!devices.length) {
+    const none = document.createElement('div');
+    none.className = 'cmap-device-name';
+    none.textContent = 'no controller connected';
+    controllerMapBody.append(none);
+    return;
+  }
+  // The pad grids on the left, the knob controllers and the rest on the right.
+  const columns = [document.createElement('div'), document.createElement('div')];
+  for (const col of columns) col.className = 'cmap-column';
+  for (const d of devices) {
+    const box = document.createElement('div');
+    const name = document.createElement('div');
+    name.className = 'cmap-device-name';
+    name.textContent = d.device;
+    box.append(name);
+    if (d.kind === 'list') {
+      const ul = document.createElement('ul');
+      ul.className = 'cmap-list';
+      for (const item of d.items) {
+        const li = document.createElement('li');
+        li.textContent = item;
+        ul.append(li);
+      }
+      box.append(ul);
+    } else {
+      const grid = document.createElement('div');
+      grid.className = 'cmap-grid';
+      grid.style.gridTemplateColumns = `repeat(${d.cols}, 68px)`;
+      grid.style.gridTemplateRows = `repeat(${d.rows}, 36px)`;
+      for (const c of d.cells) {
+        const cell = document.createElement('div');
+        cell.className = `cmap-cell${c.lit ? ' lit' : ''}`;
+        cell.style.gridColumn = String(c.x + 1);
+        cell.style.gridRow = String(c.y + 1);
+        if (c.color) {
+          cell.style.background = c.color;
+          cell.style.color = cmapTextColor(c.color);
+        }
+        for (const [cls, t] of [['', c.label], ['cmap-sub', c.sub]]) {
+          if (!t) continue;
+          const line = document.createElement('span');
+          if (cls) line.className = cls;
+          line.textContent = t;
+          cell.append(line);
+        }
+        cell.title = [c.label, c.sub].filter(Boolean).join(' - ');
+        grid.append(cell);
+      }
+      box.append(grid);
+    }
+    columns[d.kind === 'grid' ? 0 : 1].append(box);
+  }
+  controllerMapBody.append(...columns.filter((col) => col.childElementCount));
+}
+
+async function pollControllerMap() {
+  try {
+    drawControllerMap(await api('GET', '/api/widgets/map'));
+  } catch { /* the host is between restarts: the next poll asks again */ }
+}
+
+function toggleControllerMap(on = controllerMapEl.classList.contains('hidden')) {
+  controllerMapEl.classList.toggle('hidden', !on);
+  clearInterval(controllerMapTimer);
+  controllerMapTimer = null;
+  if (!on) return;
+  bringPanelToFront(controllerMapEl);
+  controllerMapDrawn = '';
+  pollControllerMap();
+  controllerMapTimer = setInterval(pollControllerMap, 250);
+}
+document.getElementById('controllerMapClose').onclick = () => toggleControllerMap(false);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !controllerMapEl.classList.contains('hidden')) toggleControllerMap(false);
+});
+// Moved by its head, and left where it was put.
+document.getElementById('controllerMapHead').addEventListener('mousedown', (e) => {
+  if (e.target.closest('button')) return;
+  const box = controllerMapEl.getBoundingClientRect();
+  const dx = e.clientX - box.left;
+  const dy = e.clientY - box.top;
+  bringPanelToFront(controllerMapEl);
+  const move = (m) => {
+    controllerMapEl.style.right = 'auto';
+    controllerMapEl.style.bottom = 'auto';
+    controllerMapEl.style.left = `${Math.min(Math.max(0, m.clientX - dx), window.innerWidth - 80)}px`;
+    controllerMapEl.style.top = `${Math.min(Math.max(0, m.clientY - dy), window.innerHeight - 40)}px`;
+  };
+  const up = () => {
+    window.removeEventListener('mousemove', move);
+    window.removeEventListener('mouseup', up);
+  };
+  window.addEventListener('mousemove', move);
+  window.addEventListener('mouseup', up);
+  e.preventDefault();
+});
+
 // The desktop shell hands a window.open() of a web address to the system browser (main.js).
 document.getElementById('discordOpen').onclick = () => window.open('https://discord.gg/g5F59UdN8b', '_blank', 'noopener');
 
@@ -28818,6 +29070,7 @@ const packMapBuildHead = document.getElementById('packMapBuildHead');
 const packUniqueBtn = document.getElementById('packUnique');
 const packSwapSelBtn = document.getElementById('packSwapSel');
 const packReshuffleBtn = document.getElementById('packReshuffle');
+const packNewKitBtn = document.getElementById('packNewKit');
 const sampleMapBtn = document.getElementById('sampleMapBtn');
 
 const PACK_MODE_KEY = 'poptart.packPickMode';
@@ -28872,6 +29125,7 @@ function packSetMode(mode) {
   for (const el of [packBrowsePath, packBrowseSearch, packBrowseList]) el.classList.toggle('hidden', onMap);
   packMapEl.classList.toggle('hidden', !onMap);
   packUniqueBtn.classList.toggle('hidden', !onMap);
+  packNewKitBtn.classList.toggle('hidden', !onMap);
   if (onMap) {
     // A map on hand that no longer matches what was built (a build nobody was watching) is fetched again.
     const behind = mapStatus && !mapStatus.building && mapStatus.count !== mapState.points.length;
@@ -29013,6 +29267,7 @@ function mapRenderHead() {
   packAddSelBtn.textContent = '← add';
   packAddSelBtn.title = sel ? `add ${packBasename(sel.path)} to the pack (←)` : 'select a sound on the map first';
   packUniqueBtn.disabled = !packState?.own || !n;
+  packNewKitBtn.disabled = !packState?.own || !n;
 }
 
 // --- geometry ---
@@ -29351,6 +29606,27 @@ async function packReshuffle() {
   }
 }
 
+// new kit: the pack's files replaced by one sound per drum type the map knows - kick first, in the
+// order sample-map-core's KIT_TYPES gives - each a random member of its type, from different
+// folders where it can. Pressing again rolls another; ⇄ and reshuffle work on the result.
+async function packNewKit() {
+  if (!packState?.own) return packRefuseLibrary();
+  try {
+    const { kit, missing } = await api('POST', '/api/sampleMap/newKit', {});
+    if (!kit.length) return packSay('nothing on the map to make a kit from', true);
+    packState.entries = kit.map(packEntryFor);
+    packSel.entries = new Set();
+    packSel.entriesAnchor = null;
+    packWrite();
+    packRenderEntries();
+    packRenderBrowse();
+    packSay(`new kit of ${kit.length}${missing.length ? ` · no ${missing.join(', ')} on the map` : ''}`);
+    mapDraw();
+  } catch (e) {
+    packSay(e.message ?? String(e), true);
+  }
+}
+
 // The sounds tab's "map" button: the pack panel, on its map, on a pack - the first one defined
 // here, or a new one called kit if there is none.
 function openSampleMap() {
@@ -29370,6 +29646,7 @@ function initPackMap() {
   packUniqueBtn.addEventListener('click', () => packUnique());
   packSwapSelBtn.addEventListener('click', () => packSwapIndexes([...packSel.entries].map(Number)));
   packReshuffleBtn.addEventListener('click', () => packReshuffle());
+  packNewKitBtn.addEventListener('click', () => packNewKit());
   sampleMapBtn.addEventListener('click', () => openSampleMap());
 
   new ResizeObserver(() => { if (packMode === 'map' && packState) mapResize(); }).observe(packMapCanvas);
@@ -31629,12 +31906,51 @@ function envModSend(body, commit) {
   else envModPreview(set);
 }
 
+// The range each setting's capture is taken over, as a knob() of that range is written: a time on
+// the boxes' own sweep, the curve over the wheel's steps. min and max have no range of their own,
+// so each gets one around where it was first moved, kept for as long as the page is open so the
+// moves kept for the capture are all measured the same way.
+const ENV_MOVE_RANGES = {
+  attack: { min: 0, max: 10, curve: 'pow', curveExp: 3 },
+  decay: { min: 0, max: 10, curve: 'pow', curveExp: 3 },
+  release: { min: 0, max: 10, curve: 'pow', curveExp: 3 },
+  sustain: { min: 0, max: 1 },
+  curve: { min: -8, max: 8 },
+};
+const envMoveOpenRanges = new Map();
+
+function envMoveRange(deck, at, key, value) {
+  if (ENV_MOVE_RANGES[key]) return ENV_MOVE_RANGES[key];
+  const id = `${deck}:${at}:${key}`;
+  if (!envMoveOpenRanges.has(id)) {
+    const r = Math.max(1, Math.pow(10, Math.ceil(Math.log10(Math.max(1e-9, 2 * Math.abs(value))))));
+    envMoveOpenRanges.set(id, { min: -r, max: r });
+  }
+  return envMoveOpenRanges.get(id);
+}
+
+/** Settings moved by hand, kept for the header's capture (see pattern-core's feedEnvMoves). */
+function envModReportMoves(set) {
+  const found = envModCall();
+  if (!found) return;
+  const deck = deckOfCM(envModCM);
+  const at = found.call.start;
+  const moves = [];
+  for (const [key, v] of Object.entries(set)) {
+    const value = Number(v);
+    if (!envctlMod.ENV_KEYS.includes(key) || !Number.isFinite(value) || envModFixedText(key) != null) continue;
+    moves.push({ key, value, curve: 'lin', curveExp: null, ...envMoveRange(deck, at, key, value) });
+  }
+  if (moves.length) Promise.resolve(api('POST', '/api/envMove', { deck, at, moves })).catch(() => {});
+}
+
 /**
  * A gesture in progress: drawn and printed, and written into the call as it moves, so it is heard
  * while the hand is still on it - evaluated at most every ENV_MOD_LIVE_MS rather than once let go.
  */
 function envModPreview(set) {
   if (!envModState) return;
+  envModReportMoves(set);
   envModState.draft = { ...(envModState.draft ?? {}), ...set };
   envModRepaint();
   envModWriteLive();
@@ -31679,6 +31995,7 @@ function envModCommit(set) {
     closeEnvModEditor();
     return;
   }
+  envModReportMoves(set);
   const { edits } = envctlMod.envCallEdits(found.code, found.call, set);
   envModWriting = true;
   try {
@@ -34835,6 +35152,8 @@ addBuiltinHotkey('quantize', () => (prState ? prQuantize() : logLine(`open a pia
 addBuiltinHotkey('mixDrawer', () => (mixModeOn ? toggleMixer() : toggleCodeMixer()));
 // The full mixer: no chord by default (settings → open mixer…), one can be learned for it.
 addBuiltinHotkey('mixer', () => toggleMixer());
+// The controller map (see toggleControllerMap).
+addBuiltinHotkey('controllerMap', () => toggleControllerMap());
 
 // ---------------------------------------------------------------------------------------------
 // A row of editor states, Temp, and cycles (the logic is public/editor-states.mjs).
@@ -36163,6 +36482,19 @@ async function newDeckTrack(deck) {
 // file item) onto a deck. A file is made loadable by its key (deckFileItems), the hidden select
 // is pointed at it, and the modal closes - the deck head now says the song.
 async function loadDeckSong(deck, item) {
+  // A deck that is playing with its fader up is on air: a load would cut it off mid-set, so it
+  // asks first. Read fresh, since a controller may have moved the fader since the strip drew.
+  try {
+    const st = await api('GET', '/api/mix?desk=1');
+    if (st?.playing?.[deck] && (st.faders?.[deck] ?? 1) > 0) {
+      const go = await askDialog(`Deck ${deck.toUpperCase()} is playing. Load over it?`, [
+        // cancel is the default: a reflexive enter keeps the music playing
+        { label: 'cancel', value: false, primary: true },
+        { label: 'load', value: true },
+      ]);
+      if (go !== true) return;
+    }
+  } catch { /* no desk to ask: load as before */ }
   const key = libItemKey(item);
   if (libItemIsFile(item)) deckFileItems.set(key, item);
   document.getElementById(deck === 'a' ? 'deckAFile' : 'deckBFile').value = key;
@@ -39835,20 +40167,20 @@ const ORG_VIEWS = {
     dir: -1,
   },
   tracks: {
-    cols: ['name', 'artist', 'album', 'bpm', 'key', 'rating', 'added'],
-    offer: ['name', 'artist', 'album', 'bpm', 'key', 'rating', 'added', 'path'],
+    cols: ['name', 'artist', 'album', 'bpm', 'key', 'rating', 'tags', 'added'],
+    offer: ['name', 'artist', 'album', 'bpm', 'key', 'rating', 'tags', 'added', 'path'],
     sort: 'added',
     dir: -1,
   },
   playlist: {
-    cols: ['n', 'name', 'type', 'artist', 'bpm', 'key', 'rating'],
-    offer: ['n', 'name', 'type', 'artist', 'album', 'bpm', 'key', 'rating', 'path'],
+    cols: ['n', 'name', 'type', 'artist', 'bpm', 'key', 'rating', 'tags'],
+    offer: ['n', 'name', 'type', 'artist', 'album', 'bpm', 'key', 'rating', 'tags', 'path'],
     sort: 'n',
     dir: 1,
   },
   disk: {
     cols: ['name', 'artist', 'bpm', 'key'],
-    offer: ['name', 'artist', 'album', 'bpm', 'key', 'rating', 'path'],
+    offer: ['name', 'artist', 'album', 'bpm', 'key', 'rating', 'tags', 'path'],
     sort: 'name',
     dir: 1,
   },
@@ -39989,8 +40321,20 @@ function orgSavedRow(s) {
   };
 }
 
+/**
+ * A track's song tags (ids on its record) as the row carries them: `tags` the names, so the
+ * search and the sort read them like a livecode save's @tags, and `tagIds` for the chips' colors
+ * and menus. An id with no definition is skipped.
+ */
+function orgTrackTags(ids) {
+  const defs = libDoc?.tagDefs ?? [];
+  const list = (ids ?? []).map((id) => defs.find((d) => d.id === id)).filter(Boolean);
+  return { tags: list.map((d) => d.name), tagIds: list.map((d) => d.id) };
+}
+
 function orgTrackRow(t) {
   return {
+    ...orgTrackTags(t.tags),
     key: `t:${t.id}`,
     kind: 'track',
     name: t.title,
@@ -40011,6 +40355,7 @@ function orgTrackRow(t) {
 function orgItemRow(item, at) {
   if (libItemIsFile(item)) {
     return {
+      ...orgTrackTags(item.tags),
       key: `i:${at}`,
       kind: 'track',
       at,
@@ -40369,6 +40714,7 @@ function orgSourceRows() {
       if (row.kind === 'dir') return { key: row.key, kind: 'dir', name: row.name, path: row.abs };
       const track = known.get(row.abs);
       return {
+        ...orgTrackTags(track?.tags),
         key: row.key,
         kind: 'diskfile',
         name: row.name,
@@ -41220,11 +41566,193 @@ async function orgRate(rows, rating) {
 
 function orgFillTagCell(td, row) {
   if (!row.tags?.length) return;
-  for (const t of row.tags) {
+  const defs = libDoc?.tagDefs ?? [];
+  row.tags.forEach((t, at) => {
     const chip = document.createElement('i');
     chip.textContent = t;
+    const def = defs.find((d) => d.id === row.tagIds?.[at]);
+    if (def) {
+      // A song tag: its own color, with whichever of black and white reads on it.
+      chip.className = 'org-tag';
+      chip.style.background = def.color;
+      chip.style.color = orgTagInk(def.color);
+      chip.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        e.stopPropagation(); // not the row's menu
+        orgTagMenu(def, e.clientX, e.clientY);
+      });
+    }
     td.appendChild(chip);
+  });
+}
+
+// --- song tags: a name and a color the listener designs, kept in the library (tagDefs) and held
+// by track records as ids, so a rename or a recolor shows on every song at once. ---
+
+const ORG_TAG_COLORS = ['#e5484d', '#f76b15', '#f5c518', '#46a758', '#12a594', '#3e9bff', '#8e6ff0', '#e93d82', '#c9a27a', '#a0a0a8'];
+
+/** Black or white, whichever reads better on this background (WCAG relative luminance). */
+function orgTagInk(hex) {
+  const m = /^#([0-9a-f]{6})$/i.exec(hex);
+  if (!m) return '#fff';
+  const lin = [0, 2, 4].map((i) => {
+    const c = parseInt(m[1].slice(i, i + 2), 16) / 255;
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  const lum = 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+  return lum > 0.179 ? '#000' : '#fff';
+}
+
+/**
+ * The tag dialog: a name field (unless only the color is being chosen), a row of swatches and the
+ * platform's color input for any other. Resolves { name, color } or null.
+ */
+function orgAskTag(message, { name = null, color, confirm = 'ok' }) {
+  return askShell((panel, done) => {
+    const msg = document.createElement('p');
+    msg.textContent = message;
+    panel.appendChild(msg);
+    let input = null;
+    if (name != null) {
+      const field = document.createElement('label');
+      field.className = 'ask-field';
+      field.textContent = 'name';
+      input = document.createElement('input');
+      input.type = 'text';
+      input.spellcheck = false;
+      input.autocomplete = 'off';
+      input.maxLength = 40;
+      input.value = name;
+      field.appendChild(input);
+      panel.appendChild(field);
+    }
+    let chosen = color;
+    const swatches = document.createElement('div');
+    swatches.className = 'ask-field ask-swatches';
+    const label = document.createElement('span');
+    label.textContent = 'color';
+    swatches.appendChild(label);
+    const picker = document.createElement('input');
+    picker.type = 'color';
+    picker.value = color;
+    const mark = () => {
+      for (const b of swatches.querySelectorAll('button')) b.classList.toggle('on', b.dataset.color === chosen);
+    };
+    for (const c of ORG_TAG_COLORS) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.dataset.color = c;
+      b.style.background = c;
+      b.title = c;
+      b.addEventListener('click', () => { chosen = c; picker.value = c; mark(); });
+      swatches.appendChild(b);
+    }
+    picker.addEventListener('input', () => { chosen = picker.value; mark(); });
+    swatches.appendChild(picker);
+    panel.appendChild(swatches);
+    mark();
+    const answer = () => ({ name: input ? input.value.trim() : null, color: chosen });
+    const row = askButtons([
+      { label: 'cancel', value: () => null },
+      { label: confirm, value: answer, primary: true },
+    ], done);
+    const ok = row.querySelector('button.primary');
+    const sync = () => { ok.disabled = !!input && !input.value.trim(); };
+    input?.addEventListener('input', sync);
+    panel.appendChild(row);
+    panel.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' || ok.disabled || e.target.tagName === 'BUTTON') return;
+      e.preventDefault();
+      done(answer());
+    });
+    sync();
+    // after the menu that opened this has handed focus back to the table
+    if (input) setTimeout(() => { input.focus(); input.select(); }, 0);
+    return input ?? ok;
+  });
+}
+
+/** The tag definitions replaced and written now, so the track calls that follow see them. */
+async function orgSetTagDefs(defs) {
+  libDoc.tagDefs = defs;
+  clearTimeout(libSaveTimer);
+  libSaveTimer = null;
+  await writeLibraryNow();
+}
+
+/** One tag on or off every given track, in one request. */
+async function orgTagTracks(ids, tagId, on) {
+  if (!ids.length) return;
+  try {
+    await flushLibraryDoc();
+    const { library } = await api('POST', '/api/library/track', { ids, fields: on ? { tagOn: tagId } : { tagOff: tagId } });
+    orgTookLibrary(library);
+  } catch (e) {
+    orgSay(e.message ?? String(e), true);
   }
+}
+
+/** Choosing a tag in the menu: on for every selected song unless they all have it already. */
+function orgToggleTag(rows, tagId) {
+  const ids = [...new Set(rows.map((r) => r.trackId).filter(Boolean))];
+  const held = new Map(libDoc.tracks.map((t) => [t.id, t.tags ?? []]));
+  const all = ids.length > 0 && ids.every((id) => (held.get(id) ?? []).includes(tagId));
+  return orgTagTracks(ids, tagId, !all);
+}
+
+/** A new tag, put on the selected songs at once. */
+async function orgNewTag(rows) {
+  const used = new Set((libDoc.tagDefs ?? []).map((d) => d.color));
+  const got = await orgAskTag('New tag.', {
+    name: '',
+    color: ORG_TAG_COLORS.find((c) => !used.has(c)) ?? ORG_TAG_COLORS[(libDoc.tagDefs ?? []).length % ORG_TAG_COLORS.length],
+    confirm: 'create',
+  });
+  if (!got) return;
+  const def = { id: Math.random().toString(36).slice(2, 10), name: got.name, color: got.color };
+  await orgSetTagDefs([...(libDoc.tagDefs ?? []), def]);
+  const made = libDoc.tagDefs.find((d) => d.id === def.id);
+  if (!made) return;
+  await orgTagTracks([...new Set(rows.map((r) => r.trackId).filter(Boolean))], made.id, true);
+}
+
+/** The menu on a tag's chip: its own edits, which belong to the tag and not to the rows. */
+function orgTagMenu(def, x, y) {
+  openCtxMenu(orgMenu, x, y, {
+    head: def.name,
+    items: [
+      ['rename…', async () => {
+        const next = await askText(`Rename the tag "${def.name}".`, { label: 'name', value: def.name, confirm: 'rename' });
+        if (next) await orgSetTagDefs(libDoc.tagDefs.map((d) => (d.id === def.id ? { ...d, name: next } : d)));
+      }],
+      ['color…', async () => {
+        const got = await orgAskTag(`Color for the tag "${def.name}".`, { color: def.color, confirm: 'ok' });
+        if (got) await orgSetTagDefs(libDoc.tagDefs.map((d) => (d.id === def.id ? { ...d, color: got.color } : d)));
+      }],
+      ['delete tag', async () => {
+        const n = libDoc.tracks.filter((t) => (t.tags ?? []).includes(def.id)).length;
+        const go = await askDialog(`Delete the tag "${def.name}"? It comes off ${n} song${n === 1 ? '' : 's'}.`, [
+          { label: 'cancel', value: null, primary: true },
+          { label: 'delete', value: 'delete' },
+        ]);
+        if (go === 'delete') await orgSetTagDefs(libDoc.tagDefs.filter((d) => d.id !== def.id));
+      }],
+    ],
+  });
+}
+
+/** The tags submenu of the row menu: every tag, checked where all the selected songs have it. */
+function orgTagSubmenu(rows) {
+  const ids = [...new Set(rows.map((r) => r.trackId).filter(Boolean))];
+  const held = new Map(libDoc.tracks.map((t) => [t.id, t.tags ?? []]));
+  const defs = libDoc.tagDefs ?? [];
+  const items = defs.map((d) => {
+    const all = ids.length > 0 && ids.every((id) => (held.get(id) ?? []).includes(d.id));
+    return [`${all ? '✓' : '  '} ${d.name}`, () => orgToggleTag(rows, d.id)];
+  });
+  if (items.length) items.push('-');
+  items.push(['new tag…', () => orgNewTag(rows)]);
+  return items;
 }
 
 /** The deck organize's new-track button starts on: the one it was opened for, else the armed one. */
@@ -41939,6 +42467,9 @@ function orgRowMenu(row, x, y) {
       items.push('-');
       items.push([many ? `remove ${rows.length} from this playlist` : 'remove from this playlist',
         () => orgRemoveSelection(), 'the songs themselves stay (⌫)']);
+    }
+    if (rows.some((r) => r.trackId)) {
+      items.push({ sub: 'tags', items: orgTagSubmenu(rows) });
     }
     if (row.trackId) {
       items.push('-');
@@ -43540,6 +44071,34 @@ function replaceLiteral(ed, lit, text) {
   evalEditor(ed);
 }
 
+// The key the buffer's deck last set with setscale(): what a track with no .scale() of its own plays in.
+function songScaleOf(ed) {
+  return deckKeys[deckOfCM(ed)]?.scale ?? notesMod?.globalScale?.() ?? null;
+}
+
+// The edits the menu offers at the pointer (seq-mini.mjs): `toMini` on a seq() - the control's own
+// call when it is drawn in place of its text, else the one the caret is in - `toSeq` on the string
+// of a note() whose mini notation is simple.
+function seqMiniEditAt(ed, e, widgetHit) {
+  if (!seqMiniMod) return null;
+  const code = ed.getValue();
+  const song = songScaleOf(ed);
+  const hitAt = e ? ed.indexFromPos(ed.coordsChar({ left: e.clientX, top: e.clientY }, 'window')) : ed.indexFromPos(ed.getCursor());
+  const out = {};
+  if (widgetHit?.kind === 'seq') {
+    const range = widgetHit.mark?.find?.();
+    const at = range ? ed.indexFromPos(range.from) : ed.indexFromPos(ed.getCursor());
+    out.toMini = seqMiniMod.seqToMiniEdit(code, at, song);
+  }
+  out.toSeq = seqMiniMod.miniToSeqEdit(code, hitAt, song);
+  return out.toMini || out.toSeq ? out : null;
+}
+
+// An edit from seqMiniEditAt, written into the buffer and evaluated, as the other menu rewrites are.
+function applyMiniEdit(ed, edit) {
+  replaceLiteral(ed, edit, edit.text);
+}
+
 function openEditorMenu(ed, e) {
   const selected = ed.somethingSelected();
   const items = [selected
@@ -43606,6 +44165,10 @@ function openEditorMenu(ed, e) {
       items.splice(at, 0, { sub: now ? `mutate (${now})` : 'mutate', items: amounts });
     }
   }
+  // A seq() as notes in mini notation, and a simple note string as a seq().
+  const miniEdit = selected ? null : seqMiniEditAt(ed, e, widgetHit);
+  if (miniEdit?.toMini) items.unshift(['to mini notation', () => applyMiniEdit(ed, miniEdit.toMini), 'the steps in the loop as notes in mini notation']);
+  if (miniEdit?.toSeq) items.unshift(['to seq', () => applyMiniEdit(ed, miniEdit.toSeq), "these notes as seq() steps, in the track's scale"]);
   // Pads with a take: the take as a piano roll on the track, the pads left live in the line.
   const padsTake = selected ? null : inlineWidgetsFor(ed)?.padsTakeAt(e.target);
   if (padsTake) items.unshift(['to piano roll', () => padsToRoll(ed, padsTake), 'the take as a piano roll on this track - the pads stay, to play over it']);
@@ -44979,6 +45542,32 @@ function trackMidiMessage(msg) {
     queueMixerWrite(strip, 'postgain', gain);
   }
 }
+
+// Every track's color on each deck, for a grid controller's track pads: a midikeys() track has no
+// widget to bring its color with it (see pattern-core's setFocusTrackColors). Sent when they change.
+const focusColorsSent = { a: '', b: '' };
+const focusColorsTimer = { a: null, b: null };
+function sendFocusTrackColors(ed) {
+  if (!labelsMod || !ed) return;
+  const deck = deckOfCM(ed);
+  const colors = {};
+  for (const b of labelsMod.splitLabeledBlocks(ed.getValue())) {
+    if (b.label) colors[b.label] = cssColorHex(trackColor(deck, b.label));
+  }
+  const text = JSON.stringify(colors);
+  if (text === focusColorsSent[deck]) return;
+  focusColorsSent[deck] = text;
+  api('POST', '/api/widgets/focus', { deck, colors }).catch(() => {});
+}
+onEveryDeck((ed) => {
+  ed.on('change', () => {
+    const deck = deckOfCM(ed);
+    clearTimeout(focusColorsTimer[deck]);
+    focusColorsTimer[deck] = setTimeout(() => sendFocusTrackColors(ed), 200);
+  });
+  const first = () => (labelsMod ? sendFocusTrackColors(ed) : setTimeout(first, 500));
+  setTimeout(first, 500);
+});
 
 // Each bound track's color and its `_` and `S` as its label has them: what its pads are lit in,
 // and by. Sent when they change.

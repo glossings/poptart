@@ -268,7 +268,7 @@ test('listings carry the native bpm', () => {
 // --- the library (playlists; one library.json beside the pattern files) ---
 
 test('an empty or unreadable library reads as an empty one', () => {
-  const empty = { version: 2, tracks: [], playlists: [], active: null, saves: {} };
+  const empty = { version: 2, tracks: [], playlists: [], active: null, saves: {}, tagDefs: [] };
   assert.deepEqual(readLibrary(), empty);
   write('library.json', 'not json at all {');
   assert.deepEqual(readLibrary(), empty);
@@ -713,4 +713,57 @@ test('importTracks skips blanks and leaves the sets it is not about alone', () =
 test('an active id that names no playlist clears to null', () => {
   const kept = writeLibrary({ playlists: [{ id: 'p', name: 'x', items: [] }], active: 'gone' });
   assert.equal(kept.active, null);
+});
+
+// --- song tags: definitions in the library, ids on the records ---
+
+test('tagDefs are cleaned: unique ids, trimmed names, hex colors; dangling track tags are dropped', () => {
+  const kept = writeLibrary({
+    tracks: [{ id: 't', path: '/m/one.mp3', title: 'One', tags: ['e', 'gone', 'e', 'h'] }],
+    playlists: [],
+    tagDefs: [
+      { id: 'e', name: '  Energy ', color: '#E5484D' },
+      { id: 'e', name: 'Dupe', color: '#000000' },
+      { id: 'h', name: 'Hard To Mix', color: '#abc' },
+      { id: 'x', name: '   ', color: '#ffffff' },
+      { id: 'y', name: 'Odd', color: 'red' },
+      null,
+    ],
+  });
+  assert.deepEqual(kept.tagDefs, [
+    { id: 'e', name: 'Energy', color: '#e5484d' },
+    { id: 'h', name: 'Hard To Mix', color: '#aabbcc' },
+    { id: 'y', name: 'Odd', color: '#888888' },
+  ]);
+  assert.deepEqual(kept.tracks[0].tags, ['e', 'h']);
+  assert.deepEqual(kept.playlists, []);
+});
+
+test('writeLibrary without tagDefs keeps the ones on disk; with them, replaces them', () => {
+  writeLibrary({ tracks: [{ id: 't', path: '/m/one.mp3', title: 'One', tags: ['e'] }], playlists: [], tagDefs: [{ id: 'e', name: 'Energy', color: '#ff0000' }] });
+  const kept = writeLibrary({ playlists: [{ name: 'set', items: [] }] });
+  assert.deepEqual(kept.tagDefs, [{ id: 'e', name: 'Energy', color: '#ff0000' }]);
+  assert.deepEqual(kept.tracks[0].tags, ['e'], 'the record keeps its tag too');
+  const hydrated = writeLibrary({ playlists: [{ name: 'set', items: [{ kind: 'track', id: 't' }] }] });
+  assert.deepEqual(hydrated.playlists[0].items[0].tags, ['e'], 'a set item carries its song\'s tags');
+});
+
+test('editTrack tagOn and tagOff change several tracks at once, and a deleted tag comes off all', () => {
+  writeLibrary({
+    tracks: [{ id: 'a', path: '/m/a.mp3', title: 'A' }, { id: 'b', path: '/m/b.mp3', title: 'B' }, { id: 'c', path: '/m/c.mp3', title: 'C' }],
+    playlists: [],
+    tagDefs: [{ id: 'e', name: 'Energy', color: '#ff0000' }, { id: 's', name: 'Pretty Synths', color: '#00ff00' }],
+  });
+  editTrack(['a', 'b'], { tagOn: 'e' });
+  let lib = editTrack(['b', 'c'], { tagOn: 's' });
+  editTrack(['a'], { tagOn: 'e' }); // already on: not doubled
+  lib = editTrack(['a'], { tagOn: 'nope' }); // no such tag: ignored
+  const tags = (l) => Object.fromEntries(l.tracks.map((t) => [t.id, t.tags]));
+  assert.deepEqual(tags(lib), { a: ['e'], b: ['e', 's'], c: ['s'] });
+  assert.equal(lib.tracks[0].byHand, undefined, 'a tag is not a hand-typed file fact');
+  lib = editTrack(['a', 'b'], { tagOff: 'e' });
+  assert.deepEqual(tags(lib), { a: undefined, b: ['s'], c: ['s'] });
+  lib = writeLibrary({ playlists: [], tagDefs: lib.tagDefs.filter((d) => d.id !== 's') });
+  assert.deepEqual(tags(lib), { a: undefined, b: undefined, c: undefined });
+  assert.deepEqual(lib.tagDefs.map((d) => d.id), ['e']);
 });

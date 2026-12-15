@@ -6366,6 +6366,35 @@ body.mix-on #deckAHead .deck-live-ctl.hidden {
   color: var(--text-dim);
 }
 
+/* The tag dialog's color row: preset swatches, then the platform's own color input. */
+.ask-swatches {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ask-swatches span {
+  margin-right: 4px;
+}
+.ask-swatches button {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  cursor: pointer;
+}
+.ask-swatches button.on {
+  outline: 2px solid var(--text);
+  outline-offset: 1px;
+}
+.ask-swatches input[type='color'] {
+  width: 26px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--border);
+  background: none;
+  cursor: pointer;
+}
+
 .ask-field select {
   flex: 1;
   min-width: 0;
@@ -6915,7 +6944,7 @@ input.org-edit {
   text-align: right;
 }
 .org-c-tags {
-  width: 140px;
+  width: 200px;
 }
 .org-c-path {
   width: 180px;
@@ -6961,6 +6990,10 @@ input.org-edit {
   border-radius: 3px;
   padding: 0 4px;
   margin-right: 3px;
+}
+/* A song tag's chip: the neighbor's size, in the tag's own color (set inline, with its own ink). */
+.org-c-tags i.org-tag {
+  border-color: transparent;
 }
 td.org-empty {
   padding: 10px;
@@ -7729,4 +7762,93 @@ body.mix-on #mixStrip {
   0%, 100% { transform: translateX(0); }
   20%, 60% { transform: translateX(-3px); }
   40%, 80% { transform: translateX(3px); }
+}
+
+/* The controller map: a floating panel, moved by its head, drawn like the hardware. Every cell has the same
+   size whatever it says, so nothing moves when a label changes. */
+.controller-map {
+  left: auto;
+  top: auto;
+  right: 24px;
+  bottom: 24px;
+  transform: none;
+  width: auto;
+  max-height: calc(100vh - 48px);
+}
+
+.controller-map .preset-panel-head {
+  cursor: move;
+  user-select: none;
+}
+
+.controller-map-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  padding: 10px 12px 12px;
+  overflow: auto;
+}
+
+.cmap-column {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.cmap-device-name {
+  margin-bottom: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-dim);
+}
+
+.cmap-grid {
+  display: grid;
+  gap: 3px;
+}
+
+.cmap-cell {
+  box-sizing: border-box;
+  width: 68px;
+  height: 36px;
+  padding: 2px 3px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 9px;
+  line-height: 1.15;
+  text-align: center;
+  color: var(--text-dim);
+}
+
+.cmap-cell.lit {
+  border-color: var(--text-dim);
+}
+
+.cmap-cell span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cmap-cell .cmap-sub {
+  font-size: 8px;
+  opacity: 0.75;
+}
+
+.cmap-list {
+  min-width: 220px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
 }

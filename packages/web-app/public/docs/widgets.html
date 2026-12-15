@@ -188,26 +188,51 @@ arp: n("0 4 7 11").advance(button({ midi: { note: 37 } })).scale("C minor").synt
           rows of steps above show the sixteen it is in. For a line of eight steps or fewer they page
           the track list as before. Hold a step and the rows of the roll show its note, in every
           column: press a row and the step plays that note. A lit step held turns off when let go,
-          unless a note was picked.
+          unless a note was picked. Hold one step and press another to loop from the one to the
+          other; neither is turned on or off.
         </p>
         <p>
-          Two buttons at the end of the top row (CC 97 and 98) are the same on both Launchpads.
-          <strong>Capture</strong> (98) does what the header's capture does. <strong>Performance</strong>
-          (97) is lit in the track's color while it is on, and turns the focused row of cells,
+          <strong>Overdub</strong> (CC 93 on the Launchpad Pro [MK3]) turns every pad into a key while a
+          <code>seq()</code> in focus keeps playing, laid out as a <code>midikeys()</code> track's (see
+          below), in the scale the line plays in; up and down move it an octave. A pad plays its note at
+          once and writes it on the step nearest where the line is heard: a chord with what the step plays,
+          or a step of its own on one that is off. <strong>Overwrite</strong>, Shift with Overdub, puts the
+          note in place of what the step plays, keeping its length; the button is red while it is on. A
+          note past the line's reach widens its <code>{ root }</code> or <code>{ span }</code>, every step
+          keeping its note. Press Overdub again for the steps. Hold
+          <strong>Shift</strong> (the button printed Shift on the Pro, CC 90; CC 95, printed Session,
+          on the Mini [MK3]) and press up or down to move the whole line an octave: its
+          <code>{ root }</code>.
+        </p>
+        <p>
+          A <code>steps()</code> row or a <code>seq()</code> line in focus also takes <strong>add page</strong>, which
+          copies its last page onto its end, and <strong>remove page</strong>, which takes the last one
+          off (see <a href="#pages">pages</a>): CC 95 and 94 in the top row of the Launchpad Pro [MK3], and
+          the last two pads of the bottom free row on the Mini [MK3], whose top row is full. Each is one
+          edit to undo.
+        </p>
+        <p>
+          The last button of the top row (CC 98) is <strong>Capture</strong> on both Launchpads: it does
+          what the header's capture does, and <strong>Learn</strong> is the one before it (CC 97). Press
+          the focused track in the track list again for <strong>performance mode</strong>: its button is
+          full in the track's color while it is on, half while it is off. It turns the focused row of cells,
           <code>acid()</code> line or <code>seq()</code> line's pads into pads to play it: the first pad
           of the top row is <strong>randomize</strong>, as the right-click menu's, and on a
           <code>kit()</code> the next is <strong>re-roll</strong>, new sounds for the slots not held;
-          the last four are the quantization, 1/4, 1/8, 1/16 and 1/32 of a bar, the one in force lit,
+          the last four are the quantization, 1/4, 1/8, 1/16 and 1/32 of a bar (of a page, on pages), the one in force lit,
           1/16 to start. In the row under, a tap pad - one, or for a grid of rows or a
           <code>kit()</code> one a row, in shades of the track's color - writes a hit on the step nearest
           the tap, quantized, at the place the row is heard at that moment, so <code>.slow()</code> and
           <code>.rib()</code> are followed. A tap while the row is not playing does nothing. Track list and
-          arrows work as before; press performance again to get the editing pads back.
+          arrows work as before, and picking another track keeps the mode; press the focused track again to get the editing pads back.
         </p>
         <p>
-          Picking a track from the right-hand column scrolls its name across the pads once, in its
-          color; any pad pressed ends it. The Mini [MK3] scrolls it itself; the Pro [MK3] has no such
-          message, so it is drawn on its pads.
+          The <strong>map</strong> button (CC 96 in the top row) opens the controller map, a panel that draws every connected controller as it is
+          laid out and says on each pad, button and knob what it does now, tinted in the color the
+          hardware shows. A Twister's knobs show the control each is learned to, and a controller
+          with no layout of its own is listed by its learned CCs and notes. The panel follows the
+          controller while it is open and moves by its head. The map button, the hotkey
+          (<kbd>{#controllerMap}</kbd>) or Esc closes it; the map button is never learned.
         </p>
         <p>
           A track that plays live from a pad controller, <code>midikeys("…")()</code> with the
@@ -219,7 +244,7 @@ arp: n("0 4 7 11").advance(button({ midi: { note: 37 } })).scale("C minor").synt
           scale dimly, and a pad being held white. A pad plays its note on that track alone, as hard as
           it is struck, until it is let go, and does what any key of that <code>midikeys()</code> does:
           <code>.add()</code>, <code>.scale()</code> and the rest apply to it. The up and down arrows
-          move the keys an octave; the root starts in octave 3. While the controller is in its
+          move the keys an octave; the root starts in octave 2. While the controller is in its
           programmer mode, its pads and buttons do not reach any other <code>midikeys()</code> on it,
           whichever track is picked; with nothing bound or in focus, the controller is not in that mode
           and plays as it always has.
@@ -287,6 +312,7 @@ pad: note("&lt;c3 eb3 g3 bb2&gt;").synth("Wavetable")
           <tr><td><code>shiftreg("x . x x . . x .")</code></td><td>a row of cells read as a shift register: a value from 0 to 1 on every step (see <a href="#mutate">below</a>)</td></tr>
           <tr><td><code>acid()</code></td><td>an acid line in the song scale, with accents, long gates, slides and octaves (see <a href="#acid">below</a>)</td></tr>
           <tr><td><code>steps(8)</code> · <code>sliders(8)</code> · <code>matrix({ bd: 8, sd: 8 })</code></td><td>that many empty steps, bars halfway up, or empty rows, to click into</td></tr>
+          <tr><td><code>steps("…", { pages: 2 })</code> · <code>seq("…", { pages: 2 })</code></td><td>the row split into that many pages, a page each cycle (see <a href="#pages">below</a>)</td></tr>
         </table>
         <p>
           These are drawn in place of their call: the cells stand where the text was, with a wider gap
@@ -431,7 +457,12 @@ acid: acid("0 0.5! . 0.29~ 0.71 0' 0.14 0.29").scale("A minor").add(12).synth("W
           everything after it comes that much later, so a pass is the rests plus each hit's length.
           <code>seq("0 . 0:4 . 0 0 0 0:3 . . . 0:3 . . . .")</code> is 16 steps that play as 23,
           drifting across the cycle, each step still 1/16 of it. Two <code>|</code> mark the loop, as in
-          <code>acid()</code>: only its steps play.
+          <code>acid()</code>: only its steps play. On a track, <code>.seq("…")</code> is
+          <code>.note(seq("…"))</code>: <code>midikeys("…")().seq("…")</code> plays the row beside the
+          keys, in the scale they play in. On the right-click menu, <strong>to mini notation</strong>
+          writes the steps of the loop as notes, <code>.note("c3 [e3,g3] c4@2 ~")</code>, at the same
+          speed, and <strong>to seq</strong> on notes like those writes them back as steps of the track's
+          scale; a note off the scale takes the nearest one in it.
         </p>
         <table>
           <tr><th>step</th><th></th></tr>
@@ -439,6 +470,7 @@ acid: acid("0 0.5! . 0.29~ 0.71 0' 0.14 0.29").scale("A minor").add(12).synth("W
           <tr><td><code>0.4</code></td><td>a hit one step long</td></tr>
           <tr><td><code>0.4:3</code></td><td>one note held over three steps</td></tr>
           <tr><td><code>0.4*3</code></td><td>the note struck again on each of three steps</td></tr>
+          <tr><td><code>0.2,0.5</code></td><td>a stack: both heights at once, its bar drawn to the top one; dragged or thrown at random, it moves whole</td></tr>
         </table>
         <pre data-run><code>setbpm(120)
 setscale("D minor")
@@ -489,6 +521,15 @@ seq: seq("0 . 0.5:2 . | 0.29*2 . 0.71 . | 0.14 . . 0.43:3 . . . .").synth("Analo
           <strong>mono</strong> is lit while it plays one note at a time. Switched off it writes
           <code>{ mono: false }</code>: the row on its grid, every hit on its step and a long one ringing
           on under the hits after it.
+        </p>
+        <p id="pages">
+          <code>{ pages: 2 }</code> on <code>steps()</code> or <code>seq()</code> splits the row into that many
+          equal pages and plays a page each cycle: <code>seq("…", { pages: 2 })</code> with 32 steps plays
+          16 a cycle over two cycles, each step as long as in a row of 16. A line in the gap marks where
+          each page starts. A count of steps that does not split evenly gives pages of the count over pages,
+          rounded up, and a shorter last page, the rest of its cycle silent. <strong>pages</strong> in the
+          head of <code>seq()</code> copies the last page onto the end once for each page more, and takes
+          the last pages off for fewer; <code>{ pages }</code> is left out at 1.
         </p>
         <pre data-run><code>setbpm(120)
 chromatic: seq("0 0.25 0.5 0.75 1 0.75 0.5 0.25", { root: 48, span: 12 }).scale("chromatic").synth("Analog")</code></pre>

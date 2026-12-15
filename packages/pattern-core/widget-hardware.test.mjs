@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import * as core from './src/index.mjs';
 import {
   hardwareBinding, hardwareMatches, driveHardware, learnHardware, withBinding, midiObjectText,
-  MIDI_LEARN_SETTLE_MS, HARDWARE_RELEASE_MS,
+  MIDI_LEARN_SETTLE_MS, MIDI_LEARN_FIRST_MS, HARDWARE_RELEASE_MS,
 } from './src/widget-hardware.mjs';
 
 const {
@@ -214,13 +214,17 @@ function learning(kind) {
   return { l, said, got: () => got };
 }
 
-test('learn takes the last control moved once the hand is still', (t) => {
+test('learn takes the last control moved a moment after the first, while the hand still turns', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const { l, got } = learning('knob');
   l.midi(cc(64, 1)); // a modifier on the way
   l.midi(cc(12, 0.4));
-  l.midi(cc(12, 0.5));
-  t.mock.timers.tick(MIDI_LEARN_SETTLE_MS - 1);
+  // still turning: every message comes before the last one settled
+  for (let i = 0; i < 4; i++) {
+    t.mock.timers.tick(30);
+    l.midi(cc(12, 0.5 + i / 100));
+  }
+  t.mock.timers.tick(MIDI_LEARN_FIRST_MS - 4 * 30 - 1);
   assert.equal(got(), null);
   t.mock.timers.tick(2);
   assert.deepEqual(got(), { opts: { cc: 12 }, label: 'cc 12' });

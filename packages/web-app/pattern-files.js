@@ -309,7 +309,9 @@ function readLibrary() {
 function writeLibrary(doc) {
   const src = doc && typeof doc === 'object' ? doc : {};
   const held = src.tracks === undefined ? (readLibraryRaw()?.tracks ?? []) : src.tracks;
-  const clean = normalizeLibrary({ ...src, tracks: held });
+  // ...and likewise no `tagDefs` keeps the tags already defined.
+  const heldTags = src.tagDefs === undefined ? (readLibraryRaw()?.tagDefs ?? []) : src.tagDefs;
+  const clean = normalizeLibrary({ ...src, tracks: held, tagDefs: heldTags });
   fs.mkdirSync(PATTERNS_DIR, { recursive: true });
   fs.writeFileSync(LIBRARY_FILE, JSON.stringify(clean, null, 2), 'utf8');
   return hydrateLibrary(clean);

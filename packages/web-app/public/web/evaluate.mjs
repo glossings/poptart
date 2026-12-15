@@ -48,7 +48,8 @@ export function patternSigs(sig) {
       if (!ir) return [s];
       // An env()'s settings take signals as its bounds do (a knob on the decay).
       const bounds = [ir.min, ir.max, ir.attack, ir.decay, ir.sustain, ir.release, ir.curve].filter((b) => b && typeof b === 'object');
-      return [s, ...(ir.shapePattern ? [ir.shapePattern] : []), ...(ir.rateSig ? [ir.rateSig] : []), ...bounds];
+      // A rhythm's env() lights its rhythm: its hits are what open it.
+      return [s, ...(ir.shapePattern ? [ir.shapePattern] : []), ...(ir.rateSig ? [ir.rateSig] : []), ...(ir.hits ? [ir.hits] : []), ...bounds];
     })
     .filter(Boolean);
 }

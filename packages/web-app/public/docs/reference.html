@@ -70,7 +70,7 @@
         <h2 id="modulators">Modulators</h2>
         <table>
           <tr><td><code>sine saw isaw tri square rand perlin</code></td><td>LFOs, 0..1; rate in cycles or <code>'0.5hz'</code></td></tr>
-          <tr><td><code>lfo("shape", { rate, mode })</code> · <code>env({ attack, decay, sustain, release })</code></td><td>drawn shape · envelope per note (seconds)</td></tr>
+          <tr><td><code>lfo("shape", { rate, mode })</code> · <code>env({ attack, decay, sustain, release })</code> · <code>rhythm.env({ ... })</code></td><td>drawn shape · envelope per note (seconds) · envelope per hit of the rhythm</td></tr>
           <tr><td><code>macro1…8</code> · <code>midicc("…")(cc)</code> · <code>auto("lane")</code><span data-build="desktop"> · <code>osc("/addr")</code></span></td><td>knobs · automation</td></tr>
           <tr><td><code>.range(lo, hi)</code> · <code>.snap([1, 2, 4])</code> · <code>dur()</code></td><td>rescale · to the nearest of a set · the note's length in seconds</td></tr>
           <tr><td><code>"3x" "800hz" "-6db" "250ms" "7st"</code></td><td>a value in the control's own units; a bare number is a 0..1 position, or on a count the count</td></tr>
@@ -82,6 +82,7 @@
           <tr><td>double-click · {alt}-click</td><td>type a knob's or fader's value (<code>-12st</code>, <code>880hz</code>, <code>1/8</code>, <code>-6</code>) · back to its default</td></tr>
           <tr><td><code>steps("x . x .")</code> · <code>sliders("0.2 0.8")</code> · <code>matrix({ bd: "x..." })</code></td><td>cells · a bar per step · a grid of rows; a count, <code>steps(8)</code>, is that many empty</td></tr>
           <tr><td><code>shiftreg("x . x x", 0.05)</code> · <code>{ mutate: 0.05 }</code> · <code>{ deviation: 1 }</code></td><td>cells read as a shift register · cells that change each cycle · bars thrown near where they were</td></tr>
+          <tr><td><code>{ pages: 2 }</code></td><td>on <code>steps()</code> or <code>seq()</code>: the row split into pages, a page each cycle</td></tr>
           <tr><td><code>acid()</code></td><td>an acid line: notes in the song scale with accents, long gates, slides and octaves</td></tr>
           <tr><td><code>switcher(a, b, c, { on: 2 })</code></td><td>plays the pattern <code>on</code> names, from 1; click one in the code to play it</td></tr>
           <tr><td><code>.scope .spectrum .waveform .imager .meter</code></td><td>the track's sound</td></tr>

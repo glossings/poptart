@@ -7,10 +7,11 @@
 // gets here (the hosts give the desk first refusal, and it keeps what it has learned).
 
 import { onSourceFed } from './sources.mjs';
-import { onMidiNote, registerMidiDevice } from './midi.mjs';
+import { onMidiNote, registerMidiDevice, setPerformanceClaim } from './midi.mjs';
 import { hardwareMatches } from './widget-hardware.mjs';
 import { padHit } from './pads.mjs';
-import { anyFocusable, performanceOn } from './grid-focus.mjs';
+import { anyFocusable, keysOnGrid, performanceOn } from './grid-focus.mjs';
+import { profileOf } from './controller-modes.mjs';
 
 const DECKS = ['a', 'b'];
 
@@ -25,6 +26,7 @@ const padsHeld = new Map();
 let generation = 0; // counts changes to the bindings, so the lights send their whole state again
 const tracing = new Set(); // `${deck}:${at}` of the rows being traced by learn: lit in its color
 const colors = { a: new Map(), b: new Map() }; // deck -> at -> the "#rrggbb" of the track it is in, or null
+const names = { a: new Map(), b: new Map() }; // deck -> at -> { name, track }: what the controller map calls the control
 
 // The code view mixer's controls bound to a controller: each track's mute, solo and fader, by its
 // label - `[{ deck, label, ctl: 'mute' | 'solo' | 'fader', bind }]`, kept by the host with the
@@ -69,7 +71,7 @@ export function noteBindings() {
   for (const d of DECKS) {
     for (const [at, bind] of binds[d]) {
       const notes = bind.grid ? bind.type === 'note' : bind.note != null;
-      if (notes) out.push({ deck: d, at, bind, device: devices.get(sig(bind)) ?? null, tracing: tracing.has(`${d}:${at}`), color: colors[d].get(at) ?? null });
+      if (notes) out.push({ deck: d, at, bind, device: devices.get(sig(bind)) ?? null, tracing: tracing.has(`${d}:${at}`), color: colors[d].get(at) ?? null, name: names[d].get(at)?.name || bind.kind });
     }
   }
   // A track's mute or solo on a pad: `track` says which (see widget-lights.mjs).
@@ -123,10 +125,11 @@ export function setTrackColors(deck, map) {
 
 /**
  * Whether a grid controller should be in its programmer mode: learn is on, a control is bound to
- * notes, or a widget focus follows is in the code (see controller-modes.mjs and grid-focus.mjs).
+ * notes, a widget focus follows is in the code, or a midikeys() track plays from a grid controller
+ * (see controller-modes.mjs and grid-focus.mjs).
  */
 export function programmerModeWanted() {
-  if (learning || anyFocusable()) return true;
+  if (learning || anyFocusable() || keysOnGrid()) return true;
   if (trackBinds.some((t) => t.ctl !== 'fader' && t.bind.note != null)) return true;
   return DECKS.some((d) => [...binds[d].values()].some((b) => (b.grid ? b.type === 'note' : b.note != null)));
 }
@@ -144,6 +147,34 @@ export function setWidgetColors(deck, map) {
   generation++;
 }
 
+/**
+ * What the controller map calls each bound control, by where its call is: `{ [at]: { name, track } }` -
+ * the editor's, which knows the call's place in the code - replacing what `deck` had.
+ */
+export function setWidgetNames(deck, map) {
+  const d = deck === 'b' ? 'b' : 'a';
+  names[d] = new Map(Object.entries(map ?? {}).map(([at, v]) => [Number(at), { name: String(v?.name ?? ''), track: v?.track == null ? null : String(v.track) }]));
+}
+
+/**
+ * Every control bound to a controller, notes or CCs, for the controller map: `[{ deck, at, bind, device,
+ * name, track, color }]` - `device` the one it was last moved from (null until it has been), `name` and
+ * `track` as the editor told them (setWidgetNames). A track's mute, solo and fader come too, with `at` null.
+ */
+export function allBindings() {
+  const out = [];
+  for (const d of DECKS) {
+    for (const [at, bind] of binds[d]) {
+      const n = names[d].get(at);
+      out.push({ deck: d, at, bind, device: devices.get(sig(bind)) ?? null, name: n?.name || bind.kind, track: n?.track ?? null, color: colors[d].get(at) ?? null });
+    }
+  }
+  for (const t of trackBinds) {
+    out.push({ deck: t.deck, at: null, bind: t.bind, device: devices.get(sig(t.bind)) ?? null, name: t.ctl, track: t.label, color: trackColors[t.deck].get(t.label) ?? null });
+  }
+  return out;
+}
+
 /** The row at `at` on `deck` is being traced by learn (`on`), or no longer is. */
 export function traceWidget(deck, at, on) {
   const key = `${deck === 'b' ? 'b' : 'a'}:${Number(at)}`;
@@ -151,6 +182,9 @@ export function traceWidget(deck, at, on) {
   else tracing.delete(key);
   generation++;
 }
+
+/** Whether the editor is learning. */
+export const widgetLearning = () => learning;
 
 /** The editor is learning (every message goes to it) or has stopped. */
 export function setWidgetLearn(on) {
@@ -169,6 +203,18 @@ export function onWidgetMidi(fn) {
 }
 
 function forward(msg) {
+  // A grid controller's Learn button turns learn on and off, its Map button the controller map, and its
+  // Quantize button steps the capture's quantize; none is ever itself learned: caught before anything else, because while learn is on every other message
+  // goes to the learner.
+  if (msg.type === 'cc' && msg.device != null) {
+    const b = profileOf(String(msg.device))?.buttons;
+    for (const type of ['learn', 'map', 'quantize']) {
+      if (b?.[type] != null && msg.num === b[type]) {
+        if (msg.value > 0) toEditors({ type });
+        return;
+      }
+    }
+  }
   // A pad hit is played here, as it arrives: the editor only lights the pad (see pads.mjs).
   let bound = false;
   for (const d of DECKS) {
@@ -176,6 +222,10 @@ function forward(msg) {
       if (!hardwareMatches(b, msg)) continue;
       // A performance binding follows only in performance mode: otherwise the knob is the code's other bindings' alone.
       if (b.performance && !performanceOn()) continue;
+      // ...and in performance mode, a knob it claims is its alone.
+      if (msg.performance && !b.performance) continue;
+      // A knob controller's other channels (a Twister's presses) are not its knobs' performance bindings'.
+      if (b.performance && msg.offKnobChannel && b.channel == null) continue;
       bound = true;
       if (msg.device != null) devices.set(sig(b), String(msg.device));
       if (b.kind === 'pads' && msg.type === 'note') {
@@ -191,7 +241,7 @@ function forward(msg) {
     }
   }
   // A track's mute or solo: a press, a pad or button going down. Its fader: where it is, 0 to 1.
-  if (!learning) {
+  if (!learning && !msg.performance) {
     for (const t of trackBinds) {
       if (!hardwareMatches(t.bind, msg)) continue;
       bound = true;
@@ -208,7 +258,7 @@ function forward(msg) {
   }
   // A message no binding takes, from a controller focus uses: its pads and buttons are focus's
   // (see widget-lights.mjs) - not while learn is listening for a binding.
-  if (!bound && !learning && gridHook) gridHook(msg);
+  if (!bound && !learning && gridHook && !msg.performance) gridHook(msg);
   if (!listeners.size || (!learning && !bound)) return;
   for (const fn of listeners) fn(msg);
 }
@@ -224,7 +274,31 @@ export function toEditors(msg) {
   for (const fn of listeners) fn(msg);
 }
 
+// A CC from a controller of knobs on a channel other than its knobs' (a Twister's presses, on 2).
+const offKnobChannel = (device, channel) => {
+  const knobs = device != null ? profileOf(String(device))?.knobs : null;
+  return !!knobs && Number(channel) !== (knobs.channel ?? 1);
+};
+
 onSourceFed((src) => {
-  if (src.kind === 'cc') forward({ type: 'cc', device: src.device, channel: src.channel, num: src.cc, value: src.value });
+  if (src.kind !== 'cc') return;
+  const msg = { type: 'cc', device: src.device, channel: src.channel, num: src.cc, value: src.value };
+  if (src.performance) msg.performance = true;
+  if (offKnobChannel(src.device, src.channel)) msg.offKnobChannel = true;
+  forward(msg);
+});
+
+// Performance mode makes the knob controller a page of the open track's: every knob of a controller of
+// knobs (its profile's `knobs`, on their channel), and any CC a performance binding takes, is theirs alone - the code's
+// cc() and ordinary bindings do not hear it until performance mode is off. Each track's bindings are
+// its own page: the editor follows only the open track's (see inline-widgets.mjs).
+setPerformanceClaim((device, channel, num) => {
+  if (!performanceOn()) return false;
+  // The knobs' own channel only: a Twister's presses (channel 2) stay the song's.
+  const knobs = device != null ? profileOf(String(device))?.knobs : null;
+  if (knobs && Number(channel) === (knobs.channel ?? 1)) return true;
+  const off = offKnobChannel(device, channel);
+  const msg = { type: 'cc', device, channel, num, value: 0 };
+  return DECKS.some((d) => [...binds[d].values()].some((b) => b.performance && hardwareMatches(b, msg) && !(off && b.channel == null)));
 });
 onMidiNote((n) => forward({ type: 'note', device: n.device, channel: n.channel, num: n.note, value: n.value }));

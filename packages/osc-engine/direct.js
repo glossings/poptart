@@ -510,6 +510,18 @@ class DirectPath {
     return this._ok(true);
   }
 
+  // One edge of a rhythm's env() (see OscEngine#gateParamEnv): its gate is `hit`, which the notes'
+  // messages never name (poptart_env_hits), so an envelope the notes gate takes no notice of it.
+  gateEnv(trackId, slot, name, on, targetTime) {
+    if (!this.ready) return this._ok(false);
+    const tr = this.tracks.get(trackId);
+    const e = tr?.known && !tr.staged ? tr.envs.get(`slot${slot}_${name}`) : null;
+    if (!e || this.dead.has(e.node)) return this._ok(false);
+    const args = on ? [i32(e.node), str('hit'), i32(1), str('t_rehit'), i32(1)] : [i32(e.node), str('hit'), i32(0)];
+    this._sendAt(targetTime, [{ address: '/n_set', args }]);
+    return this._ok(true);
+  }
+
   busSendAmount(trackId, index, amount, targetTime) {
     if (!this.ready) return this._ok(false);
     const node = this.tracks.get(trackId)?.taps.get(`bus${index}`);

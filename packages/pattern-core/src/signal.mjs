@@ -7,7 +7,7 @@
 // it is modeled as exactly that - plain data + closures, with no event object system and no
 // separate continuous and discrete models to reconcile.
 
-import { seqReach } from './seq.mjs';
+import { seqReach, ACID_ROOT_OCTAVE, acidScale } from './seq.mjs';
 import { probeSafe } from './row-probe.mjs';
 import { warningWhere } from './eval-errors.mjs';
 import { parseMini, getStepsForCycle, warpSteps, stepLocs, joinLocs, withLocs, DIVISION_LABEL, euclidHits, miniStepCount } from './mini.mjs';
@@ -206,6 +206,9 @@ export class Sig {
     // The unit its numbers are in, when one was written on them ("3x", "800hz" - see units.mjs):
     // the family's name ('x', 'hz', 's', 'db', 'ct', ...), or null for plain numbers.
     this.unit = opts.unit ?? null;
+    // A knob() or slider() drawn over a range of its own (`knob(600, 314, 2394)`): its numbers are in
+    // the units of the device control it is handed to, not 0..1 positions (see scheduler.mjs).
+    this.ownUnits = opts.ownUnits ?? false;
 
     // Track-building metadata, threaded through by .synth()/.fx()/.param() etc. Every control
     // method returns a NEW Sig (same sample/stepsForCycle) with this metadata carried forward -
@@ -427,6 +430,7 @@ export class Sig {
       midiNotes: this.midiNotes,
       pitchKind: this.pitchKind,
       unit: this.unit,
+      ownUnits: this.ownUnits,
       scaleName: this.scaleName,
       scaleNames: this.scaleNames,
       buildScale: this.buildScale,
@@ -567,7 +571,11 @@ export class Sig {
     else parseScaleName(scaleName);
     // An acid() line picks its notes again, from this scale's degrees (see acidLine).
     if (!names && this.acidLine) {
-      return this.seqPick ? seqLine(this._acidHeights(), scaleName, this.seqPick) : acidLine(this._acidHeights(), acidScale(scaleName));
+      const line = this.seqPick ? seqLine(this._acidHeights(), this.seqPick.home ? acidScale(scaleName) : scaleName, this.seqPick) : acidLine(this._acidHeights(), acidScale(scaleName));
+      if (!this.midiNotes) return line;
+      // A seq() a midikeys() track plays (see _swapNotes): picked again on the track, and the keys
+      // take the scale too.
+      return this._keysLine(line)._clone({ midiNotes: { ...this.midiNotes, scale: scaleName, pitchOps: [...(this.midiNotes.pitchOps ?? []), { op: 'scale', name: scaleName, keys: literalWord(keys) === 'nearest' ? 'nearest' : 'steps' }] }, scaleName, scaleNames: null });
     }
     keys = literalWord(keys); // a "nearest" literal arrives wrapped by the editor's mini() transpile
     if (keys !== 'steps' && keys !== 'nearest') {
@@ -1847,7 +1855,11 @@ export class Sig {
     // Any signal is the value, audio and expressions included: `.param("Osc 1 Phase",
     // audio("mod"))` is phase modulation, and `audio("a").mul(0.2).add(0.4)` moves the control
     // around 0.4 (see Expressions). The engine is handed what can't be sampled here.
-    return this._clone({ paramSignals: { ...this.paramSignals, [key]: { slot, name, sig: ctlSignal(value) } } });
+    // A line of notes (seq(), acid()) reaches a control as its heights, where a hit at height 0 is
+    // still a hit: `notes` says so, for a Trigger it strikes (see the Scheduler's _scheduleStrikes).
+    const entry = { slot, name, sig: ctlSignal(value) };
+    if (value instanceof Sig && value.acidLine) entry.notes = true;
+    return this._clone({ paramSignals: { ...this.paramSignals, [key]: entry } });
   }
 
   /**
@@ -2711,6 +2723,23 @@ export class Sig {
   curve(c) {
     if (this.envIR) return withEnvIR({ ...this.envIR, curve: toBound(c) });
     throw new Error('[signal] .curve() only applies to env() signals');
+  }
+
+  /**
+   * `seq("0 . . 0").env({ attack: 0.005, decay: 0.25, sustain: 0 })` - an env() gated by this
+   * rhythm's hits instead of the track's notes: the gate opens at each hit's onset and closes at
+   * the end of its step. Same options, defaults and composition as env(); a hit is what strikes a
+   * Trigger (see rhythmHit). The engine runs it natively, gated by the hits the scheduler sends
+   * with the lookahead, as it sends notes (see Scheduler#_scheduleEnvHits).
+   */
+  env(opts = {}) {
+    const ir = env(opts != null && typeof opts === 'object' && !(opts instanceof Sig) ? opts : {}).envIR;
+    if (typeof this.stepsForCycle !== 'function') {
+      warnUser('[signal] .env() needs a rhythm to open it - seq(), steps(), n() or a mini string like "x . x x". '
+        + 'This one has no steps, so the envelope rests at its floor.');
+      return withEnvIR({ ...ir, hits: NO_HITS, hitsPitched: false });
+    }
+    return withEnvIR({ ...ir, hits: this, hitsPitched: rhythmPitched(this) });
   }
 
   /**
@@ -4436,6 +4465,17 @@ export class Sig {
    * patterned note also gives structure - each fresh note step retriggers the sample, gated
    * to its step - so s("pluck").note("45 52 _ 57") plays a melodic line from one sample.
    */
+  /**
+   * `.seq("0 . 0.4:3 .")` - the track's notes as a seq() row: `.note(seq("…"))`, its widget drawn
+   * where it is written. On a midikeys() track it plays beside the keys, in their scale.
+   */
+  seq(line) {
+    if (!(line instanceof Sig && line.acidLine && line.seqPick)) {
+      throw new Error('[signal] .seq() takes a row of steps, as seq() does: .seq("0 . 0.4:3 .") or .seq(16)');
+    }
+    return this.note(line);
+  }
+
   note(value) {
     return this._noteLike(note(value));
   }
@@ -4896,8 +4936,22 @@ export class Sig {
   _swapNotes(sig) {
     if (this.ctl) return this._fromHeadCtl((trigger) => trigger._swapNotes(sig));
     if (this.sampler) return this._noteLike(sig);
+    // A seq() line on a midikeys() track picks its notes in the scale its keys are laid out in on a
+    // pad controller: the track's .scale(), else the song's, else DEFAULT_SCALE.
+    if (this.midiNotes && sig.acidLine && sig.seqPick && !sig.seqPick.home) {
+      return this._keysLine(seqLine(sig._acidHeights(), this.midiNotes.scale ?? globalScale() ?? DEFAULT_SCALE, sig.seqPick));
+    }
     const stepsForCycle = applyNoteChannels(sig.stepsForCycle, this.noteChannels);
     return sig._clone({ ...this._meta(), stepsForCycle, midiNotes: sig.midiNotes ?? this.midiNotes, pitchKind: sig.pitchKind });
+  }
+
+  // `line` (a seq() line) as this midikeys() track's notes, the chain carried over as _swapNotes
+  // carries it, still a line a later .scale() picks again.
+  _keysLine(line) {
+    const stepsForCycle = applyNoteChannels(line.stepsForCycle, this.noteChannels);
+    const out = line._clone({ ...this._meta(), stepsForCycle, midiNotes: this.midiNotes, pitchKind: 'note', acidLine: true, seqPick: line.seqPick });
+    out.acidHeights = line.acidHeights;
+    return out;
   }
 
   /**
@@ -7679,13 +7733,8 @@ function toSignal(value) {
   throw new Error(`[signal] don't know how to turn ${JSON.stringify(value)} into a signal`);
 }
 
-/** The octave an acid() line's root sits in (c3 = 60): C1 is MIDI 36, F1 41, B1 47. */
-export const ACID_ROOT_OCTAVE = 1;
-
-/** The scale an acid() line picks from: `name`, its root in ACID_ROOT_OCTAVE unless the name says an octave. */
-export function acidScale(name) {
-  return scaleParts(name).octave == null ? scaleAtOctave(name, ACID_ROOT_OCTAVE) : String(name).trim();
-}
+// ACID_ROOT_OCTAVE and acidScale are seq.mjs's, where the editor reads them too.
+export { ACID_ROOT_OCTAVE, acidScale };
 
 /** The scale an acid() line picks from when it names none: the song's, else C minor - in the acid register either way. */
 export const acidSongScale = () => scaleAtOctave(globalScale() ?? 'c minor', ACID_ROOT_OCTAVE);
@@ -7707,7 +7756,8 @@ export function acidLine(heights, scaleName) {
  * see seqReach) to `span` steps above it (1), rounded to the nearest. `pick` is `{ root, span }`,
  * each a number, null for its default, or a pattern or signal read at each note's onset. As
  * acidLine's, the steps keep their heights beside their notes, and .scale() picks again - from the
- * same root and span.
+ * same root and span. An acid() line is one with `pick.home`: it starts on the scale's own root
+ * (in the acid register) when it gives no root.
  */
 export function seqLine(heights, scaleName, pick = {}) {
   const at = (v, pos) => {
@@ -7724,14 +7774,14 @@ export function seqLine(heights, scaleName, pick = {}) {
     const root = at(pick.root, pos);
     const span = at(pick.span, pos);
     const key = `${root}|${span}`;
-    if (!reaches.has(key)) reaches.set(key, seqReach(scaleName, { root: root == null ? null : Math.min(127, Math.max(0, Math.round(root))), span }));
+    if (!reaches.has(key)) reaches.set(key, seqReach(scaleName, { root: root == null ? null : Math.min(127, Math.max(0, Math.round(root))), span, home: !!pick.home }));
     return reaches.get(key);
   };
   const noteOf = (h, pos) => {
     const { degree, span } = reachAt(pos);
     return degreeToMidi(degree + Math.round(Math.min(1, Math.max(0, Number(h) || 0)) * span), scaleName);
   };
-  return heightsAsNotes(heights, scaleName, noteOf, { seqPick: { root: pick.root ?? null, span: pick.span ?? null } });
+  return heightsAsNotes(heights, scaleName, noteOf, { seqPick: { root: pick.root ?? null, span: pick.span ?? null, home: !!pick.home } });
 }
 
 // A row of heights played as the notes `noteOf(height, pos)` picks, `pos` the cycle position the
@@ -7742,7 +7792,8 @@ function heightsAsNotes(heights, scaleName, noteOf, meta = {}) {
   const stepsForCycle = base
     ? (cycle) => base(cycle).map((s) => {
       if (s.value == null) return s;
-      const note = noteOf(s.value, cycle + s.start);
+      // a note played in live (a seq()'s overdub, see widgets.mjs's seqHit) is that note, not a height's
+      const note = s.liveNote ?? noteOf(s.value, cycle + s.start);
       return { ...s, value: note, acidHeight: s.value, acidNote: note };
     })
     : null;
@@ -10602,6 +10653,64 @@ function lastNoteOnset(pos) {
   return onset;
 }
 
+// ---------------------------------------------------------------------------------------------
+// A rhythm's hits: what strikes a device's Trigger (Scheduler#_scheduleStrikes) and what opens a
+// rhythm's env() (Sig#env). A hit is a step that starts with a value; exactly 0 or false is not
+// one, except in a pattern of notes or degrees (seq(), acid(), n()), where 0 is a note.
+// ---------------------------------------------------------------------------------------------
+
+/** Whether a rhythm's values are notes or degrees, so that 0 is a hit. `notes` is a control entry's own say-so. */
+export function rhythmPitched(sig, notes = false) {
+  return notes === true || Boolean(sig?.acidLine) || sig?.pitchKind === 'note' || sig?.pitchKind === 'degree';
+}
+
+/** Whether `step` is a hit (see above). Velocity is the caller's: a hit at velocity 0 sounds nothing. */
+export function rhythmHit(step, pitched) {
+  if (step.value == null || step.cont) return false;
+  return pitched || (step.value !== 0 && step.value !== false);
+}
+
+// A rhythm with no steps, for an .env() asked of a signal that has none: it never opens.
+const NO_HITS = new Sig(() => null, { stepsForCycle: () => [] });
+
+// The gate a rhythm's env() reads when it is sampled here, in the rhythm's own cycles: each hit
+// from its onset to the end of its step. The scheduler sends the engine the same edges, a hair
+// early at the end (see NOTE_OFF_EARLY_SEC), so back-to-back hits close and reopen the gate - as
+// gateSegments reads touching spans. A hit before playback began is not one, as for the notes.
+const rhythmGates = new WeakMap();
+function rhythmGateOf(ir) {
+  let gate = rhythmGates.get(ir.hits);
+  if (gate) return gate;
+  const cache = new Map();
+  const spans = (cycle) => {
+    let out = cache.get(cycle);
+    if (!out) {
+      out = [];
+      for (const step of ir.hits.stepsForCycle(cycle)) {
+        if (!rhythmHit(step, ir.hitsPitched) || (typeof step.vel === 'number' && !(step.vel > 0))) continue;
+        out.push([cycle + step.start, cycle + step.end]);
+      }
+      out.sort((a, b) => a[0] - b[0]);
+      if (cache.size >= 64) cache.clear(); // a poll reads the same few cycles; playing on is new ones
+      cache.set(cycle, out);
+    }
+    return out;
+  };
+  gate = {
+    intervalsUpTo(pos) {
+      const since = noteGate?.since ?? -Infinity;
+      const last = Math.floor(pos);
+      const out = [];
+      for (let c = Math.max(last - NOTE_GATE_LOOKBACK_CYCLES, Math.floor(since)); c <= last; c++) {
+        for (const span of spans(c)) if (span[0] <= pos && span[0] >= since) out.push(span);
+      }
+      return out;
+    },
+  };
+  rhythmGates.set(ir.hits, gate);
+  return gate;
+}
+
 // One segment of the SC envelope curve, 0..1 in x, with SuperCollider's `curve` convention:
 // negative scoops (fast start), 0 is linear, positive bulges. This is Env's own formula, so a
 // JS-sampled env() and the native EnvGen trace the same line.
@@ -10637,9 +10746,10 @@ function gateSegments(intervals) {
  * itself still closes only when the last note ends.
  */
 export function sampleEnvIR(ir, pos, cps = 1) {
-  if (!noteGate) return 0;
+  const gate = ir.hits ? rhythmGateOf(ir) : noteGate;
+  if (!gate) return 0;
   ir = envSettingsAt(ir, pos / cps, cps, pos);
-  const intervals = noteGate.intervalsUpTo(pos);
+  const intervals = gate.intervalsUpTo(pos);
   const segs = gateSegments(intervals);
   if (!segs.length) return 0;
   const secs = (cycles) => cycles / cps;

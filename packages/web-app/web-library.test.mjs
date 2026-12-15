@@ -221,3 +221,28 @@ test('a set\'s tracklist is written at the desktop\'s path, renamed when it ends
   assert.equal(await store.get(first), null);
   assert.equal(set.file, last);
 });
+
+test('song tags: defined in the document, put on and taken off several tracks, and gone with the tag', async () => {
+  const rig = makeLibrary({ paths: ['/music/a.wav', '/music/b.wav', '/music/c.wav'] });
+  const { library } = await rig.call('POST /api/library/import', { paths: ['/music/a.wav', '/music/b.wav', '/music/c.wav'] });
+  await passDone(rig.library);
+  const [a, b, c] = library.tracks;
+  const tagDefs = [{ id: 'e', name: ' Energy ', color: '#E5484D' }, { id: 's', name: 'Pretty Synths', color: '#3e9bff' }, { id: 's', name: 'dupe', color: '#000' }];
+  const defined = await rig.call('POST /api/library', { playlists: [], tagDefs });
+  assert.deepEqual(defined.tagDefs, [{ id: 'e', name: 'Energy', color: '#e5484d' }, { id: 's', name: 'Pretty Synths', color: '#3e9bff' }]);
+  assert.equal(defined.tracks.length, 3, 'a post with no tracks keeps the collection');
+  await rig.call('POST /api/library/track', { ids: [a.id, b.id], fields: { tagOn: 'e' } });
+  const on = await rig.call('POST /api/library/track', { ids: [b.id, c.id], fields: { tagOn: 's' } });
+  const tags = (l) => Object.fromEntries(l.tracks.map((t) => [t.id, t.tags]));
+  assert.deepEqual(tags(on.library), { [a.id]: ['e'], [b.id]: ['e', 's'], [c.id]: ['s'] });
+  // A post with no tagDefs keeps them (and the records' tags); the sets are hydrated with tags.
+  const kept = await rig.call('POST /api/library', { playlists: [{ name: 'night', items: [{ kind: 'track', id: b.id }] }] });
+  assert.equal(kept.tagDefs.length, 2);
+  assert.deepEqual(kept.playlists[0].items[0].tags, ['e', 's']);
+  const off = await rig.call('POST /api/library/track', { ids: [a.id, b.id], fields: { tagOff: 'e' } });
+  assert.deepEqual(tags(off.library), { [a.id]: undefined, [b.id]: ['s'], [c.id]: ['s'] });
+  // Deleting a tag (a post without it) takes it off every song.
+  const gone = await rig.call('POST /api/library', { playlists: [], tagDefs: [{ id: 'e', name: 'Energy', color: '#e5484d' }] });
+  assert.deepEqual(tags(gone), { [a.id]: undefined, [b.id]: undefined, [c.id]: undefined });
+  assert.equal((await rig.storage.readLibrary()).tagDefs.length, 1, 'and it is stored that way');
+});

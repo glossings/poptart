@@ -32,7 +32,7 @@ test('the name is the handle; the arguments are code', () => {
 test('only a real env( call is found', () => {
   assert.equal(findEnvCallAt('// gain(env())', 10), null, 'commented out');
   assert.equal(findEnvCallAt('s("env()")', 4), null, 'in a string');
-  assert.equal(findEnvCallAt('x.env()', 3), null, 'somebody else\'s method');
+  assert.equal(findEnvCallAt('x.env("drums")', 3), null, 'a source in a method is no envelope to draw');
   assert.equal(findEnvCallAt('myenv()', 3), null, 'a longer name');
   assert.equal(findEnvCallAt('s("x").envscale(2)', 8), null, 'envscale is the sampler\'s');
   assert.equal(findEnvCallAt('gain(env({ attack: 1 )', 6), null, 'never closes');
@@ -134,4 +134,28 @@ test('min and max: the range it moves over, written like any other setting, the 
   assert.deepEqual([env({ min: 200, max: 2000 }).envIR.min, env({ min: 200, max: 2000 }).envIR.max], [200, 2000]);
   const code = 'gain(env({ attack: 0.01 }))';
   assert.equal(write(code, { min: 0.2, max: 0.9 }).code, 'gain(env({ attack: 0.01, min: 0.2, max: 0.9 }))');
+});
+
+// --- a rhythm's .env() (Sig#env): the same editor, on the same settings ----------------------
+
+test('a rhythm\'s .env( is an env call, its handle and its settings edited as env()\'s are', () => {
+  const code = 'pad: n(0).fx("Filter").param("Cutoff", seq("0 . . 0").env({ attack: 0.005, decay: 0.25, sustain: 0 }).range(0.15, 0.7))';
+  const start = code.indexOf('env(');
+  const call = findEnvCallAt(code, start + 1);
+  assert.equal(call.start, start);
+  assert.equal(call.onName, true);
+  const read = readEnvCall(code, call);
+  assert.equal(read.values.attack, 0.005);
+  assert.equal(read.values.decay, 0.25);
+  assert.equal(read.values.sustain, 0);
+  assert.equal(read.values.release, ENV_DEFAULTS.release, 'a missing one reads as the default');
+  const { edits, skipped } = envCallEdits(code, call, { decay: 0.4, release: 0.3 });
+  assert.deepEqual(skipped, []);
+  assert.equal(applyEnvEdits(code, edits),
+    'pad: n(0).fx("Filter").param("Cutoff", seq("0 . . 0").env({ attack: 0.005, decay: 0.4, sustain: 0, release: 0.3 }).range(0.15, 0.7))');
+  // On its own line, as a chain is usually written.
+  const multi = 'x: s("bd").gain("1 ~ 1 1"\n  .env({ decay: knob(0.2) }))';
+  const at = findEnvCallAt(multi, multi.indexOf('env(') + 1);
+  assert.ok(at?.onName);
+  assert.equal(readEnvCall(multi, at).fields.decay.literal, false, 'a knob in a setting is shown, not rewritten');
 });

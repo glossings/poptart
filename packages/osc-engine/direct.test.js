@@ -345,3 +345,43 @@ test('a failure scsynth reports to Node reaches sclang\'s repair, and the ramp i
   assert.deepStrictEqual(viaLang, [['/poptart/fail', '/n_set', 'Node 3001 not found']]);
   assert.strictEqual(engine._direct.setParam('kick', 0, 'Cutoff', 0.5, engine.getTime() + 0.1), false);
 });
+
+// A rhythm's env() (pattern-core's Sig#env): its hits reach scsynth straight, timestamped, as
+// `hit` on its node; with nothing known they go through sclang with their latency, as a note does.
+test("a rhythm's env() hit goes straight to its node, or through sclang while nothing is known", () => {
+  const engine = new OscEngine();
+  const viaLang = [];
+  const direct = [];
+  engine._port = {
+    send: (p) => viaLang.push([p.address, ...p.args.map((a) => a.value)]),
+    sendRaw: (bytes) => direct.push(osc.readPacket(bytes, { metadata: false })),
+  };
+  engine.setParamEnv('kick', 0, 'Cutoff', { attack: 0.005, decay: 0.25, sustain: 0, release: 0.2, curve: -4, min: 0.15, max: 0.7, retrigger: true, hits: true });
+  assert.strictEqual(viaLang[0][0], '/poptart/setParamEnv');
+  assert.strictEqual(viaLang[0].length, 14, 'thirteen numbers, the last saying its hits gate it');
+  assert.strictEqual(viaLang[0][13], 1);
+  engine.setParamEnv('kick', 0, 'Cutoff', { attack: 0.005, decay: 0.25, sustain: 0, release: 0.2, curve: -4, min: 0, max: 1, retrigger: true });
+  assert.strictEqual(viaLang[1][13], 0, 'an env() the notes gate says so');
+  viaLang.length = 0;
+  const at = engine.getTime() + 0.15;
+  engine.gateParamEnv('kick', 0, 'Cutoff', true, at);
+  assert.strictEqual(viaLang[0][0], '/poptart/gateParamEnv');
+  assert.deepStrictEqual(viaLang[0].slice(1, 5), ['kick', 0, 'Cutoff', 1]);
+  assert.ok(Math.abs(viaLang[0][5] - 0.15) < 0.01, `sent with its latency: ${viaLang[0][5]}`);
+  populate(engine._direct);
+  viaLang.length = 0;
+  engine.gateParamEnv('kick', 0, 'Cutoff', true, at);
+  engine.gateParamEnv('kick', 0, 'Cutoff', false, at + 0.1);
+  assert.strictEqual(viaLang.length, 0, 'nothing through sclang once its node is known');
+  assert.strictEqual(direct.length, 2);
+  const [open, close] = direct.map((b) => flat(b)[0]);
+  assert.deepStrictEqual(open.args, [2001, 'hit', 1, 't_rehit', 1]);
+  assert.deepStrictEqual(close.args, [2001, 'hit', 0]);
+  assert.ok(Math.abs(secondsOf(direct[0].timeTag) - at) < 1e-6, 'at the hit\'s moment');
+  assert.ok(Math.abs(secondsOf(direct[1].timeTag) - (at + 0.1)) < 1e-6);
+  // A note's onset leaves it alone: it sets the notes' `gate`, which the hits envelope has not got.
+  direct.length = 0;
+  engine.noteOn('kick', 60, 1, at);
+  const onset = flat(direct[0]).filter((m) => m.address === '/n_set' && m.args[0] === 2001);
+  assert.ok(onset.every((m) => !m.args.includes('hit')));
+});

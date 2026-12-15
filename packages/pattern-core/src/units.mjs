@@ -64,7 +64,7 @@ export function parseUnitValue(text) {
 }
 
 /** The family a control's unit belongs to and how many of the family's base one of it is. */
-function unitOf(name) {
+export function unitOf(name) {
   const u = UNITS[String(name ?? '').trim().toLowerCase()];
   return u ? { family: u[0], scale: u[1] } : null;
 }

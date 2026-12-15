@@ -9,6 +9,7 @@ import { catalog } from './src/catalog.mjs';
 import { WebAudioEngine } from './src/engine/web-audio-engine.mjs';
 import { DEFAULT_ROUTE_NOTE, MidiRoutes, NOTE_OFF_EARLY_SEC } from './src/engine/midi-routes.mjs';
 import { DUCKER, DuckerProcessor } from './src/devices/ducker.mjs';
+import { LPG, LpgProcessor } from './src/devices/lpg.mjs';
 import { defaultValues } from './src/descriptor.mjs';
 
 /** A router whose deliveries are recorded as [on, target, slot, note, velocity, time]. */
@@ -165,6 +166,47 @@ test('Trigger set on the LPG tells it it is struck, until neither Trigger nor a 
   engine.triggerRoute('lead', 1, false);
   assert.deepEqual(routes().at(-1), false);
   assert.deepEqual(warnings, []);
+});
+
+test('a strike from a rhythm on Trigger reaches the LPG at its time, and opens it there', () => {
+  const { engine, warnings } = makeEngine();
+  engine.loadInstrument('lead', 'Wavetable');
+  engine.loadEffect('lead', 'LPG', 1);
+  engine.triggerRoute('lead', 1, true);
+  engine.strikeDevice('lead', 1, 0.8, 0.25);
+  engine.strikeDevice('lead', 1, 1, 0.3125);
+  const gate = slotNode(engine, 'lead', 1);
+  const ons = notes(gate).filter((m) => m.kind === 'noteOn');
+  assert.deepEqual(ons.map((m) => [m.time, m.velocity]), [[0.25, 0.8], [0.3125, 1]]);
+  assert.equal(notes(instrumentOf(engine, 'lead')).length, 0, 'the instrument is not played');
+  assert.deepEqual(warnings, []);
+  // The same messages through the gate itself: closed until the first strike's sample, open after.
+  const SR = 48000;
+  const BLOCK = 128;
+  const fx = new LpgProcessor(SR);
+  fx.setNoteRoute(true);
+  for (const m of ons) fx.noteOn(m.note, m.velocity, m.time);
+  const frames = SR / 2;
+  const tone = Float32Array.from({ length: frames }, (_, i) => Math.sin((2 * Math.PI * 220 * i) / SR) * 0.4);
+  const out = new Float32Array(frames);
+  const params = defaultValues(LPG);
+  for (let at = 0; at < frames; at += BLOCK) {
+    const inp = tone.subarray(at, at + BLOCK);
+    fx.process([inp, inp], [out.subarray(at, at + BLOCK), new Float32Array(BLOCK)], BLOCK, params, null, at / SR);
+  }
+  const peak = (from, to) => out.subarray(from, to).reduce((m, x) => Math.max(m, Math.abs(x)), 0);
+  assert.ok(peak(0, 0.25 * SR) < 1e-6, 'closed before the first strike');
+  assert.ok(peak(0.25 * SR, 0.25 * SR + 2400) > 0.1, 'open right after it');
+});
+
+test('a strike on a device without Trigger tells it nothing', () => {
+  const { engine } = makeEngine();
+  engine.loadInstrument('lead', 'Wavetable');
+  engine.loadEffect('lead', 'Filter', 1);
+  engine.strikeDevice('lead', 1, 1, 0.5);
+  engine.strikeDevice('lead', 0, 1, 0.5);
+  assert.equal(notes(slotNode(engine, 'lead', 1)).length, 0);
+  assert.equal(notes(instrumentOf(engine, 'lead')).length, 0);
 });
 
 test('Trigger on a device without one tells it nothing', () => {

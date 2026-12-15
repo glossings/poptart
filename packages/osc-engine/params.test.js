@@ -391,3 +391,51 @@ test('a gesture in the plugin window takes the hand, and a program we loaded doe
   ctl.parameterAutomated(7, 0.9);
   assert.ok(track.hands.has('slot1_Mix'), 'a turn in the window did not take the control');
 });
+
+// A rhythm's env() (pattern-core's Sig#env): msg[13] says its hits gate it, not the notes. It is
+// poptart_env_hits, born closed whatever is held, and '/poptart/gateParamEnv' opens and closes it.
+test("a rhythm's env() is the hits envelope: born closed, opened and closed by its hits alone", async () => {
+  const { E, sent } = engine();
+  const ctl = mockCtl(true);
+  const track = addTrack(E, 't', [null, ctl]);
+  track.held = 1; // a note is down: an env() the notes gate would be born open
+  E.dispatch('/poptart/setParamEnv', ['t', 1, 'cutoff', 0.005, 0.25, 0, 0.2, -4, 0.15, 0.7, 1, 0, 1]);
+  await settle();
+  const env = track.envs.get('slot1_cutoff');
+  assert.ok(env, 'the envelope is filed with the others');
+  assert.strictEqual(env.hits, 1);
+  const made = sent.find((m) => m[0] === '/s_new');
+  assert.strictEqual(made[1], 'poptart_env_hits_ar', "one of poptart's own devices reads it per sample");
+  const args = made.slice(5);
+  const arg = (name) => args[args.indexOf(name) + 1];
+  assert.strictEqual(arg('gate'), 0, 'born closed');
+  assert.strictEqual(arg('retrig'), 1);
+  assert.ok(Math.abs(arg('lo') - 0.15) < 1e-6);
+  sent.length = 0;
+  E.dispatch('/poptart/gateParamEnv', ['t', 1, 'cutoff', 1, 0]);
+  E.dispatch('/poptart/gateParamEnv', ['t', 1, 'cutoff', 0, 0]);
+  const sets = sent.filter((m) => m[0] === '/n_set').map((m) => m.slice(1));
+  assert.deepStrictEqual(sets, [[env.synth.nodeID, 'hit', 1, 't_rehit', 1], [env.synth.nodeID, 'hit', 0]]);
+
+  // The notes set `gate` and `t_retrig` on every envelope of the track: the hits def has neither.
+  const defs = require('./synthdef').defsFor({});
+  for (const name of ['poptart_env_hits', 'poptart_env_hits_ar']) {
+    const { controls } = defs.find((d) => d.name === name).meta;
+    assert.ok(controls.includes('hit') && controls.includes('t_rehit'), name);
+    assert.ok(!controls.includes('gate') && !controls.includes('t_retrig'), `${name} takes no notice of the notes`);
+  }
+  for (const name of ['poptart_env', 'poptart_env_ar']) {
+    assert.ok(!defs.find((d) => d.name === name).meta.controls.includes('hit'), `${name} takes no notice of hits`);
+  }
+
+  // Re-sent as an env() the notes gate: another synth; a hit sent to it now is not one.
+  sent.length = 0;
+  E.dispatch('/poptart/setParamEnv', ['t', 1, 'cutoff', 0.005, 0.25, 0, 0.2, -4, 0.15, 0.7, 1, 0, 0]);
+  await settle();
+  const again = track.envs.get('slot1_cutoff');
+  assert.notStrictEqual(again.synth, env.synth);
+  assert.strictEqual(sent.find((m) => m[0] === '/s_new')[1], 'poptart_env_ar');
+  sent.length = 0;
+  E.dispatch('/poptart/gateParamEnv', ['t', 1, 'cutoff', 1, 0]);
+  assert.strictEqual(sent.filter((m) => m[0] === '/n_set').length, 0);
+});

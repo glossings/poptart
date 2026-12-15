@@ -555,7 +555,10 @@ export function createHost({
     return id;
   };
   // A device's note as it sounded on an instrument, logged under the track's label.
-  engine.onLiveNote = (trackId, note, vel, isOn) => liveNotes.edge(labelOf(trackId), note, vel, isOn);
+  engine.onLiveNote = (trackId, note, vel, isOn) => {
+    liveNotes.edge(labelOf(trackId), note, vel, isOn);
+    patternCore.stepRecordNote(labelOf(trackId), note, isOn && vel > 0); // step record (see pattern-core's stepRecordEdge)
+  };
   // ...and the notes a pads() hit played on a track, the same way (see pattern-core's pads.mjs).
   patternCore.onPadPlayed?.((label, ev) => liveNotes.hit(label, ev));
   // A pattern named a MIDI device: ask for access now (the browser's prompt, once).
@@ -725,11 +728,15 @@ export function createHost({
       if (body?.tracing !== undefined) patternCore.traceWidget(body?.deck === 'b' ? 'b' : 'a', Number(body?.at), !!body.tracing);
       // { colors }: each bound control's track color, by where its call is - what its pads are lit in.
       if (body?.colors !== undefined) patternCore.setWidgetColors(body?.deck === 'b' ? 'b' : 'a', body.colors);
+      // { names }: what the controller map calls each bound control, by where its call is.
+      if (body?.names !== undefined) patternCore.setWidgetNames(body?.deck === 'b' ? 'b' : 'a', body.names);
       if (body?.on !== undefined) patternCore.setWidgetLearn(!!body.on);
       if ((body?.on || body?.bind) && midi && !midi.enabled) engine.onMidiWanted?.();
       if (body?.on !== undefined) globalThis.__poptartControllerModes?.();
       return { ok: true };
     },
+    // The controller map: what each connected controller does now (see the desktop's route).
+    'GET /api/widgets/map': async () => patternCore.controllerMap(midi?.enabled ? await midi.outputs() : []),
     // The code view mixer's controls bound to a controller (see the desktop's route): kept in this
     // browser's store beside the desk's own mappings, as the desk keeps those.
     'GET /api/mixer/midi': async () => ({ binds: await trackMidi.load() }),
@@ -759,9 +766,11 @@ export function createHost({
     // Focus: the widget the editor is on, and each deck's tracks with such a widget (see the desktop's route).
     'POST /api/widgets/focus': async (body) => {
       if (body?.tracks !== undefined) patternCore.setFocusTracks(body?.deck === 'b' ? 'b' : 'a', body.tracks);
+      if (body?.colors !== undefined) patternCore.setFocusTrackColors(body?.deck === 'b' ? 'b' : 'a', body.colors);
+      if (body?.quantize !== undefined) patternCore.setCaptureQuantize(body.quantize);
       if (body?.focus !== undefined) patternCore.setFocus(body.focus);
       if (body?.knobs) patternCore.setFocusKnobs(body.knobs.deck, body.knobs.at, body.knobs.knobs ?? {}, body.knobs.pool ?? null);
-      if (body?.span) patternCore.setFocusSeqSpan(body.span.deck, body.span.at, body.span.span);
+      if (body?.span) patternCore.setFocusSeqSpan(body.span.deck, body.span.at, body.span.span, body.span.scale);
       return { ok: true };
     },
     // A row option written as a signal, read as the row's pass begins (see widget-host.mjs's option).
@@ -841,6 +850,11 @@ export function createHost({
     'POST /api/seqMove': async (body) => {
       patternCore.setSeqHand(body?.deck === 'b' ? 'b' : 'a', Number(body?.at), body?.option, body?.value);
       patternCore.feedParamMove(patternCore.seqMove(body));
+      return {};
+    },
+    // An env() setting moved in its editor, kept for the capture (see pattern-core's feedEnvMoves).
+    'POST /api/envMove': async (body) => {
+      patternCore.feedEnvMoves(body ?? {});
       return {};
     },
 
@@ -1436,6 +1450,11 @@ export function createHost({
       const kit = Array.isArray(body?.kit) ? body.kit.map(String) : [];
       const out = sampleMap?.reshuffle(kit) ?? kit;
       return { kit: out, points: out.map((p) => sampleMap?.pointOf(p) ?? null) };
+    },
+    'POST /api/sampleMap/newKit': async (body) => {
+      const opts = Array.isArray(body?.types) ? { types: body.types.map(String) } : {};
+      const out = sampleMap?.newKit(opts) ?? { kit: [], types: [], missing: opts.types ?? [] };
+      return { ...out, points: out.kit.map((p) => sampleMap?.pointOf(p) ?? null) };
     },
 
     // The end of such a batch: the manifest written once and the pack registered once.

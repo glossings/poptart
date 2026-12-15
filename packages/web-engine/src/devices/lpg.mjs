@@ -11,7 +11,8 @@
 // or put an env() or lfo() on it, and the response smooths whatever arrives. With notes routed
 // in (`.fx("LPG").midi("lead")`), each note STRIKES it: a few milliseconds of drive, as high as
 // Level times the note's velocity, and then it closes on its own over Decay. Trigger strikes it
-// the same way each time it rises past a half - `.param("Trigger", button())` - and setting it
+// the same way: a rhythm on it on each hit, timed as a note is - `.param("Trigger", seq("0 . 0 0"))`
+// - and anything else each time it rises past a half - `.param("Trigger", button())`. Setting it
 // rests the gate closed between strikes, as a route of notes does.
 //
 // Translated line for line into native/devices/own/lpg.cc for the desktop, and held to it by
@@ -57,7 +58,7 @@ export const LPG = defineDevice({
   notes: true,
   params: [
     { id: 'level', name: 'Level', min: 0, max: 1, default: 1,
-      description: 'How far open the gate is. With notes routed in with .midi(), how far each note strikes it open, times its velocity; with Trigger set, how far each press does.' },
+      description: 'How far open the gate is. With notes routed in with .midi(), how far each note strikes it open, times its velocity; with Trigger set, how far each strike does.' },
     { id: 'decay', name: 'Decay', min: 0.02, max: 5, default: 0.4, unit: 's', curve: 'pow', curveExp: 2,
       description: 'How long the gate takes to close. The end of the close is slower than the start.' },
     { id: 'mode', name: 'Mode', default: 0, options: [...LPG_MODES], rate: 'k',
@@ -66,7 +67,7 @@ export const LPG = defineDevice({
       description: 'A peak at the cutoff, which rings as the gate closes.' },
     { id: 'output', name: 'Output', min: -24, max: 24, default: 0, unit: 'dB' },
     { id: 'trigger', name: 'Trigger', min: 0, max: 1, default: 0, ui: 'button', saved: false,
-      description: 'Strikes the gate open each time it rises past a half. Set, it rests the gate closed between strikes.' },
+      description: 'Strikes the gate open: a rhythm on each hit, anything else each time it rises past a half. Set, it rests the gate closed between strikes.' },
   ],
   presets: LPG_PRESETS,
 });

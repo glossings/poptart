@@ -245,7 +245,8 @@ export function createInlineWidgets({
     if (!w.folded || callNameAt(w, pos)) return pos;
     const idx = cm.indexFromPos(pos);
     const before = cm.getRange(cm.posFromIndex(Math.max(0, idx - 400)), pos);
-    const m = new RegExp(`(?:^|[^\\w$.])(${w.kind}\\s*\\(\\s*)$`).exec(before);
+    // A dotted call is somebody else's method - but for `.seq(…)`, a track's seq() (see Sig#seq).
+    const m = new RegExp(`(?:^|[^\\w$${w.kind === 'seq' ? '' : '.'}])(${w.kind}\\s*\\(\\s*)$`).exec(before);
     return m ? cm.posFromIndex(idx - m[1].length) : null;
   }
 
@@ -505,6 +506,29 @@ export function createInlineWidgets({
       [mk.inclusiveLeft, mk.inclusiveRight] = was;
     }
   }
+
+  // "add page" and "remove page" for a seq() or steps(), `times` over: the row's last page copied onto
+  // its end, or taken off it, and `{ pages }` written to match (see pattern-core's pageEdits) - one
+  // undo step, evaluated as an option's write is. False when there is nothing to do.
+  function writePages(w, op, times = 1) {
+    let done = 0;
+    asOneStep(() => holdingFold(w, () => cm.operation(() => {
+      for (let k = 0; k < times; k++) {
+        const at = locate(w);
+        const out = at && at.parsed.close >= 0 ? calls.pageEdits(w.kind, at.text, at.parsed, op) : null;
+        if (!out) break;
+        for (const e of out.edits) replaceIdx(at.base + e.from, at.base + e.to, e.text);
+        done++;
+      }
+    })));
+    if (!done) return false;
+    w.dirty = true;
+    evaluate?.();
+    return true;
+  }
+
+  // Whether drawn step `i` of a row of `n` on `pages` pages begins a page after the first (see pattern-core's rowPages).
+  const pageStart = (i, n, pages) => pages > 1 && i > 0 && i % calls.rowPages(n, pages).per === 0;
 
   // A button's every edge reaches the host, in order: a press is a trigger (see pattern-core's
   // triggers.mjs), so a tap shorter than a round trip is two edges, not a newest value. Each says
@@ -1138,6 +1162,251 @@ export function createInlineWidgets({
     };
   }
 
+  // The head options seq() and acid() share (see pattern-core's seqOption): `{ root, span }`, as the
+  // call writes them, a pattern or a signal in them, or a head slider under the hand - read here
+  // (`reachNow`), drawn by two sliders (`mountReach`) and written back into the call (`writeOpt`).
+  // `keys` are the options the head drives (`fractional` the ones that are not whole numbers); `home`
+    // is acid()'s default root, the scale's own.
+  function headOptions(w, { kind, keys, home = false, fractional = [] }) {
+    let rootEl = null;
+    let spanEl = null;
+    // The options the head writes (seq: `{ pulses }`, `{ rotate }`, `{ root }`, `{ span }` and
+    // `{ mono: false }`; acid: `{ root }` and `{ span }`), each left out at its default (pulses has
+    // none: written, it is the loop's rhythm, and an edit by hand takes it out - see seq's own). They
+    // change what an evaluation reads, so the code is evaluated once a value is set (a drag's at its
+    // let-go).
+    const optionsAt = () => {
+      const at = locate(w);
+      return at && at.parsed.close >= 0 ? at : null;
+    };
+    const writeOpt = (key, value, evaluateNow = true) => {
+      const at = optionsAt();
+      const edit = at && calls.optionWrite(kind, at.parsed, key, value);
+      if (!edit) return;
+      cm.operation(() => replaceIdx(at.base + edit.from, at.base + edit.to, edit.text));
+      w.dirty = true;
+      if (evaluateNow) evaluate?.();
+    };
+    // Several options as one edit: each written into the call's text as the one before left it.
+    const writeOpts = (pairs, evaluateNow = true) => {
+      const at = optionsAt();
+      if (!at) return;
+      let text = cm.getRange(cm.posFromIndex(at.base), cm.posFromIndex(at.base + at.parsed.close + 1));
+      for (const [key, value] of pairs) {
+        const parsed = calls.callArgs(text, at.open);
+        const edit = parsed && calls.optionWrite(kind, parsed, key, value);
+        if (edit) text = text.slice(0, edit.from) + edit.text + text.slice(edit.to);
+      }
+      cm.operation(() => replaceIdx(at.base, at.base + at.parsed.close + 1, text));
+      w.dirty = true;
+      if (evaluateNow) evaluate?.();
+    };
+    const optOf = (key) => {
+      const at = optionsAt();
+      return at?.opts ? calls.optionNumber(at.opts.text, key) : null;
+    };
+    // A head slider's value while the hand is on it (see optionSlider), else null.
+    let dragged = null;
+    const handOf = (key) => (dragged?.key === key && dragged.value != null ? dragged.value : null);
+    // A root or span the code writes as a pattern or a signal - "<36 41>", a knob(), an lfo - is
+    // the code's: its slider shows what it reads now and takes no hand, as any control the code
+    // drives. What it reads is the knob's place, or asked of the host (see optionAt) at most every
+    // DRIVEN_POLL_MS.
+    const DRIVEN_POLL_MS = 150;
+    const drivenNow = { root: null, span: null, pulses: null, rotate: null };
+    let drivenAsked = 0;
+    const drivenOf = (key) => {
+      const at = optionsAt();
+      if (!at?.opts) return false;
+      const written = new RegExp(`(?:^|[{,\\s])${key}\\s*:`).test(calls.optionsMask(at.opts.text));
+      return written && calls.optionNumber(at.opts.text, key) === null;
+    };
+    const askDriven = () => {
+      const now = Date.now();
+      if (now - drivenAsked < DRIVEN_POLL_MS) return;
+      drivenAsked = now;
+      for (const key of keys) {
+        if (!drivenOf(key)) continue;
+        Promise.resolve(optionAt(w, key, cyclePos()))
+          .then((v) => {
+            if (!Number.isFinite(v) || w.gone) return;
+            const next = fractional.includes(key) ? v : Math.round(v);
+            if (drivenNow[key] !== next) {
+              drivenNow[key] = next;
+              w.dirty = true;
+            }
+          })
+          .catch(() => {});
+      }
+    };
+    // The scale the row plays in: the `.scale("...")` written straight after the call, else the
+    // song's, else C minor (see signal.mjs's acidSongScale). One written as a pattern is not known
+    // here, and the song's stands in for it. The call's text is read on past its close for it (a
+    // call folded whole is read only as far as its close, see locate).
+    const scaleNow = () => {
+      const fallback = songScale?.() ?? 'c minor';
+      const at = optionsAt();
+      if (!at) return fallback;
+      const last = Math.min(cm.lineCount() - 1, cm.posFromIndex(at.base + at.parsed.close).line + 20);
+      const text = cm.getRange(cm.posFromIndex(at.base), { line: last, ch: (cm.getLine(last) ?? '').length });
+      const arg = calls.trailingScale(text, at.parsed.close)?.arg?.text ?? '';
+      const lit = M.stringContent(arg);
+      return lit && !SCALE_PATTERNED.test(lit.text) ? lit.text : fallback;
+    };
+    // Where the heights start and how far they reach, as the code says them or by default (see
+    // seq.mjs's seqReach): for seq, root 60 and two octaves of the scale; for acid, the scale's own
+    // root in the acid register and two octaves of the scale.
+    const defaultRoot = () => {
+      if (!home) return calls.SEQ_ROOT;
+      try {
+        return calls.seqReach(calls.acidScale(scaleNow()), { home: true }).root;
+      } catch {
+        return calls.seqReach('c minor', { home: true }).root;
+      }
+    };
+    const reachNow = () => {
+      const root = handOf('root') ?? (drivenOf('root') ? drivenNow.root : optOf('root'));
+      const span = handOf('span') ?? (drivenOf('span') ? drivenNow.span : optOf('span'));
+      let size = 7;
+      try {
+        size = calls.parseScaleName(scaleNow()).intervals.length;
+      } catch {
+        // a scale this side cannot read: a mode's seven steps stand in for it
+      }
+      return {
+        root: Number.isFinite(root) ? Math.min(127, Math.max(0, Math.round(root))) : defaultRoot(),
+        span: Number.isFinite(span) ? Math.max(1, Math.round(span)) : 2 * size,
+        size,
+      };
+    };
+    // A move of a head slider, kept for the header's capture as a device control moved by hand is
+    // (the hosts' seqMove): the capture writes its take as the option, a knob() with a .record().
+    const moved = (spec, v) => {
+      const at = keyOf(w);
+      if (at == null) return;
+      Promise.resolve(api('POST', '/api/seqMove', { deck, at, option: spec.key, min: spec.min, max: spec.max, value: v })).catch(() => {});
+    };
+    const rootSpec = { key: 'root', min: 0, max: 127, step: 1 };
+    const spanSpec = { key: 'span', min: 0, max: 28, step: 1 };
+    // A head slider for an option: a drag draws and plays its value as it goes (the host plays it
+    // ahead of the code, see pattern-core's setSeqHand) and writes it at the let-go - an option
+    // written into a call that had none changes what folds, which a write under the hand would
+    // pull away from it - left out at `fallback()` (null: never). A click alone writes nothing.
+    // One the code drives with a pattern or a signal shows what it reads and takes no hand.
+    // `jump` sets a press at once (acid's knobs do); `held()` is more for the drag to keep, and
+    // `live(v, held)` what a value is played as while the hand moves it; `current()` is the value to
+    // learn when `now()` says the code has none written.
+    const optionSlider = (container, spec, { now, fallback, show, jump = false, held = null, live = null, current = null }) => {
+      const el = headSlider(container, spec, {
+        jump,
+        locked: () => drivenOf(spec.key),
+        hold: () => (dragged = { key: spec.key, value: null, fallback: fallback(), ...(held?.() ?? {}) }),
+        set: (raw, d) => {
+          // Written as the code spells a number: two places at most.
+          const v = spec.step ? raw : Number(calls.formatNumber(raw, 2));
+          const was = d.value;
+          d.value = v;
+          show(v);
+          if (v !== was) {
+            w.dirty = true;
+            live?.(v, d);
+          }
+          moved(spec, v);
+        },
+        done: (wasMoved) => {
+          const d = dragged;
+          dragged = null;
+          if (wasMoved && d?.value != null && d.value !== now()) writeOpt(spec.key, d.value === d.fallback ? null : d.value);
+          else w.dirty = true;
+        },
+      });
+      // While learning, a press on it picks it to learn: the option becomes a knob() where it stood,
+      // and that knob is what the hardware is learned for.
+      el.box.classList.add('iw-learnable');
+      el.box.addEventListener('pointerdown', (e) => {
+        if (!learning || e.button !== 0) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        learnOption(spec, current ? current() : now());
+      }, true);
+      return el;
+    };
+    // The knob() written as option `key` in the call starting at document index `base`, drawn: the
+    // control learn takes for it. Found by index, not through this fold: writing the option draws the
+    // fold anew.
+    const optionKnob = (key, base = optionsAt()?.base) => {
+      if (base == null) return null;
+      const text = cm.getValue().slice(base, base + 2000);
+      const m = new RegExp(`(?:^|[{,\\s])${key}\\s*:\\s*(knob\\s*\\()`).exec(text);
+      if (!m) return null;
+      const idx = base + m.index + m[0].length - m[1].length;
+      return widgets.find((x) => !x.gone && x.kind === 'knob' && x.hw && locate(x)?.base === idx) ?? null;
+    };
+    const learnOption = (spec, value) => {
+      if (perf.on && !inOpenTrack(w)) {
+        learnSay(`performance mode learns the controls of ${perf.label ?? 'the open track'} only`, 'warn');
+        return;
+      }
+      const has = optionKnob(spec.key);
+      if (has) {
+        learnControl(has);
+        return;
+      }
+      if (drivenOf(spec.key)) {
+        learnSay(`${kind}({ ${spec.key} }) is set by the code`, 'warn');
+        return;
+      }
+      const start = startOf(w);
+      const mark = start ? cm.setBookmark(start, { insertLeft: false }) : null;
+      writeOpt(spec.key, `knob(${calls.formatNumber(value, 2)}, ${spec.min}, ${spec.max}${spec.step ? `, ${spec.step}` : ''})`);
+      // The evaluation draws the knob a moment later: learned once it is there.
+      let tries = 0;
+      const pick = () => {
+        const at = mark?.find();
+        const k = learning && at ? optionKnob(spec.key, cm.indexFromPos(at)) : null;
+        if (k) learnControl(k);
+        if (k || !learning || !at || ++tries >= 40) mark?.clear();
+        else setTimeout(pick, 100);
+      };
+      setTimeout(pick, 100);
+    };
+    const showRoot = (v) => rootEl.show(v, 3, `${calls.midiNoteName(v).padEnd(3, ' ')} · ${String(v).padStart(3, ' ')}`);
+    const showSpan = (v) => spanEl.show(v, String(spanSpec.max).length);
+    // The root and span sliders, in `container`, and the root typed: a MIDI note or a note's name
+    // ("c2"), read as a typed value is anywhere.
+    const mountReach = (container) => {
+      rootEl = optionSlider(container, rootSpec, { now: () => reachNow().root, fallback: defaultRoot, show: showRoot });
+      spanEl = optionSlider(container, spanSpec, { now: () => reachNow().span, fallback: () => 2 * reachNow().size, show: showSpan });
+      rootEl.box.addEventListener('dblclick', () => {
+        if (learning || drivenOf('root')) return;
+        openTypeField(rootEl.box, {
+          text: String(reachNow().root),
+          doc,
+          win,
+          parse: (typed) => {
+            const r = typedValue ? typedValue(typed, { min: 0, max: 127, step: 1 }) : null;
+            const v = Number.isFinite(r?.value) ? r.value : calls.noteToMidi(String(typed).trim());
+            return Number.isFinite(v) ? Math.min(127, Math.max(0, Math.round(v))) : null;
+          },
+          commit: (v) => {
+            if (w.gone) return;
+            writeOpt('root', v === defaultRoot() ? null : v);
+          },
+          onClose: (away) => { if (!away) cm.focus?.(); },
+        });
+      });
+      return { rootEl, spanEl };
+    };
+    // A capture's take of a head slider (see client.js's captureAll): `text`, a knob() with its
+    // .record(), written as the option. Not over one the code drives some other way.
+    w.writeSeqOption = (key, text) => {
+      if (drivenOf(key)) return false;
+      writeOpt(key, text, false);
+      return true;
+    };
+    return { optionsAt, writeOpt, writeOpts, optOf, handOf, drivenOf, drivenNow, askDriven, reachNow, scaleNow, optionSlider, mountReach, rootSpec, spanSpec, showRoot, showSpan, dragged: () => dragged };
+  }
+
   const BUILDERS = {
     // The piano roll's box slider: a value box with a fill behind the number, dragged sideways.
     slider(w) {
@@ -1472,6 +1741,8 @@ export function createInlineWidgets({
       w.coarser = () => resolve(calls.coarserRow);
       w.finer = () => resolve(calls.finerRow);
       w.canCoarsen = () => calls.parseCells(row().text).length > 1;
+      // `{ pages }` as the call writes it: 1 when it says none.
+      const pagesNow = () => calls.pagesOf(optionOf(w, 'pages'));
       // The density slider on the editor menu: the row thinned or filled from how it stood when the
       // slider was first moved (see densityRow), written as the hand moves it.
       w.densityStart = () => {
@@ -1534,8 +1805,10 @@ export function createInlineWidgets({
             return c;
           });
         }
+        const pages = pagesNow();
         parsed.forEach((p, i) => {
           cells[i].classList.toggle('on', p.on);
+          cells[i].classList.toggle('page', pageStart(i, parsed.length, pages));
           cells[i].title = cellTitle(null, i, parsed.length, p.on ? p.token : null);
         });
       };
@@ -2164,7 +2437,10 @@ export function createInlineWidgets({
         line.append(label, rowEl);
         grid.append(line);
       }
-      root.append(head, grid);
+      // Under it, the note the heights start from and how many steps of the scale they reach over,
+      // as seq()'s head has them (see headOptions): the call's options.
+      const keyHead = el('span', 'iw-acid-head iw-seq-key');
+      root.append(head, keyHead, grid);
       let noteEls = [];
       let accentEls = [];
       let gateEls = [];
@@ -2220,12 +2496,53 @@ export function createInlineWidgets({
         push(w, next);
         w.dirty = true;
       };
+      const { reachNow, drivenOf, handOf, askDriven, drivenNow, optionSlider, mountReach, spanSpec, showRoot, showSpan, dragged, writeOpt } = headOptions(w, {
+        kind: 'acid', keys: ['root', 'span', ...calls.ACID_KNOBS.map((k) => k.key)], home: true, fractional: ['density', 'gravity'],
+      });
+      const { rootEl, spanEl } = mountReach(keyHead);
+      // A knob as the call writes it: a number, or where the knob() in it is set (the hand on the
+      // slider first), else what the host reads of it (see askDriven) - null when it is not written.
+      const knobWritten = (k) => {
+        const v = rowOptionOf(w, k.key);
+        if (v === ON_HOST) return Number.isFinite(drivenNow[k.key]) ? calls.acidKnob(k.key, drivenNow[k.key]) : null;
+        return Number.isFinite(v) ? calls.acidKnob(k.key, v) : null;
+      };
+      // What its slider shows and what plays: the hand's, else the call's, else the line's own.
+      const knobNow = (k, by) => handOf(k.key) ?? knobWritten(k) ?? by.knobs[k.key] ?? k.default;
       // The knobs: moving one throws the line again from its seed - the line's, held for the drag -
-      // so the line follows it.
-      const knobEls = calls.ACID_KNOBS.map((k) => headSlider(head, k, {
-        hold: () => ({ seed: thrownBy(state().text).seed ?? calls.newAcidSeed() }),
-        set: (v, held) => rethrow(held.seed, { ...thrownBy(state().text).knobs, [k.key]: calls.acidKnob(k.key, v) }),
+      // so the line follows it. Written in the call, an option is what holds them: a drag writes it
+      // at the let-go (see optionSlider), left out at its default.
+      const knobEls = calls.ACID_KNOBS.map((k, i) => optionSlider(head, k, {
+        now: () => knobWritten(k),
+        current: () => knobNow(k, thrownBy(state().text)),
+        fallback: () => k.default,
+        show: (v) => knobEls[i].show(v),
+        jump: true,
+        held: () => ({ seed: thrownBy(state().text).seed ?? calls.newAcidSeed() }),
+        live: (v, held) => rethrow(held.seed, { ...thrownBy(state().text).knobs, [k.key]: calls.acidKnob(k.key, v) }),
       }));
+      // An option changed in the code - by hand, or a knob() in it moved from hardware, which rewrites
+      // its value there - throws the line again from its seed with it, as its slider does. A line
+      // the code has not thrown here yet (loaded as it was saved) takes the values and keeps its row.
+      // Once the row's knobs match what is written nothing more happens. Not under the hand.
+      let syncedAt = 0;
+      const syncKnobs = () => {
+        const now = Date.now();
+        if (dragged() || now - syncedAt < 60) return;
+        syncedAt = now;
+        const s = state();
+        const by = thrownBy(s.text);
+        const seen = acidSeeds.has(s.text);
+        let next = null;
+        for (const k of calls.ACID_KNOBS) {
+          const v = knobWritten(k);
+          if (v !== null && Math.abs(v - by.knobs[k.key]) > 1e-9) (next ??= { ...by.knobs })[k.key] = v;
+        }
+        if (!seen) {
+          acidSeeds.set(s.text, { seed: by.seed, knobs: next ?? by.knobs });
+          if (next) w.dirty = true;
+        } else if (next) rethrow(by.seed ?? calls.newAcidSeed(), next);
+      };
       const change = (i, what) => {
         own();
         const s = state();
@@ -2241,6 +2558,13 @@ export function createInlineWidgets({
         if (op.loop) write(calls.setAcidLoop(state().text, op.loop[0], op.loop[1]));
         else if (op.new) w.randomize();
         else if (op.knob) {
+          const k = calls.ACID_KNOBS.find((x) => x.key === op.knob);
+          // A knob the code writes is the code's: a number is written anew, a knob() is left to itself.
+          if (k && drivenOf(k.key)) return;
+          if (k && knobWritten(k) !== null) {
+            writeOpt(k.key, Number(calls.formatNumber(calls.acidKnob(k.key, op.value), 2)));
+            return;
+          }
           const by = thrownBy(state().text);
           rethrow(by.seed ?? calls.newAcidSeed(), { ...by.knobs, [op.knob]: calls.acidKnob(op.knob, op.value) });
         } else if (op.rest) change(op.step, (st) => (st.kind === 'on' ? '.' : { ...(kept.get(op.step) ?? {}) }));
@@ -2330,9 +2654,19 @@ export function createInlineWidgets({
           gateEls = steps.map((_, i) => cell(gates, i));
           octaveEls = steps.map((_, i) => cell(octaves, i));
         }
+        // The real numbers whether written or not: the root by name and number, the span in steps.
+        const reach = reachNow();
+        spanSpec.max = Math.max(4 * reach.size, reach.span);
+        const showing = (key) => dragged()?.key !== key || dragged().value == null;
+        if (showing('root')) showRoot(reach.root);
+        if (showing('span')) showSpan(reach.span);
+        for (const [key, el] of [['root', rootEl], ['span', spanEl]]) el.box.classList.toggle('disabled', drivenOf(key));
         const by = thrownBy(s.text);
         tellKnobs(by);
-        calls.ACID_KNOBS.forEach((k, i) => knobEls[i].show(by.knobs[k.key] ?? k.default));
+        calls.ACID_KNOBS.forEach((k, i) => {
+          knobEls[i].show(knobNow(k, by));
+          knobEls[i].box.classList.toggle('disabled', drivenOf(k.key));
+        });
         const loop = lr.show(s.text);
         steps.forEach((st, i) => {
           const on = st.kind === 'on';
@@ -2358,6 +2692,8 @@ export function createInlineWidgets({
       };
       w.tick = (pos, running) => {
         adoptRow(w);
+        askDriven();
+        syncKnobs();
         lr.place();
         lr.play(pos, running && keyOf(w) != null, null, () => {
           const s = state();
@@ -2449,98 +2785,48 @@ export function createInlineWidgets({
       // An edit from a grid controller's pads (see pattern-core's grid-focus.mjs): one step turned off
       // or changed, as a click on its bar does, and as one edit to undo.
       w.seqOp = (op) => {
-        if (!op || !Number.isInteger(op.step)) return;
+        if (!op) return;
+        if (op.loop) {
+          // two steps held on the pads: the loop from the one to the other, as drawn steps
+          const map = drawnNow().map;
+          const a = map[op.loop[0]];
+          const b = map[op.loop[1] - 1];
+          if (a == null || b == null) return;
+          write(calls.setAcidLoop(state().text, Math.min(a, b), Math.max(a, b) + 1));
+          return;
+        }
+        if (op.place) {
+          // overdub's keys: a note on a step, beside what it plays or in place of it, the row's
+          // reach widened to hold it (see seq.mjs's seqPlaceNote) - in the scale the host plays it in
+          const ti = drawnNow().map[op.place.step];
+          if (ti == null) return;
+          const reach = reachNow();
+          const got = calls.seqPlaceNote(state().text, ti, op.place.note, { scale: calls.acidScale(op.place.scale || scaleNow()), root: reach.root, span: reach.span, mode: op.place.mode });
+          if ((got.root != null && drivenOf('root')) || (got.span != null && drivenOf('span'))) return; // a reach the code drives is not widened
+          own();
+          // the row first, then the options after it, each found again where it is now
+          write(got.text);
+          const opts = [['root', got.root], ['span', got.span]].filter(([, v]) => v != null);
+          if (opts.length) writeOpts(opts);
+          return;
+        }
+        if (op.octave) {
+          // Shift with up or down: the whole line an octave, its root moved
+          if (drivenOf('root')) return;
+          const root = Math.min(127, Math.max(0, reachNow().root + 12 * Math.sign(op.octave)));
+          writeOpt('root', root);
+          return;
+        }
+        if (!Number.isInteger(op.step)) return;
         own();
         change(op.step, op.change);
       };
       // The options the head writes: `{ pulses }`, `{ rotate }`, `{ root }`, `{ span }` and
-      // `{ mono: false }`, each left out at its default (pulses has none: written, it is the loop's
-      // rhythm, and an edit by hand takes it out - see own). They change what an evaluation reads, so the code is evaluated once a value is
-      // set (a drag's at its let-go).
-      const optionsAt = () => {
-        const at = locate(w);
-        return at && at.parsed.close >= 0 ? at : null;
-      };
-      const writeOpt = (key, value, evaluateNow = true) => {
-        const at = optionsAt();
-        const edit = at && calls.optionWrite('seq', at.parsed, key, value);
-        if (!edit) return;
-        cm.operation(() => replaceIdx(at.base + edit.from, at.base + edit.to, edit.text));
-        w.dirty = true;
-        if (evaluateNow) evaluate?.();
-      };
-      const optOf = (key) => {
-        const at = optionsAt();
-        return at?.opts ? calls.optionNumber(at.opts.text, key) : null;
-      };
-      // A head slider's value while the hand is on it (see optionSlider), else null.
-      let dragged = null;
-      const handOf = (key) => (dragged?.key === key && dragged.value != null ? dragged.value : null);
-      // A root or span the code writes as a pattern or a signal - "<36 41>", a knob(), an lfo - is
-      // the code's: its slider shows what it reads now and takes no hand, as any control the code
-      // drives. What it reads is the knob's place, or asked of the host (see optionAt) at most every
-      // DRIVEN_POLL_MS.
-      const DRIVEN_POLL_MS = 150;
-      const drivenNow = { root: null, span: null, pulses: null, rotate: null };
-      let drivenAsked = 0;
-      const drivenOf = (key) => {
-        const at = optionsAt();
-        if (!at?.opts) return false;
-        const written = new RegExp(`(?:^|[{,\\s])${key}\\s*:`).test(calls.optionsMask(at.opts.text));
-        return written && calls.optionNumber(at.opts.text, key) === null;
-      };
-      const askDriven = () => {
-        const now = Date.now();
-        if (now - drivenAsked < DRIVEN_POLL_MS) return;
-        drivenAsked = now;
-        for (const key of ['root', 'span', 'pulses', 'rotate']) {
-          if (!drivenOf(key)) continue;
-          Promise.resolve(optionAt(w, key, cyclePos()))
-            .then((v) => {
-              if (!Number.isFinite(v) || w.gone) return;
-              const next = Math.round(v);
-              if (drivenNow[key] !== next) {
-                drivenNow[key] = next;
-                w.dirty = true;
-              }
-            })
-            .catch(() => {});
-        }
-      };
+      // `{ mono: false }` (see headOptions).
+      const { optionsAt, writeOpt, writeOpts, optOf, handOf, drivenOf, drivenNow, askDriven, reachNow, scaleNow, optionSlider, mountReach, rootSpec, spanSpec, showRoot, showSpan, dragged } = headOptions(w, { kind: 'seq', keys: ['root', 'span', 'pulses', 'rotate'] });
       const monoOf = () => {
         const at = optionsAt();
         return !(at?.opts && /(?:^|[{,\s])mono\s*:\s*false\b/.test(calls.optionsMask(at.opts.text)));
-      };
-      // The scale the row plays in: the `.scale("...")` written straight after the call, else the
-      // song's, else C minor (see signal.mjs's acidSongScale). One written as a pattern is not known
-      // here, and the song's stands in for it. The call's text is read on past its close for it (a
-      // call folded whole is read only as far as its close, see locate).
-      const scaleNow = () => {
-        const fallback = songScale?.() ?? 'c minor';
-        const at = optionsAt();
-        if (!at) return fallback;
-        const last = Math.min(cm.lineCount() - 1, cm.posFromIndex(at.base + at.parsed.close).line + 20);
-        const text = cm.getRange(cm.posFromIndex(at.base), { line: last, ch: (cm.getLine(last) ?? '').length });
-        const arg = calls.trailingScale(text, at.parsed.close)?.arg?.text ?? '';
-        const lit = M.stringContent(arg);
-        return lit && !SCALE_PATTERNED.test(lit.text) ? lit.text : fallback;
-      };
-      // Where the heights start and how far they reach, as the code says them or by default (see
-      // seq.mjs's seqReach): root 60 and two octaves of the scale.
-      const reachNow = () => {
-        const root = handOf('root') ?? (drivenOf('root') ? drivenNow.root : optOf('root'));
-        const span = handOf('span') ?? (drivenOf('span') ? drivenNow.span : optOf('span'));
-        let size = 7;
-        try {
-          size = calls.parseScaleName(scaleNow()).intervals.length;
-        } catch {
-          // a scale this side cannot read: a mode's seven steps stand in for it
-        }
-        return {
-          root: Number.isFinite(root) ? Math.min(127, Math.max(0, Math.round(root))) : calls.SEQ_ROOT,
-          span: Number.isFinite(span) ? Math.max(1, Math.round(span)) : 2 * size,
-          size,
-        };
       };
       // The loop's rhythm as it plays: `{ pulses }` (null when not written: the row's own) and
       // `{ rotate }`, the head slider's under the hand, a number, or what a pattern or signal reads
@@ -2548,8 +2834,10 @@ export function createInlineWidgets({
       const liveNow = () => {
         const pulses = handOf('pulses') ?? (drivenOf('pulses') ? drivenNow.pulses : optOf('pulses'));
         const rotate = handOf('rotate') ?? (drivenOf('rotate') ? drivenNow.rotate : optOf('rotate'));
-        return { pulses: Number.isFinite(pulses) ? Math.max(0, Math.round(pulses)) : null, rotate: Number.isFinite(rotate) ? Math.round(rotate) : 0 };
+        return { pulses: Number.isFinite(pulses) ? Math.max(0, Math.round(pulses)) : null, rotate: Number.isFinite(rotate) ? Math.round(rotate) : 0, pages: pagesNow() };
       };
+      // `{ pages }` as the call writes it: 1 when it says none.
+      const pagesNow = () => calls.pagesOf(optOf('pages'));
       // The last thing touched owns the rhythm: an edit by hand while `{ pulses }` is written first
       // writes the euclid it plays into the row (see seq.mjs's seqBakePulses) and takes the option
       // out, so what is heard after it is the row and the edit. Rotate stays as written. Evaluated
@@ -2566,89 +2854,45 @@ export function createInlineWidgets({
         push(w, baked);
         setTimeout(() => evaluate?.(), 0);
       };
-      // A move of a head slider, kept for the header's capture as a device control moved by hand is
-      // (the hosts' seqMove): the capture writes its take as the option, a knob() with a .record().
-      const moved = (spec, v) => {
-        const at = keyOf(w);
-        if (at == null) return;
-        Promise.resolve(api('POST', '/api/seqMove', { deck, at, option: spec.key, min: spec.min, max: spec.max, value: v })).catch(() => {});
-      };
       // The steps of the scale the heights reach over, told to the host: a grid controller's roll has a
       // row for each note of it (see pattern-core's seqPads).
       let toldSpan = null;
-      const tellSpan = (span) => {
+      const tellSpan = (span, scale) => {
         const at = keyOf(w);
-        const said = `${at}:${span}`;
+        const said = `${at}:${span}:${scale}`;
         if (at == null || said === toldSpan) return;
         toldSpan = said;
-        Promise.resolve(api('POST', '/api/widgets/focus', { span: { deck, at, span } })).catch(() => {});
+        Promise.resolve(api('POST', '/api/widgets/focus', { span: { deck, at, span, scale } })).catch(() => {});
       };
       const pulsesSpec = { key: 'pulses', min: 0, max: 16, step: 1 };
       const rotateSpec = { key: 'rotate', min: 0, max: 15, step: 1 };
-      const rootSpec = { key: 'root', min: 0, max: 127, step: 1 };
-      const spanSpec = { key: 'span', min: 0, max: 28, step: 1 };
-      // A head slider for an option: a drag draws and plays its value as it goes (the host plays it
-      // ahead of the code, see pattern-core's setSeqHand) and writes it at the let-go - an option
-      // written into a call that had none changes what folds, which a write under the hand would
-      // pull away from it - left out at `fallback()` (null: never). A click alone writes nothing.
-      // One the code drives with a pattern or a signal shows what it reads and takes no hand.
-      const optionSlider = (container, spec, { now, fallback, show }) => {
-        const el = headSlider(container, spec, {
-          jump: false,
-          locked: () => drivenOf(spec.key),
-          hold: () => (dragged = { key: spec.key, value: null, fallback: fallback() }),
-          set: (v, d) => {
-            const was = d.value;
-            d.value = v;
-            show(v);
-            if (v !== was) w.dirty = true;
-            moved(spec, v);
-          },
-          done: (wasMoved) => {
-            const d = dragged;
-            dragged = null;
-            if (wasMoved && d?.value != null && d.value !== now()) writeOpt(spec.key, d.value === d.fallback ? null : d.value);
-            else w.dirty = true;
-          },
-        });
-        return el;
-      };
       const showPulses = (v) => pulsesEl.show(v, String(stepsOf(state().text).length).length);
       const showRotate = (v) => rotateEl.show(v, String(stepsOf(state().text).length).length);
-      const showRoot = (v) => rootEl.show(v, 3, `${calls.midiNoteName(v).padEnd(3, ' ')} · ${String(v).padStart(3, ' ')}`);
-      const showSpan = (v) => spanEl.show(v, String(spanSpec.max).length);
       const pulsesEl = optionSlider(head, pulsesSpec, { now: () => liveNow().pulses, fallback: () => null, show: showPulses });
       const rotateEl = optionSlider(head, rotateSpec, { now: () => liveNow().rotate, fallback: () => 0, show: showRotate });
-      const rootEl = optionSlider(keyHead, rootSpec, { now: () => reachNow().root, fallback: () => calls.SEQ_ROOT, show: showRoot });
-      const spanEl = optionSlider(keyHead, spanSpec, { now: () => reachNow().span, fallback: () => 2 * reachNow().size, show: showSpan });
+      const { rootEl, spanEl } = mountReach(keyHead);
       pulsesEl.box.title = 'the loop plays a euclid of this many hits; an edit by hand writes it into the row';
       rotateEl.box.title = 'turns what the loop plays this many steps later';
-      // A capture's take of a head slider (see client.js's captureAll): `text`, a knob() with its
-      // .record(), written as the option. Not over one the code drives some other way.
-      w.writeSeqOption = (key, text) => {
-        if (drivenOf(key)) return false;
-        writeOpt(key, text, false);
-        return true;
-      };
-      // The root typed: a MIDI note or a note's name ("c2"), read as a typed value is anywhere.
-      rootEl.box.addEventListener('dblclick', () => {
-        if (learning || drivenOf('root')) return;
-        openTypeField(rootEl.box, {
-          text: String(reachNow().root),
-          doc,
-          win,
-          parse: (typed) => {
-            const r = typedValue ? typedValue(typed, { min: 0, max: 127, step: 1 }) : null;
-            const v = Number.isFinite(r?.value) ? r.value : calls.noteToMidi(String(typed).trim());
-            return Number.isFinite(v) ? Math.min(127, Math.max(0, Math.round(v))) : null;
-          },
-          commit: (v) => {
-            if (w.gone) return;
-            writeOpt('root', v === calls.SEQ_ROOT ? null : v);
-          },
-          onClose: (away) => { if (!away) cm.focus?.(); },
-        });
+      // Pages: the row a page a cycle. Dragged up, the last page is copied onto the row's end once for
+      // each page more; down, the last pages come off (see writePages). Written at the let-go.
+      const pagesSpec = { key: 'pages', min: 1, max: 8, step: 1 };
+      let pagesHeld = null;
+      const pagesEl = headSlider(head, pagesSpec, {
+        jump: false,
+        locked: () => drivenOf('pages'),
+        hold: () => (pagesHeld = { from: pagesNow(), value: null }),
+        set: (v, d) => {
+          d.value = v;
+          pagesEl.show(v);
+        },
+        done: (wasMoved) => {
+          const d = pagesHeld;
+          pagesHeld = null;
+          if (wasMoved && d?.value != null && d.value !== d.from) writePages(w, d.value > d.from ? 'add' : 'remove', Math.abs(d.value - d.from));
+          else w.dirty = true;
+        },
       });
+      pagesEl.box.title = 'the row a page a cycle; more pages copy the last one';
       keyHead.append(mono);
       onDrag(mono, { down: () => { writeOpt('mono', monoOf() ? false : null); return false; } });
       // The tap button, while the deck plays: a press writes a hit on the step it lands on - in
@@ -2820,7 +3064,7 @@ export function createInlineWidgets({
         // The real numbers whether written or not: the root by name and number, the span in steps.
         const reach = reachNow();
         spanSpec.max = Math.max(4 * reach.size, reach.span);
-        tellSpan(reach.span);
+        tellSpan(reach.span, scaleNow());
         // Mid-drag the value under the hand is what shows (see the sliders above).
         const loop = lr.show(s.text);
         // Pulses and rotate reach over the loop's steps; pulses not written shows the hits the loop
@@ -2828,12 +3072,15 @@ export function createInlineWidgets({
         const span = loop.to - loop.from;
         pulsesSpec.max = span;
         rotateSpec.max = Math.max(0, span - 1);
-        const showing = (key) => dragged?.key !== key || dragged.value == null;
+        const showing = (key) => dragged()?.key !== key || dragged().value == null;
         if (showing('pulses')) showPulses(Math.min(span, live.pulses ?? calls.seqLoopHits(s.text)));
         if (showing('rotate')) showRotate(((live.rotate % Math.max(1, span)) + Math.max(1, span)) % Math.max(1, span));
         if (showing('root')) showRoot(reach.root);
         if (showing('span')) showSpan(reach.span);
-        for (const [key, el] of [['pulses', pulsesEl], ['rotate', rotateEl], ['root', rootEl], ['span', spanEl]]) el.box.classList.toggle('disabled', drivenOf(key));
+        const pages = pagesNow();
+        pagesSpec.max = Math.max(8, pages);
+        if (!pagesHeld || pagesHeld.value == null) pagesEl.show(pages);
+        for (const [key, el] of [['pulses', pulsesEl], ['rotate', rotateEl], ['root', rootEl], ['span', spanEl], ['pages', pagesEl]]) el.box.classList.toggle('disabled', drivenOf(key));
         mono.classList.toggle('on', monoOf());
         steps.forEach((st, i) => {
           const on = st.kind === 'on';
@@ -2841,9 +3088,21 @@ export function createInlineWidgets({
           // 0 plays, so it keeps a sliver of bar: an empty step is one that is off.
           noteEls[i].firstChild.style.height = !on ? '0' : st.value === 0 ? '2px' : `${st.value * 100}%`;
           noteEls[i].classList.toggle('on', on);
+          // A stack is drawn to its top height, with a mark at each height under it.
+          const lows = on && st.values?.length > 1 ? st.values.slice(0, -1) : [];
+          if ((noteEls[i].dataset.stack ?? '') !== lows.join(',')) {
+            noteEls[i].dataset.stack = lows.join(',');
+            for (const m of [...noteEls[i].querySelectorAll('.iw-seq-stack')]) m.remove();
+            for (const h of lows) {
+              const m = el('span', 'iw-seq-stack');
+              m.style.bottom = `${h * 100}%`;
+              noteEls[i].append(m);
+            }
+          }
           lr.els[i].title = `step ${i + 1}${inLoop ? ': loops' : ''}`;
+          lr.els[i].classList.toggle('page', pageStart(i, steps.length, pages));
           for (const c of [noteEls[i], lengthEls[i], repeatEls[i]]) c.classList.toggle('out', !inLoop);
-          noteEls[i].title = `step ${i + 1}: ${on ? st.value : 'off'}`;
+          noteEls[i].title = `step ${i + 1}: ${on ? (st.values ?? [st.value]).join(', ') : 'off'}`;
           const len = on ? String(st.length) : '';
           if (lengthEls[i].textContent !== len) lengthEls[i].textContent = len;
           lengthEls[i].classList.toggle('idle', !on);
@@ -4002,6 +4261,19 @@ export function createInlineWidgets({
   const inOpenTrack = (w) => calls.inOpenTrack(perf, deck, labelOf(w));
   perfRepaints.add(() => syncHardware());
 
+  // While learning in performance mode, only the open track's controls are targets: the others lose
+  // learn's outline. Marked again whenever the editor draws, since a redrawn fold is a new element.
+  function markLearnScope() {
+    const narrow = !!learning && perf.on;
+    if (learning) doc?.body.classList.toggle('iw-learn-perf', narrow);
+    for (const w of [...widgets, ...folds]) {
+      if (w.gone || !w.el) continue;
+      w.el.classList.toggle('iw-learn-off', narrow && !inOpenTrack(w));
+    }
+  }
+  perfRepaints.add(markLearnScope);
+  cm.on('update', () => { if (learning || perf.on) markLearnScope(); });
+
   // The ring of each knob mapped for performance shows where its control is: told to the host, which
   // sends it to the knob controller. A knob whose performance control is not live shows the control the
   // rest of the code binds it to, if there is one; otherwise it is left as it is. Followed while one is
@@ -4042,8 +4314,15 @@ export function createInlineWidgets({
   function bindingColors() {
     refocusAfterEval();
     const colors = {};
+    const names = {}; // what the controller map calls each bound control: the param it is written into, else its kind
     const tracks = [];
     const seen = new Set();
+    const nameAt = (w, start) => {
+      const before = start ? cm.getRange({ line: start.line, ch: Math.max(0, start.ch - 60) }, start) : '';
+      // .cutoff(knob()) is cutoff; .param("Cutoff", knob()) is Cutoff.
+      const m = /\.param\(\s*(["'`])([^"'`]+)\1\s*,\s*$/.exec(before) ?? /\.(\w+)\(\s*$/.exec(before);
+      return m ? m[m.length - 1] : w.kind;
+    };
     const all = [...widgets, ...folds]
       .filter((w) => !w.gone && w.el)
       .map((w) => ({ w, start: startOf(w) }))
@@ -4062,7 +4341,10 @@ export function createInlineWidgets({
       w.el.classList.toggle('iw-bound', ringed);
       if (ringed && color) w.el.style.setProperty('--iw-bound', color);
       else w.el.style.removeProperty('--iw-bound');
-      if (bound && at != null) colors[at] = color ?? null;
+      if (bound && at != null) {
+        colors[at] = color ?? null;
+        names[at] = { name: nameAt(w, start), track: label };
+      }
     }
     // A switcher has no control drawn to ring; its pads still light in its track's color.
     for (const w of switchers) {
@@ -4070,6 +4352,7 @@ export function createInlineWidgets({
       const start = startOf(w);
       const label = start && trackOfAt ? trackOfAt(cm.indexFromPos(start)) : null;
       colors[w.at] = (label && trackColor ? trackColor(label) : null) ?? null;
+      names[w.at] = { name: 'switcher', track: label };
     }
     syncFocusListening();
     const t = JSON.stringify(tracks);
@@ -4077,10 +4360,10 @@ export function createInlineWidgets({
       sentTracks = t;
       Promise.resolve(api('POST', '/api/widgets/focus', { deck, tracks })).catch(() => {});
     }
-    const text = JSON.stringify(colors);
+    const text = JSON.stringify({ colors, names });
     if (text === sentColors) return;
     sentColors = text;
-    Promise.resolve(api('POST', '/api/widgets/learn', { deck, colors })).catch(() => {});
+    Promise.resolve(api('POST', '/api/widgets/learn', { deck, colors, names })).catch(() => {});
   }
 
   // --- focus ---------------------------------------------------------------------------------------
@@ -4166,6 +4449,10 @@ export function createInlineWidgets({
         } else if (msg?.type === 'seqEdit' && msg.deck === deck) {
           const w = [...folds, ...widgets].find((x) => !x.gone && keyOf(x) === msg.at);
           w?.seqOp?.(msg.op);
+        } else if (msg?.type === 'pageEdit' && msg.deck === deck) {
+          // A grid controller's add page and remove page (see pattern-core's widget-lights.mjs).
+          const w = [...folds, ...widgets].find((x) => !x.gone && keyOf(x) === msg.at);
+          if (w && (w.kind === 'seq' || w.kind === 'steps')) writePages(w, msg.op === 'remove' ? 'remove' : 'add');
         } else if (msg?.type === 'focused') {
           // Every editor hears it; the one whose code it is keeps the bookmark, whichever hears it first.
           focusKey = { deck: msg.deck, at: msg.at };
@@ -4208,7 +4495,10 @@ export function createInlineWidgets({
     doc?.body.classList.add('iw-learn');
     win?.addEventListener('keydown', escLearn, true);
     Promise.resolve(api('POST', '/api/widgets/learn', { on: true })).catch(() => {});
-    learnSay('learn - click a control in the code, then move a knob, fader, key or pad (esc to finish)');
+    markLearnScope();
+    learnSay(perf.on
+      ? `learn ${perf.label ?? 'the open track'} - click one of its controls or a knob in its device window, then move the hardware (esc to finish)`
+      : 'learn - click a control in the code, then move a knob, fader, key or pad (esc to finish)');
   }
 
   function stopLearn(said = false) {
@@ -4218,7 +4508,8 @@ export function createInlineWidgets({
     was.learner?.stop();
     was.unlisten?.();
     was.w?.el?.classList.remove('iw-learning');
-    doc?.body.classList.remove('iw-learn');
+    doc?.body.classList.remove('iw-learn', 'iw-learn-perf');
+    markLearnScope();
     win?.removeEventListener('keydown', escLearn, true);
     Promise.resolve(api('POST', '/api/widgets/learn', { on: false })).catch(() => {});
     was.say?.(said ? 'learn off' : '', 'done');
@@ -4898,7 +5189,7 @@ export function createInlineWidgets({
     controlCallAt,
     // A capture's take of a seq() head slider, written as that option of the call at `at` (see
     // the seq builder's writeSeqOption): false when there is none, or the code drives it.
-    writeSeqOption: (at, key, text) => !!folds.find((f) => !f.gone && f.kind === 'seq' && keyOf(f) === at)?.writeSeqOption?.(key, text),
+    writeSeqOption: (at, key, text) => !!folds.find((f) => !f.gone && (f.kind === 'seq' || f.kind === 'acid') && keyOf(f) === at)?.writeSeqOption?.(key, text),
     addRecord,
     get widgets() { return widgets; },
     /**

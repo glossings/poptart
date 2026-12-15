@@ -160,6 +160,8 @@ const HOTKEY_ACTIONS = [
     tip: 'opens and closes the level meters, spectrum and stereo field for every playing track' },
   { id: 'sidebar', section: 'views', label: 'sidebar', combos: ['app+p'],
     tip: 'hides and shows the right-hand panel, keeping whichever tab was open' },
+  { id: 'controllerMap', section: 'views', label: 'controller map', combos: ['app+shift+m'],
+    tip: 'opens and closes the map of what each connected controller\'s pads, buttons and knobs do now. A Launchpad\'s map button (CC 96) does the same' },
   { id: 'projector', section: 'views', label: 'projector', combos: ['f1'],
     tip: 'opens and closes the projector window' },
   { id: 'fx', section: 'code', label: 'add an effect', combos: ['app+f'],

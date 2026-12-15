@@ -2983,7 +2983,16 @@ class OscEngine {
       // Every note restarts the attack, not only the first of an overlapping run.
       ir.retrigger ? 1 : 0,
       ir.latch === 'vel' ? 1 : 0,
+      // A rhythm's env() (pattern-core's Sig#env): its hits gate it (gateParamEnv), not the notes.
+      ir.hits ? 1 : 0,
     ]);
+  }
+  // One edge of a rhythm's env(): open at a hit's onset, closed at its end, at `targetTime` -
+  // timestamped as a note is, straight to scsynth when the direct path knows the envelope.
+  gateParamEnv(trackId, slotIndex, paramName, on, targetTime) {
+    paramName = this._controlName(trackId, slotIndex, paramName);
+    if (this._directOn && this._direct.gateEnv(trackId, slotIndex, String(paramName), on, targetTime)) return;
+    this._send('/poptart/gateParamEnv', [trackId, slotIndex, paramName, on ? 1 : 0, this._latency(targetTime)]);
   }
   clearParamEnv(trackId, slotIndex, paramName) {
     paramName = this._controlName(trackId, slotIndex, paramName);
@@ -3364,6 +3373,18 @@ class OscEngine {
     if (on) this._triggerSet.add(key);
     else this._triggerSet.delete(key);
     this._tellNoteRoute(trackId, slot);
+  }
+
+  /**
+   * One hit of a rhythm on a device's Trigger (see pattern-core's _scheduleStrikes): it strikes
+   * the device at `targetTime` as a routed note does, a note and its off a moment later, by the
+   * same way a routed note takes (see _note). A device with no Trigger is told nothing.
+   */
+  strikeDevice(trackId, slot, velocity, targetTime) {
+    const device = this._slotDevices.get(`${trackId}:${slot}`);
+    if (!device || !deviceParam(device, 'trigger')) return;
+    this._note(trackId, slot, DEFAULT_ROUTE_NOTE, velocity, targetTime, true);
+    this._note(trackId, slot, DEFAULT_ROUTE_NOTE, 0, targetTime + MIN_ROUTE_NOTE_SEC, false);
   }
 
   // --- internals ---

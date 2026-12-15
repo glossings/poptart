@@ -44,7 +44,7 @@ function grabFn(name) {
 
 // eslint-disable-next-line no-new-func
 const make = new Function('songDecks', 'transport', 'songSync', 'mixState', 'othersPlaying',
-  'songApplyRate', 'deckRunning', 'master0', 'octave0', `
+  'songApplyRate', 'deckRunning', 'master0', 'octave0', 'songClockToGrid', `
     let songMasterDeck = master0;
     let songMasterOctave = octave0;
     ${NAMES.map(grabFn).join('\n')}
@@ -62,6 +62,7 @@ const make = new Function('songDecks', 'transport', 'songSync', 'mixState', 'oth
 function desk({ clock = 128, a = null, b = null, master = null, octave = 1, running = [], dj = false } = {}) {
   const songDecks = { a, b };
   const applied = [];
+  const clocked = [];
   const api = make(
     songDecks,
     { cps: clock / 240 },
@@ -72,9 +73,11 @@ function desk({ clock = 128, a = null, b = null, master = null, octave = 1, runn
     (d) => running.includes(d),
     master,
     octave,
+    (d) => clocked.push(d), // the room's bars moved under the heir (see songClockToGrid)
   );
   api.decks = songDecks;
   api.applied = applied;
+  api.clocked = clocked;
   return api;
 }
 
@@ -85,6 +88,8 @@ test('the grid moves to the other deck when the master stops, and the clock stay
   d.decks.a.playing = false; // deck A paused / ejected / loaded over
   assert.equal(d.songHandGridOver('a'), 'b');
   assert.equal(d.master(), 'b');
+  // ...and the room's bars move to where B's actually are (a nudged B is off the old ones).
+  assert.deepEqual(d.clocked, ['b']);
   // The point of the whole exercise: deck A's next setbpm may only RECORD, because the room is
   // now dancing to deck B.
   assert.equal(d.clockHeldByDesk(), true);

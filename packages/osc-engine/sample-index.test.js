@@ -136,6 +136,21 @@ test('neighbors, unique and reshuffle answer from feature space', async () => {
   assert.deepStrictEqual(ix.reshuffle(['/no/such.wav']), ['/no/such.wav'], 'unknown slots keep their file');
 });
 
+test('newKit: one file per type the map knows, kick first, the rest skipped and named', async () => {
+  const ix = fresh();
+  ix.setSources([KICKS, HATS]);
+  await ix.refresh();
+  const a = ix.newKit({ rng: sm.mulberry32(1) });
+  assert.deepStrictEqual(a.types, ['kick', 'hat'], 'kit:0 is the kick');
+  assert.ok(a.kit[0].startsWith(KICKS) && a.kit[1].startsWith(HATS), `${a.kit}`);
+  assert.deepStrictEqual(ix.pointOf(a.kit[0]).label, 'kick');
+  assert.deepStrictEqual(a.missing, sm.KIT_TYPES.filter((t) => t !== 'kick' && t !== 'hat'));
+  const rolls = new Set([2, 3, 4, 5, 6].map((seed) => ix.newKit({ rng: sm.mulberry32(seed) }).kit.join()));
+  assert.ok(rolls.size > 1, 'pressing again rolls another kit');
+  assert.ok(ix.reshuffle(a.kit, { rng: () => 0.5 }).every((p, i) => p !== a.kit[i]), 'reshuffle works on the result');
+  assert.deepStrictEqual(new SampleIndex({ cacheFile: path.join(TMP, 'none.json') }).newKit(), { kit: [], types: [], missing: sm.KIT_TYPES }, 'no map yet: every type skipped');
+});
+
 test('unique: prefers a typical sound over the library\'s one oddity', async () => {
   const WEIRD = path.join(TMP, 'weird');
   const chirp = new Float32Array(SR);

@@ -22,8 +22,9 @@ export { ACID_KNOBS, ACID_DEFAULT_STEPS, acidLoop, setAcidLoop, acidKnob, throwA
 // seq()'s row, its euclid, its density and its tap button, which the editor runs with the same code.
 // Its head reads the scale in force, and names notes, with notes.mjs's own reading of them.
 export { parseScaleName, noteToMidi, midiNoteName } from './notes.mjs';
-export { SEQ_DEFAULT_STEPS, SEQ_ROOT, seqReach, seqTimeline, seqPlayStep, parseSeqRow, seqToken, seqRestRow, seqNotes, setSeqStep, seqHeightFor, seqLoopSteps, seqDrawn, seqBakePulses, randomSeqHeights, seqLoopHits, seqDensityRow, seqStepAt, seqTapPress, seqTapRelease, seqHeightOfNote, seqNoteOfHeight } from './seq.mjs';
+export { SEQ_DEFAULT_STEPS, SEQ_ROOT, ACID_ROOT_OCTAVE, pagesOf, rowPages, acidScale, seqReach, seqTimeline, seqPlayStep, parseSeqRow, seqToken, seqRestRow, seqNotes, setSeqStep, seqHeightFor, seqLoopSteps, seqDrawn, seqBakePulses, randomSeqHeights, seqLoopHits, seqDensityRow, seqStepAt, seqTapPress, seqTapRelease, seqHeightOfNote, seqNoteOfHeight, seqPlaceNote } from './seq.mjs';
 import { KIT_SOUNDS } from './kit.mjs';
+import { SEQ_DEFAULT_STEPS as SEQ_STEPS, rowPages } from './seq.mjs';
 
 export const INPUT_WIDGETS = Object.freeze(['slider', 'knob', 'toggle', 'button', 'xy', 'pads', 'steps', 'sliders', 'matrix', 'kit', 'shiftreg', 'acid', 'seq', 'switcher']);
 
@@ -238,7 +239,8 @@ export function findWidgetCalls(code, masking = null) {
     const method = j > 0 && masked[j - 1] === '.';
     if (!method && /\bfunction\s*\*?\s*$/.test(masked.slice(Math.max(0, j - 12), j))) continue;
     const input = INPUT_SET.has(name);
-    if (input && method) continue;
+    // `.seq("…")` on a track is its seq() (see Sig#seq); every other input dotted is somebody else's.
+    if (input && method && name !== 'seq') continue;
     if (!input && !DISPLAY_SET.has(name)) continue;
     const open = at + m[0].length - 1;
     let k = open + 1;
@@ -294,6 +296,13 @@ export function widgetCallEdits(code, base = 0, masking = null) {
     const text = c.input
       ? `_input([${at}, ${lit}${rows}], '${c.kind}', `
       : `_display(${at}, '${c.kind}', `;
+    // A dotted seq() is the track's method given the control: `.seq(_input(…))`.
+    if (c.input && c.method) {
+      const close = callArgs(code, c.open, masking?.masked)?.close;
+      if (close == null) continue;
+      edits.push([c.at, c.open + 1, `seq(${text}`], [close, close, ')']);
+      continue;
+    }
     edits.push([c.at, c.open + 1, text]);
   }
   return edits;
@@ -1068,6 +1077,74 @@ export function optionWrite(kind, parsed, key, value) {
   if (!only) return optionDrop(kind, parsed, key);
   const prev = parsed.args[o - 1];
   return { from: prev ? prev.to : opts.from, to: opts.to, text: '' };
+}
+
+/**
+ * A page added to a seq() or steps() call, or its last one taken off (`op` 'add' or 'remove'), as
+ * the edits that write it: `{ edits: [{ from, to, text }], pages }` over the same code `parsed`
+ * (callArgs's answer) was measured on, not overlapping, and the pages the call says after them - or
+ * null when there is nothing to do. A page is a copy of the last one (see seq.mjs's rowPages),
+ * appended to the row - its loop marks left out - and `{ pages }` goes up by one; taking one off
+ * drops the last page and `{ pages }` goes down, never below 1. `{ pages }` is written into the
+ * call's options, an options object made for it, and taken out again at 1. A row written as a
+ * count stays a count; a call with no row is its default count.
+ */
+export function pageEdits(kind, code, parsed, op) {
+  if (!parsed || (op !== 'add' && op !== 'remove')) return null;
+  const src = String(code);
+  const o = optionsIndex(kind, parsed.args);
+  const optsText = o >= 0 ? parsed.args[o].text : null;
+  // pages written as anything but a number is the code's own: not rewritten here
+  if (optsText && /(?:^|[{,\s])pages\s*:/.test(optionsMask(optsText)) && optionNumber(optsText, 'pages') === null) return null;
+  const said = optsText ? optionNumber(optsText, 'pages') : null;
+  const pages = Number.isInteger(said) && said >= 1 ? said : 1;
+  if (op === 'remove' && pages <= 1) return null;
+  const next = op === 'add' ? pages + 1 : pages - 1;
+  const row = positionalArgs(kind, parsed.args)[0] ?? null;
+  const form = row ? rowSource(row.text) : { form: 'none' };
+  const edits = [];
+  // A count's new count: the last page's steps more, or fewer.
+  const counted = (n) => {
+    const { per } = rowPages(n, pages);
+    const last = Math.max(0, n - (pages - 1) * per);
+    return op === 'add' ? n + last : n - last;
+  };
+  if (form.form === 'text') {
+    const content = form.text;
+    const at = row.from + form.from;
+    const cells = parseCells(content);
+    const n = cells.length;
+    if (!n) return null;
+    const { per } = rowPages(n, pages);
+    const first = Math.min(n, (pages - 1) * per); // the last page's first step
+    const compact = !/\s/.test(content.trim());
+    if (op === 'add' && first < n) {
+      const page = content.slice(cells[first].from, cells[n - 1].to);
+      const copy = compact ? page.replace(/\|/g, '') : page.replace(/(^|\s+)\|(?=\s|$)/g, '').trimStart();
+      const gap = first > 0 ? content.slice(cells[first - 1].to, cells[first].from) : '';
+      const sep = compact ? '' : /^\s+$/.test(gap) ? gap : ' ';
+      edits.push({ from: at + cells[n - 1].to, to: at + cells[n - 1].to, text: sep + copy });
+    } else if (op === 'remove' && first > 0 && first < n) {
+      edits.push({ from: at + cells[first - 1].to, to: at + cells[n - 1].to, text: '' });
+    }
+  } else if (form.form === 'count') {
+    edits.push({ from: row.from, to: row.to, text: String(Math.max(1, counted(form.count))) });
+  } else if (form.form === 'none') {
+    const n = counted(kind === 'seq' ? SEQ_STEPS : DEFAULT_CELL_COUNT);
+    // `seq()`: the count and the options written together
+    if (o < 0) return { edits: [{ from: parsed.close, to: parsed.close, text: `${n}, { pages: ${next} }` }], pages: next };
+    edits.push({ from: parsed.args[o].from, to: parsed.args[o].from, text: `${n}, ` });
+  } else return null;
+  const opt = optionWrite(kind, parsed, 'pages', next > 1 ? next : null);
+  if (opt) edits.push(opt);
+  return { edits: edits.sort((a, b) => b.from - a.from), pages: next };
+}
+
+/** `edits` (pageEdits', back to front and not overlapping) applied to `code`. */
+export function applyCallEdits(code, edits) {
+  let out = String(code);
+  for (const e of [...edits].sort((a, b) => b.from - a.from)) out = out.slice(0, e.from) + e.text + out.slice(e.to);
+  return out;
 }
 
 /**

@@ -40,8 +40,19 @@ export function midiInUse() {
   return requestedDevices.size > 0;
 }
 
+// Performance mode's claim on a CC (see widget-midi.mjs): `fn(device, channel, cc)` true for one that
+// only the open track's performance bindings may take, which the code's cc() and midicc() do not read.
+let ccClaim = null;
+export function setPerformanceClaim(fn) {
+  ccClaim = fn;
+}
+
 /** Host-side feed: one incoming CC event. channel is 1-16, value already normalized to 0..1. */
 export function feedMidiCC(device, channel, cc, value01) {
+  if (ccClaim?.(device, channel, cc)) {
+    notifySourceFed({ kind: 'cc', device, channel, cc, value: value01, performance: true });
+    return;
+  }
   let state = deviceStates.get(device);
   if (!state) {
     state = new Map();

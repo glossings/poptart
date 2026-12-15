@@ -7,9 +7,9 @@
 // HARDWARE_RELEASE_MS of quiet.
 //
 // Learn: click a control, move the hardware, and the binding is written into the call. The control
-// learned is the LAST one that moved once the hand has been still for MIDI_LEARN_SETTLE_MS - the
-// rule a bare cc()'s learn keeps too (midi-learn.mjs), so a modifier held on the way to the knob is
-// passed over for the knob itself - and the fine half of a high-resolution pair (cc n + 32, sent
+// learned is the LAST one that moved MIDI_LEARN_FIRST_MS after the first - taken while the hand is
+// still turning it, so a modifier held on the way to the knob is passed over for the knob itself (an
+// xy waits until the hand is still for MIDI_LEARN_SETTLE_MS, as a bare cc()'s learn does) - and the fine half of a high-resolution pair (cc n + 32, sent
 // just behind cc n) is never the control.
 //
 // Nothing here listens to anything: the host forwards the messages (widget-midi.mjs) and the editor
@@ -17,6 +17,8 @@
 
 /** How long the hand has to be still before the last control it moved is learned (the desk's too). */
 export const MIDI_LEARN_SETTLE_MS = 450;
+/** How long after a control first moves learn takes it: long enough for a 14-bit pair's second half. */
+export const MIDI_LEARN_FIRST_MS = 150;
 
 /** A fine half arrives this soon after its coarse half (the desk's window for the same pair). */
 export const FINE_HALF_MS = 60;
@@ -302,6 +304,10 @@ export function driveHardware(hand, { setTimer = setTimeout, clearTimer = clearT
     if (msg?.type !== 'cc' && msg?.type !== 'note') return;
     for (const { key, kind, bind } of hand.controls()) {
       if (!hardwareMatches(bind, msg)) continue;
+      // A knob performance mode claims moves the open track's performance bindings only (see widget-midi.mjs).
+      if (msg.performance && !bind.performance) continue;
+      // ...and a knob controller's other channels (a Twister's presses) are not its knobs' (see widget-midi.mjs).
+      if (msg.offKnobChannel && bind.performance && bind.channel == null) continue;
       const s = stateOf(key);
       // A cell: its pad pressed is a click on it. A bar: its knob moves it as a knob moves a knob.
       if (bind.grid) {
@@ -444,8 +450,11 @@ export function learnHardware(kind, { step = () => {}, done, setTimer = setTimeo
     if (!burst.some((m) => m.msg.type === msg.type && m.msg.num === msg.num && m.msg.channel === msg.channel)) burst.push({ msg, at: t });
     candidate = msg;
     device = msg.device ?? device;
+    // A knob turned on and on is learned a moment after it started moving, not once it stops; an
+    // xy waits for the gesture to end, its two axes arriving together.
+    if (timer != null && kind !== 'xy') return;
     if (timer != null) clearTimer(timer);
-    timer = setTimer(settled, MIDI_LEARN_SETTLE_MS);
+    timer = setTimer(settled, kind === 'xy' ? MIDI_LEARN_SETTLE_MS : MIDI_LEARN_FIRST_MS);
   }
 
   function stop() {

@@ -31,7 +31,7 @@ import { ViewTaps } from './view-taps.mjs';
 // How long a sample name may stay unknown before it is said to be (see _unknownSource).
 const UNKNOWN_SOURCE_GRACE_MS = 2000;
 import { MIX_BAND_FREQS, MixAnalysis, SpectrumTap } from './analysis.mjs';
-import { MidiRoutes } from './midi-routes.mjs';
+import { DEFAULT_ROUTE_NOTE, MIN_ROUTE_NOTE_SEC, MidiRoutes } from './midi-routes.mjs';
 import { detectOnsets, monoOf, planSample, sliceEntryFor } from './sample-plan.mjs';
 import { isSliceGrid, assumedFitNote } from '../../../osc-engine/slice-grid-core.mjs';
 import { EnvConnection, FeedConnection, LatchConnection, LfoConnection } from './modulators.mjs';
@@ -896,6 +896,7 @@ export class WebAudioEngine {
     this.held.set(trackId, held + 1);
     for (const env of this.envelopes.get(trackId)?.values() ?? []) {
       if (env instanceof LatchConnection) env.latch(velocity, atTime);
+      else if (env.ir?.hits) continue; // a rhythm's env() hears its hits, not the notes (see gateParamEnv)
       else if (held === 0 || env.ir?.retrigger) env.gateOn(atTime);
     }
     for (const conn of this.modulators.get(trackId)?.values() ?? []) {
@@ -907,7 +908,20 @@ export class WebAudioEngine {
   _gateOff(trackId, atTime) {
     const held = Math.max(0, (this.held.get(trackId) ?? 0) - 1);
     this.held.set(trackId, held);
-    if (held === 0) for (const env of this.envelopes.get(trackId)?.values() ?? []) if (env instanceof EnvConnection) env.gateOff(atTime);
+    if (held === 0) for (const env of this.envelopes.get(trackId)?.values() ?? []) if (env instanceof EnvConnection && !env.ir?.hits) env.gateOff(atTime);
+  }
+
+  /**
+   * One edge of a rhythm's env() (pattern-core's Sig#env): its hits open and close it, sent like
+   * notes with the lookahead (see the scheduler's _scheduleEnvHits), and the notes leave it alone.
+   * An opening restarts the attack, from the floor if it retriggers; the scheduler sends one
+   * inside an open gate only when it does.
+   */
+  gateParamEnv(trackId, slot, name, on, atTime) {
+    const env = this.envelopes.get(trackId)?.get(keyOf(slot, name));
+    if (!(env instanceof EnvConnection) || !env.ir?.hits) return;
+    if (on) env.gateOn(atTime);
+    else env.gateOff(atTime);
   }
 
   /**
@@ -1187,7 +1201,8 @@ export class WebAudioEngine {
     try { track.source?.node?.port?.postMessage({ kind: 'allNotesOff', time: now }); } catch { /* no port */ }
     release(now);
     if (againSec > 0) release(now + againSec);
-    for (const env of this.envelopes.get(trackId)?.values() ?? []) if (env instanceof EnvConnection) env.gateOff(now);
+    // A rhythm's env() closes on its hits' own ends, which are already sent (see gateParamEnv).
+    for (const env of this.envelopes.get(trackId)?.values() ?? []) if (env instanceof EnvConnection && !env.ir?.hits) env.gateOff(now);
     this.held.set(trackId, 0);
     for (const voice of [...(this.voices.get(trackId) ?? [])]) voice.release(now);
     this.midiRoutes.releaseFrom(trackId, now);
@@ -1618,7 +1633,9 @@ export class WebAudioEngine {
     if (!held) return;
     const existing = held.get(key);
     // An env() and a `vel` are both programmed by setParamEnv, and are not one another.
-    if (existing && (existing.method !== method || Boolean(existing.ir?.latch) !== Boolean(ir?.latch))) this._clearModulator(trackId, slot, name);
+    // Nor are an env() the notes gate and one a rhythm's hits do (pattern-core's Sig#env).
+    if (existing && (existing.method !== method || Boolean(existing.ir?.latch) !== Boolean(ir?.latch)
+      || Boolean(existing.ir?.hits) !== Boolean(ir?.hits))) this._clearModulator(trackId, slot, name);
     else if (existing) {
       // A re-send goes to the connection, which decides what changed: the scheduler re-sends every
       // modulator after each evaluation, and one whose range or rate is a signal every tick, and
@@ -1639,8 +1656,8 @@ export class WebAudioEngine {
     held.set(key, connection);
     if (connection instanceof EnvConnection) {
       this.envelopes.get(trackId)?.set(key, connection);
-      // Born open when notes are already held, as the desktop's env synth is.
-      if ((this.held.get(trackId) ?? 0) > 0) connection.gateOn(this.getTime());
+      // Born open when notes are already held, as the desktop's env synth is. A rhythm's waits for a hit.
+      if ((this.held.get(trackId) ?? 0) > 0 && !ir?.hits) connection.gateOn(this.getTime());
     }
     if (connection instanceof LatchConnection) this.envelopes.get(trackId)?.set(key, connection);
   }
@@ -2622,6 +2639,18 @@ export class WebAudioEngine {
     if (!filled || !findParam(filled.descriptor, 'trigger')) return;
     filled.triggerSet = !!on;
     this._tellNoteRoute(filled);
+  }
+
+  /**
+   * One hit of a rhythm on a device's Trigger (see the scheduler's _scheduleStrikes): it strikes
+   * the device at `atTime` as a routed note does, a note and its off a moment later. A device
+   * with no Trigger is told nothing.
+   */
+  strikeDevice(trackId, slot, velocity, atTime) {
+    const filled = this.tracks.get(trackId)?.slots.get(slot);
+    if (!filled || !findParam(filled.descriptor, 'trigger')) return;
+    this._deliverRouted(true, trackId, slot, DEFAULT_ROUTE_NOTE, velocity, atTime);
+    this._deliverRouted(false, trackId, slot, DEFAULT_ROUTE_NOTE, 0, atTime + MIN_ROUTE_NOTE_SEC);
   }
 
   /** Whether a device is struck rather than left to run: notes routed in, or Trigger set. */

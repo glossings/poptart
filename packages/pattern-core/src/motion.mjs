@@ -643,7 +643,8 @@ const sourceHistory = new Map(); // `${kind}:${identity}` -> { src, samples: [[s
 
 // Every move of a source as a step in `fed`, one entry per value it carries.
 function sourceFed(fed) {
-  if (!clock) return;
+  // A knob performance mode claims is no source the code reads (see midi.mjs).
+  if (!clock || fed.performance) return;
   const sec = clock.now();
   if (!Number.isFinite(sec)) return;
   const entries = fed.kind === 'cc' ? [[`cc:${fed.device}|${fed.channel}|${fed.cc}`, fed.value]]
@@ -655,7 +656,7 @@ onSourceFed(sourceFed);
 
 // One value of one source, at `sec`.
 function sourceFedOne(key, fed, value, sec) {
-  if (!Number.isFinite(value)) return;
+  if (!Number.isFinite(value) || !Number.isFinite(sec)) return; // no clock (an engine restarting): nowhere to file it
   let h = sourceHistory.get(key);
   if (!h) sourceHistory.set(key, (h = { src: fed, samples: [], runs: [], lastSec: null, lastVal: null }));
   if (h.lastSec !== null && sec < h.lastSec) return; // the clock went back: nowhere to file it
@@ -757,6 +758,30 @@ export function seqMove({ deck = 'a', at, option, min, max, value } = {}) {
     min: Number(min), max: Number(max), curve: 'lin', curveExp: null, step: 1, widget: 'knob', value: Number(value),
     seq: { at: Number(at), option: String(option) },
   };
+}
+
+/**
+ * Settings of an env() moved in its editor - `sustain`, `attack`, ... - kept for the capture as a
+ * device control moved by hand is: `{ deck, at, moves: [{ key, min, max, curve, curveExp, value }] }`,
+ * `at` the env call's place in the code. Several moved by one gesture (the decay point is a time and
+ * a level) are taken together. Each take comes back from captureMotion as a param take carrying
+ * `env: { at, key }`, for the editor to write as that setting, a knob() with its .record().
+ */
+export function feedEnvMoves({ deck = 'a', at, moves = [] } = {}) {
+  const d = deck === 'b' ? 'b' : 'a';
+  const trackId = `env@${d}:${at}`;
+  const mark = moveCount;
+  const ids = [];
+  for (const m of moves) {
+    const id = `env:${m.key}`;
+    ids.push(id);
+    feedParamMove({
+      deck: d, trackId, slot: 0, id, name: String(m.key),
+      min: Number(m.min), max: Number(m.max), curve: m.curve ?? 'lin', curveExp: m.curveExp ?? null, step: null,
+      widget: 'knob', value: Number(m.value), env: { at: Number(at), key: String(m.key) },
+    });
+  }
+  if (ids.length > 1) paramMovesTogether(mark, trackId, 0, ids);
 }
 
 // Whether a source call written in the code (see widgets.mjs's _at) reads the source `h` kept.

@@ -1082,6 +1082,38 @@ export function mapReshuffle(kit, neighborsOf, { rng = Math.random } = {}) {
   });
 }
 
+/** The types "new kit" fills, in slot order: kit:0 is the kick. */
+export const KIT_TYPES = ['kick', 'snare', 'clap', 'hat', 'openhat', 'tom', 'perc', 'rim', 'ride', 'crash'];
+
+/** The folder a point's file is in, whichever separator its path uses. */
+const folderOf = (p) => String(p).replace(/[\\/][^\\/]*$/, '');
+
+/**
+ * A fresh kit - the "new kit" action: one point per type of `types`, in that order, picked at
+ * random among the points the map labels that type. A pick prefers a folder no earlier pick came
+ * from, so the kit is drawn from several places rather than one folder's set. A type with no
+ * points is left out and named in `missing`. `rng` is injectable so a test can pin it.
+ * @returns {{ picks: number[], types: string[], missing: string[] }} point indices and their types
+ */
+export function mapNewKit(m, { types = KIT_TYPES, rng = Math.random } = {}) {
+  const picks = [];
+  const found = [];
+  const missing = [];
+  const folders = new Set();
+  for (const type of types) {
+    const members = [];
+    if (m) for (let i = 0; i < m.paths.length; i++) if (m.labels[i] === type && !picks.includes(i)) members.push(i);
+    if (!members.length) { missing.push(type); continue; }
+    const elsewhere = members.filter((i) => !folders.has(folderOf(m.paths[i])));
+    const pool = elsewhere.length ? elsewhere : members;
+    const pick = pool[Math.floor(rng() * pool.length)];
+    picks.push(pick);
+    found.push(type);
+    folders.add(folderOf(m.paths[pick]));
+  }
+  return { picks, types: found, missing };
+}
+
 // A built map as JSON for a cache, and back. Float arrays go as base64 of their bytes.
 
 export function f32ToBase64(f32) {

@@ -159,7 +159,7 @@ test('end to end: pad presses, through the live log, become a roll on that track
   const bottom = 7;
   let clock = 8; // cycles
   const log = createLiveNotes({ nowCycle: () => clock, recordStartCycle: () => 0 });
-  // F minor from octave 3: root F = 65, then G Ab Bb. Four notes, a quarter of a cycle apart.
+  // F minor from octave 2: root F = 53, then G Ab Bb. Four notes, a quarter of a cycle apart.
   const played = [[bottom, 0], [bottom, 2], [bottom, 3], [bottom, 0]];
   const heard = [];
   for (const [r, c] of played) {
@@ -171,7 +171,7 @@ test('end to end: pad presses, through the live log, become a roll on that track
     log.edge('drone', note, 0, false);
     clock += 0.05;
   }
-  assert.deepEqual(heard, [65, 68, 70, 65]);
+  assert.deepEqual(heard, [53, 56, 58, 53]);
   const events = log.eventsFor('drone', -Infinity, clock);
   // pad (not played) has nothing
   assert.deepEqual(log.eventsFor('pad', -Infinity, clock), []);
@@ -191,7 +191,7 @@ test('end to end: pad presses, through the live log, become a roll on that track
   const inner = rollCallsIn(written, splitLabeledBlocks(written).find((b) => b.label === 'drone'))[0].inner;
   const notes = parsePianoRoll(/"([^"]*)"/.exec(inner)[1]).map((n) => n.midi).sort((a, b) => a - b);
   assert.equal(notes.length, 4);
-  assert.deepEqual([...new Set(notes)], [65, 68, 70]);
+  assert.deepEqual([...new Set(notes)], [53, 56, 58]);
   // and the track still evaluates as a live route with the roll beside it
   const line = written.split('\n').slice(3, 9).join('\n').replace(/^drone:\s*/, '').replace(/\n\s*\.co\(7\)/, '');
   const sig = evalTrack(line);

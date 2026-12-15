@@ -773,6 +773,18 @@
       </div>
     </div>
 
+    <!-- The controller map: what each connected controller's pads, buttons and knobs do now. Floats
+         over the app where it was left, and is drawn from the host's own answer (pattern-core's
+         controller-map.mjs). -->
+    <div id="controllerMap" class="preset-panel controller-map hidden">
+      <div class="preset-panel-head" id="controllerMapHead">
+        <span>controller map</span>
+        <span class="spacer"></span>
+        <button id="controllerMapClose" class="small">✕</button>
+      </div>
+      <div id="controllerMapBody" class="controller-map-body"></div>
+    </div>
+
     <div id="filePickPanel" class="preset-panel file-pick-panel hidden">
       <div class="preset-panel-head">
         <span id="filePickKind">files</span>
@@ -1239,6 +1251,7 @@
                 <button id="packModeMap" class="small" role="tab" title="the sample map: every sound on it (settings → sample map), placed by what it sounds like">map</button>
               </span>
               <span id="packBrowseHead" class="pack-col-sub"></span><span class="spacer"></span>
+              <button id="packNewKit" class="small hidden" title="replace the pack with one sound of each drum type on the map - kick, snare, clap, hats, toms, perc - picked at random">new kit</button>
               <button id="packUnique" class="small hidden" title="add the sound least like anything in the pack yet - press it eight times for a kit">← unique</button>
               <button id="packAddSel" class="small" title="add the selection to the pack (←)">← add</button>
             </div>

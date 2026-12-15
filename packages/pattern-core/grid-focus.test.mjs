@@ -176,9 +176,10 @@ test('the arrows scroll a widget longer than the free rows; a press then means t
   feedMidiCC(MINI, 1, 92, 0); // its release is not another
   assert.equal(focusScroll(), 1);
   for (let i = 0; i < 5; i++) feedMidiCC(MINI, 1, 92, 1);
-  assert.equal(focusScroll(), 2, 'ten lines on eight rows scroll by two at most');
+  // the smaller grid's bottom row is its page pads (see pagePads): seven rows for the lines
+  assert.equal(focusScroll(), 3, 'ten lines on seven rows scroll by three at most');
   const got = told(() => { feedMidiNote(MINI, 1, pad(0, 3), 1); feedMidiNote(MINI, 1, pad(0, 3), 0); });
-  assert.deepEqual(got, [{ type: 'focusPress', deck: 'a', at, item: 19 }]);
+  assert.deepEqual(got, [{ type: 'focusPress', deck: 'a', at, item: 27 }]);
   // the larger grid's arrows are its left column's
   setFocus({ deck: 'a', at: at + 1, kind: 'steps' });
   setFocus({ deck: 'a', at, kind: 'steps' });
@@ -224,7 +225,8 @@ test('focus lights: its track color on, dim off, playhead white, the rest of the
   assert.deepEqual(lit(0, 3), { vel: PLAYHEAD_COLOR, rgb: [127, 127, 127] });
   assert.deepEqual(lit(1, 1), { vel: ON_COLOR, rgb: red });
   assert.deepEqual(lit(1, 2), { vel: 0, rgb: [0, 0, 0] }, 'past its ten steps');
-  assert.deepEqual(lit(7, 7), { vel: 0, rgb: [0, 0, 0] });
+  assert.deepEqual(lit(7, 5), { vel: 0, rgb: [0, 0, 0] });
+  assert.deepEqual(lit(7, 7), { vel: 2, rgb: [51, 51, 51] }, 'add page, on the smaller grid\'s bottom row');
   assert.equal(desiredLights({ focusDevices: [] }).size, 0, 'not in programmer mode: no focus lights');
   reset();
 });
@@ -250,7 +252,10 @@ test('the track column dim in each track\'s color, the focused one full; arrows 
   const b = profileOf(MINI).buttons;
   const want = desiredLights({ focusDevices: [MINI] });
   const get = (cc) => want.get(`${MINI}|1|${cc}`);
-  assert.deepEqual(get(b.tracks[0]), { vel: ON_COLOR, rgb: hexToRgb127('#ff0000') });
+  assert.deepEqual(get(b.tracks[0]), { vel: ON_COLOR, rgb: dim(hexToRgb127('#ff0000'), 0.5) }, 'half: performance mode is off');
+  setPerformance(true);
+  assert.deepEqual(desiredLights({ focusDevices: [MINI] }).get(`${MINI}|1|${b.tracks[0]}`), { vel: ON_COLOR, rgb: hexToRgb127('#ff0000') }, 'full in performance mode');
+  setPerformance(false);
   assert.deepEqual(get(b.tracks[1]), { vel: 0, rgb: dim(hexToRgb127('#0000ff'), 0.25) });
   assert.deepEqual(get(b.tracks[2]), { vel: 0, rgb: [0, 0, 0] });
   assert.equal(get(b.up).vel, 0, 'at the top');
@@ -312,7 +317,7 @@ test('the smaller grid: its mode switch, its LED message and its buttons', () =>
   assert.equal(profileOf(PRO).rgbMessages([[11, 0, 0, 0]])[0][5], 0x0e);
   assert.equal(p.grid.note(0, 0), 81);
   assert.equal(p.grid.note(7, 7), 18);
-  assert.deepEqual(p.buttons, { tracks: [89, 79, 69, 59, 49, 39, 29, 19], up: 91, down: 92, back: 93, on: 94, capture: 98, performance: 97 });
+  assert.deepEqual(p.buttons, { tracks: [89, 79, 69, 59, 49, 39, 29, 19], up: 91, down: 92, back: 93, on: 94, shift: 95, capture: 98, learn: 97, map: 96 });
 });
 
 // ---------------------------------------------------------------------------------------- acid()
@@ -771,13 +776,13 @@ test('seq({ pulses: "<3 5>" }): the pads follow the pattern per cycle', () => {
   reset();
 });
 
-// ------------------------------------------------------------------ Capture, performance mode, scroll
+// ------------------------------------------------------------------ Capture, performance mode
 
 import { rowStep } from './src/row-probe.mjs';
 
 const {
   setPerformance, performanceOn, performancePads, performanceQuant, setPerformanceQuant, tapCell,
-  textColumns, scrollFrame, scrollSpan, SCROLL_COLUMNS_PER_SEC, createWidgetLights,
+  createWidgetLights,
 } = core;
 const PRO_PROFILE = profileOf(PRO);
 
@@ -808,25 +813,31 @@ function perfRig(code, kind, extra = {}) {
   return { at, key: `a:${at}` };
 }
 
-test('the Capture and performance buttons: CCs on both grids, and what a press tells the editors', () => {
+test('the Capture button, and the focused track pressed again for performance mode: what a press tells the editors', () => {
   assert.equal(MINI_PROFILE.buttons.capture, 98);
-  assert.equal(MINI_PROFILE.buttons.performance, 97);
   assert.equal(PRO_PROFILE.buttons.capture, 98);
-  assert.equal(PRO_PROFILE.buttons.performance, 97);
+  assert.equal(MINI_PROFILE.buttons.performance, undefined, 'no button of its own');
+  assert.equal(PRO_PROFILE.buttons.performance, undefined);
   for (const device of [MINI, PRO]) {
     reset();
     setPerformance(false);
     assert.deepEqual(toldAll(() => { feedMidiCC(device, 1, 98, 1); feedMidiCC(device, 1, 98, 0); }), [{ type: 'capture' }], 'a press, not the let-go');
-    assert.deepEqual(toldAll(() => feedMidiCC(device, 1, 97, 1)), [{ type: 'performance', on: true }]);
+    const at = evalLines('steps("x . x .")').inputs[0].at;
+    setFocusTracks('a', [{ label: 'lead', color: '#ff0000', at, kind: 'steps' }, { label: 'bass', color: '#00ff00', at: at + 50, kind: 'steps' }]);
+    assert.deepEqual(toldAll(() => feedMidiCC(device, 1, 89, 1)).map((m) => m.type), ['focused'], 'the first press picks the track');
+    assert.equal(performanceOn(), false);
+    feedMidiCC(device, 1, 89, 0);
+    assert.deepEqual(toldAll(() => feedMidiCC(device, 1, 89, 1)), [{ type: 'performance', on: true }], 'pressed again: performance mode on');
     assert.equal(performanceOn(), true);
-    feedMidiCC(device, 1, 97, 0);
-    assert.deepEqual(toldAll(() => feedMidiCC(device, 1, 97, 1)), [{ type: 'performance', on: false }]);
+    assert.deepEqual(toldAll(() => feedMidiCC(device, 1, 79, 1)).map((m) => m.type), ['focused'], 'another track: picked, the mode kept');
+    assert.equal(performanceOn(), true);
+    assert.deepEqual(toldAll(() => feedMidiCC(device, 1, 79, 1)), [{ type: 'performance', on: false }]);
     assert.equal(performanceOn(), false);
   }
   reset();
 });
 
-test('the Capture and performance lights: dim white idle, Capture full while down, performance in the track color while on', () => {
+test('the Capture light: dim white idle, full while down', () => {
   const at = evalLines('steps("x . x .")').inputs[0].at;
   setFocus({ deck: 'a', at, kind: 'steps', color: '#ff0000', label: 'lead' });
   setPerformance(false);
@@ -836,23 +847,21 @@ test('the Capture and performance lights: dim white idle, Capture full while dow
   assert.deepEqual(light(MINI, 98).rgb, [127, 127, 127]);
   feedMidiCC(MINI, 1, 98, 0);
   assert.deepEqual(light(MINI, 98).rgb, dim([127, 127, 127], 0.25));
-  assert.deepEqual(light(MINI, 97).rgb, dim([127, 127, 127], 0.25));
-  feedMidiCC(MINI, 1, 97, 1);
-  feedMidiCC(MINI, 1, 97, 0);
-  assert.deepEqual(light(MINI, 97).rgb, hexToRgb127('#ff0000'));
-  assert.ok(light(PRO, 97).vel > 0);
   setPerformance(false);
   reset();
 });
 
-test('performance mode: randomize, a re-roll for a kit only, four quantizations, and the tap pads', () => {
+test('performance mode: randomize, a re-roll for a kit only, four quantizations, and the tap pads (drums for a kit or a matrix)', () => {
   const rows = (kind, n) => performancePads(kind, [0, 1, 2], { rows: n }).cells.map((c) => `${c.padRow}:${c.col}:${c.role}${c.role === 'quant' || c.role === 'tap' ? c.index : ''}`);
   assert.deepEqual(rows('steps', 1), ['0:0:randomize', '0:4:quant0', '0:5:quant1', '0:6:quant2', '0:7:quant3', '1:0:tap0']);
   assert.deepEqual(rows('acid', 1), rows('steps', 1));
   assert.deepEqual(rows('seq', 1), rows('steps', 1));
-  assert.deepEqual(rows('matrix', 3), ['0:0:randomize', '0:4:quant0', '0:5:quant1', '0:6:quant2', '0:7:quant3', '1:0:tap0', '1:1:tap1', '1:2:tap2']);
-  assert.deepEqual(rows('kit', 3), ['0:0:randomize', '0:1:reroll', '0:4:quant0', '0:5:quant1', '0:6:quant2', '0:7:quant3', '1:0:tap0', '1:1:tap1', '1:2:tap2']);
-  assert.equal(performancePads('kit', [0, 1], { rows: 12 }).cells.filter((c) => c.role === 'tap').length, 8, 'a row of pads');
+  const top = (kind, n) => rows(kind, n).filter((x) => x.startsWith('0:'));
+  assert.deepEqual(top('matrix', 3), ['0:0:randomize', '0:2:record', '0:4:quant0', '0:5:quant1', '0:6:quant2', '0:7:quant3']);
+  assert.deepEqual(top('kit', 3), ['0:0:randomize', '0:1:reroll', '0:2:record', '0:4:quant0', '0:5:quant1', '0:6:quant2', '0:7:quant3']);
+  assert.equal(rows('kit', 3).filter((x) => x.includes('tap')).length, 0, 'a kit\'s drums are played, not tapped');
+  assert.equal(performancePads('kit', [0, 1], { rows: 3 }).cells.filter((c) => c.role === 'drum').length, 3, 'the row under the first is drums: one row for three, a pad each');
+  assert.equal(performancePads('kit', [0, 1], { rows: 3, buttons: { record: 10 } }).cells.filter((c) => c.role === 'record').length, 0, 'a record button of its own: no record pad');
   assert.equal(performancePads('steps', [3], {}).cells.filter((c) => c.role === 'tap').length, 0, 'one free row: no room for taps');
   // the focused widget's pads switch to it, and back
   const { at } = perfRig('steps("x . x . x . x .")', 'steps');
@@ -867,7 +876,7 @@ test('performance mode: randomize, a re-roll for a kit only, four quantizations,
   reset();
 });
 
-test('performance lights: randomize and taps in the track color, drums in shades of it, the quantization in force lit', () => {
+test('performance lights: randomize in the track color, drums in shades of it, the quantization in force lit', () => {
   perfRig('matrix({ k: "x . . .", s: ". . x .", h: "x x x x" })', 'matrix');
   setPerformance(true);
   setPerformanceQuant(16);
@@ -878,9 +887,8 @@ test('performance lights: randomize and taps in the track color, drums in shades
   assert.deepEqual(get(0, 6), red, 'the quantization in force: 1/16');
   assert.deepEqual(get(0, 5), dim(red, 0.25));
   const tints = shades(red, 3);
-  assert.deepEqual([get(1, 0), get(1, 1), get(1, 2)], tints, 'a pad a drum');
-  assert.deepEqual(get(1, 3), [0, 0, 0], 'no fourth drum');
-  assert.deepEqual(get(5, 5), [0, 0, 0], 'the rest dark');
+  assert.deepEqual([get(7, 0), get(7, 4), get(1, 0)], tints, 'a block a drum, the first at the bottom left');
+  assert.deepEqual(get(1, 5), [0, 0, 0], 'no fourth drum: its block dark');
   setPerformance(false);
   reset();
 });
@@ -952,17 +960,21 @@ test('performance: a tap writes a hit at the cell heard, quantized - the row\'s 
   reset();
 });
 
-test('performance: a matrix has a tap pad a drum, each writing to its own row at the place heard', () => {
+test('performance: a matrix\'s drums, recording, each write to their own row at the place heard', () => {
   const { key } = perfRig('matrix({ k: "x . . .", s: ". . . .", h: ". . . ." })', 'matrix');
   setPerformance(true);
   const r = rig();
   rowStep(key, 2, 0, 1); // reading order: the first row's third cell
   r.at(0.1);
-  const tap = (row) => toldAll(() => { feedMidiNote(MINI, 1, pad(1, row), 1); feedMidiNote(MINI, 1, pad(1, row), 0); }).filter((m) => m.type === 'focusPress').map((m) => m.item);
+  core.setPerformanceRecording(true);
+  // the drums' blocks: the first two along the bottom, the third over the first
+  const DRUM_PAD = [[7, 0], [7, 4], [1, 0]];
+  const tap = (row) => toldAll(() => { feedMidiNote(MINI, 1, pad(...DRUM_PAD[row]), 1); feedMidiNote(MINI, 1, pad(...DRUM_PAD[row]), 0); }).filter((m) => m.type === 'focusPress').map((m) => m.item);
   assert.deepEqual([tap(0), tap(1), tap(2)], [[2], [6], [10]], 'the third cell of each row');
   rowStep(key, 5, 2, 3); // the second row's own second cell is heard
   r.at(2.6);
   assert.deepEqual(tap(2), [10], 'the second row\'s cell 1, 60% through: the third cell of the third row');
+  core.setPerformanceRecording(false);
   r.l.stop();
   setPerformance(false);
   reset();
@@ -997,8 +1009,11 @@ test('performance mode keeps the track list and arrows, and leaving it restores 
   perfRig('steps("x . x . x . x .")', 'steps');
   setFocusTracks('a', [{ label: 'lead', color: '#ff0000', at: focusNow().at, kind: 'steps' }, { label: 'bass', color: '#00ff00', at: 99, kind: 'steps' }]);
   setPerformance(true);
-  const got = toldAll(() => feedMidiCC(MINI, 1, 89, 1));
+  const got = toldAll(() => feedMidiCC(MINI, 1, 79, 1));
   assert.deepEqual(got.map((m) => m.type), ['focused']);
+  assert.equal(focusNow().label, 'bass');
+  assert.equal(performanceOn(), true, 'the mode stays with the track picked');
+  feedMidiCC(MINI, 1, 89, 1);
   assert.equal(focusNow().label, 'lead');
   assert.equal(performanceOn(), true, 'the mode stays with the track picked');
   feedMidiCC(MINI, 1, 92, 1); // an arrow: scrolls nothing here, and does no harm
@@ -1036,93 +1051,150 @@ test('seq(): a step held shows its note on every roll row; a roll row pressed me
   reset();
 });
 
-// -------------------------------------------------------------------------- scrolling a name
+// ------------------------------------------------------------------------ no scrolling name
 
-test('the name font: five columns a letter and one between; a frame shows the text entering at the right and leaving at the left', () => {
-  const cols = textColumns('Il');
-  assert.equal(cols.length, 12);
-  assert.equal(cols[2], 0b1111111, 'the stem of an I: all seven rows');
-  assert.deepEqual(textColumns('é\u0001'), [], 'only printable ASCII');
-  assert.equal(textColumns('a').join(), textColumns('A').join(), 'upper case only');
-  assert.equal(scrollSpan(cols), 12 + 8);
-  const lit = (f) => f.flat().filter(Boolean).length;
-  assert.equal(lit(scrollFrame(cols, 0)), 0, 'not yet in');
-  assert.equal(scrollFrame(cols, 2)[0][7], true, 'the I\'s second column at the right edge: its top row');
-  assert.equal(lit(scrollFrame(cols, scrollSpan(cols))), 0, 'gone');
-});
-
-test('picking a track from the list scrolls its name across the smaller grid by its firmware, in its color, once', () => {
-  reset();
-  setPerformance(false);
-  setFocusTracks('a', [{ label: 'Lead', color: '#ff0000', at: evalLines('steps("x .")').inputs[0].at, kind: 'steps' }]);
-  const r = rig();
-  r.l.tick();
-  r.sysex.length = 0;
-  feedMidiCC(MINI, 1, 89, 1);
-  r.l.tick();
-  const msgs = r.sysex.filter(([, b]) => b[6] === 0x07).map(([, b]) => b);
-  assert.deepEqual(msgs, [[0xf0, 0x00, 0x20, 0x29, 0x02, 0x0d, 0x07, 0x00, SCROLL_COLUMNS_PER_SEC, 0x01, ...hexToRgb127('#ff0000'), ...[...'Lead'].map((c) => c.charCodeAt(0)), 0xf7]]);
-  r.l.stop();
-  reset();
-});
-
-test('a pad pressed ends the firmware\'s scroll at once; an empty message is what stops it', () => {
-  reset();
-  setPerformance(false);
-  setFocusTracks('a', [{ label: 'Lead', color: '#ff0000', at: evalLines('steps("x .")').inputs[0].at, kind: 'steps' }]);
-  const r = rig();
-  feedMidiCC(MINI, 1, 89, 1);
-  r.l.tick();
-  r.sysex.length = 0;
-  feedMidiNote(MINI, 1, pad(0, 0), 1);
-  feedMidiNote(MINI, 1, pad(0, 0), 0);
-  r.l.tick();
-  assert.deepEqual(r.sysex.filter(([, b]) => b[6] === 0x07).map(([, b]) => b), [[0xf0, 0x00, 0x20, 0x29, 0x02, 0x0d, 0x07, 0xf7]]);
-  // and nothing is stopped when nothing scrolls
-  r.sysex.length = 0;
-  feedMidiNote(MINI, 1, pad(0, 1), 1);
-  feedMidiNote(MINI, 1, pad(0, 1), 0);
-  r.l.tick();
-  assert.deepEqual(r.sysex.filter(([, b]) => b[6] === 0x07), []);
-  r.l.stop();
-  reset();
-});
-
-test('the larger grid has no scroll of its own: the name is drawn over its pads, a column at a time, once, in its color', () => {
-  assert.equal(PRO_PROFILE.scrollText, null);
-  reset();
-  setPerformance(false);
-  setFocusTracks('a', [{ label: 'Lead', color: '#00ff00', at: evalLines('steps("x .")').inputs[0].at, kind: 'steps' }]);
-  const r = rig(PRO);
-  const state = new Map(); // pad number -> its light as last sent
-  const lights = (to) => {
-    r.at(to);
+test('picking a track from the list sends no scroll message and draws no name over the pads, on either grid', () => {
+  for (const [device, profile] of [[MINI, MINI_PROFILE], [PRO, PRO_PROFILE]]) {
+    reset();
+    setPerformance(false);
+    setFocusTracks('a', [{ label: 'Lead', color: '#ff0000', at: evalLines('steps("x .")').inputs[0].at, kind: 'steps' }]);
+    assert.equal(profile.scrollText, undefined);
+    assert.equal(profile.scrollStop, undefined);
+    const r = rig(device);
     r.l.tick();
-    for (const [, b] of r.sysex.splice(0)) for (let i = 7; i + 4 < b.length; i += 5) state.set(b[i + 1], [b[i + 2], b[i + 3], b[i + 4]].join());
-    return (row, col) => state.get(PRO_PROFILE.grid.note(row, col));
-  };
-  const green = hexToRgb127('#00ff00').join();
-  lights(0);
-  feedMidiCC(PRO, 1, 89, 1);
-  lights(0); // it starts
-  // one second in, ten columns have gone by: the L's foot is on the left three pads of its row
-  const at = lights(1);
-  assert.equal(at(6, 0), green);
-  assert.equal(at(6, 2), green);
-  assert.equal(at(4, 5), '0,0,0');
-  assert.equal(at(0, 3), '0,0,0', 'the steps\' own lights are covered');
-  // once the text has gone the pads show their lights again
-  const done = lights(scrollSpan(textColumns('Lead')) / SCROLL_COLUMNS_PER_SEC + 0.5);
-  assert.equal(done(0, 0), green, 'the first step');
-  assert.equal(done(6, 0), '0,0,0');
-  // a press ends one still going
-  feedMidiCC(PRO, 1, 89, 1);
-  lights(100); // it starts again
-  assert.equal(lights(101)(6, 0), green, 'asked again');
-  feedMidiNote(PRO, 1, PRO_PROFILE.grid.note(7, 7), 1);
-  feedMidiNote(PRO, 1, PRO_PROFILE.grid.note(7, 7), 0);
-  assert.equal(lights(101.01)(6, 1), '0,0,0');
-  assert.equal(lights(102)(6, 2), '0,0,0', 'it does not come back');
+    r.sysex.length = 0;
+    const toldFocus = told(() => feedMidiCC(device, 1, 89, 1));
+    assert.equal(toldFocus.length, 1, 'the track is still picked');
+    assert.equal(focusNow().label, 'Lead');
+    feedMidiNote(device, 1, profile.grid.note(0, 0), 1);
+    feedMidiNote(device, 1, profile.grid.note(0, 0), 0);
+    for (const t of [0.1, 0.5, 1, 2]) {
+      r.at(t);
+      r.l.tick();
+    }
+    assert.deepEqual(r.sysex.filter(([, b]) => b[6] === 0x07), [], 'no scroll text (command 07h) and no stop');
+    // the pads show the focused row at once: its first step lit, the row of the L's foot dark
+    const want = desiredLights({ focusDevices: [device] });
+    assert.deepEqual(want.get(`${device}|1|${profile.grid.note(0, 0)}`), { vel: ON_COLOR, rgb: hexToRgb127('#ff0000') });
+    assert.deepEqual(want.get(`${device}|1|${profile.grid.note(6, 0)}`).rgb, [0, 0, 0]);
+    r.l.stop();
+  }
+  reset();
+});
+
+test('the Learn button turns learn on and off from the controller, and is never itself learned', () => {
+  for (const name of ['Launchpad Pro MK3 LPProMK3 MIDI', 'Launchpad Mini MK3 LPMiniMK3 MIDI']) {
+    const p = core.profileOf(name);
+    assert.equal(p.buttons.learn, 97);
+    const got = [];
+    const off = core.onWidgetMidi((m) => got.push(m));
+    try {
+      core.feedMidiCC(name, 1, 97, 1);
+      core.feedMidiCC(name, 1, 97, 0); // the release says nothing
+      assert.deepEqual(got.filter((m) => m.type === 'learn').length, 1);
+      // While learning, every other message goes to the learner - but not this button.
+      core.setWidgetLearn(true);
+      got.length = 0;
+      core.feedMidiCC(name, 1, 97, 1);
+      assert.deepEqual(got.map((m) => m.type), ['learn']);
+      core.feedMidiCC(name, 1, 21, 1); // any other control is the learner's
+      assert.ok(got.some((m) => m.type === 'cc' && m.num === 21));
+    } finally {
+      core.setWidgetLearn(false);
+      off();
+    }
+  }
+});
+
+// ------------------------------------------------------------------- overdub, loop and Shift
+
+test('the Pro has Shift (CC 90) and Overdub (CC 93); the Mini has Shift on CC 95', () => {
+  assert.equal(PRO_PROFILE.buttons.shift, 90);
+  assert.equal(PRO_PROFILE.buttons.overdub, 93);
+  assert.equal(MINI_PROFILE.buttons.shift, 95);
+  assert.equal(MINI_PROFILE.buttons.overdub, undefined, 'no room for it');
+  assert.deepEqual(PRO_PROFILE.frame.button(90), [0, 0], 'Shift drawn in the corner');
+});
+
+test('the Overdub button turns a seq() in focus into every pad a key and back; with Shift, overwrite; nothing for other widgets', () => {
+  perfRig('steps("x . x .")', 'steps');
+  core.setOverdub(null);
+  feedMidiCC(PRO, 1, 93, 1);
+  assert.equal(core.overdubOn(), null, 'a steps() in focus: nothing');
+  perfRig('seq("0.2 . . 0.8")', 'seq');
+  feedMidiCC(PRO, 1, 93, 1);
+  assert.equal(core.overdubOn(), 'overdub');
+  const v = focusView(PRO_PROFILE);
+  assert.equal(v.overdub.cells.length, 64, 'every pad a key, as a midikeys() track\'s');
+  assert.equal(v.seq, undefined);
+  assert.deepEqual(desiredLights({ focusDevices: [PRO] }).get(`${PRO}|1|93`).rgb, hexToRgb127('#ff0000'), 'overdub: the track\'s color');
+  feedMidiCC(PRO, 1, 90, 127); // Shift
+  feedMidiCC(PRO, 1, 93, 1);
+  feedMidiCC(PRO, 1, 90, 0);
+  assert.equal(core.overdubOn(), 'overwrite', 'Shift with Overdub: overwrite');
+  assert.deepEqual(desiredLights({ focusDevices: [PRO] }).get(`${PRO}|1|93`).rgb, [127, 0, 0], 'overwrite: red');
+  feedMidiCC(PRO, 1, 93, 1);
+  assert.equal(core.overdubOn(), 'overdub', 'Overdub alone from overwrite: overdub');
+  feedMidiCC(PRO, 1, 93, 1);
+  assert.equal(core.overdubOn(), null);
+  assert.ok(focusView(PRO_PROFILE).seq, 'the editing layout back');
+  reset();
+});
+
+test('overdub: up and down move the keys an octave; the key\'s note plays and goes to the step heard', () => {
+  const rg = perfRig('seq("0.2 . . 0.8 . . 0.5 .")', 'seq');
+  core.setOverdub('overdub');
+  const r = rig();
+  rowStep(rg.key, 2, 0, 1);
+  r.at(0.1);
+  const keys = focusView(MINI_PROFILE).overdub;
+  const bottomLeft = keys.cells.find((c) => c.padRow === 7 && c.col === 0);
+  const play = (row, col) => toldAll(() => { feedMidiNote(MINI, 1, pad(row, col), 1); feedMidiNote(MINI, 1, pad(row, col), 0); })
+    .filter((m) => m.type === 'seqEdit').map((m) => m.op);
+  assert.deepEqual(play(7, 0), [{ place: { step: 2, note: bottomLeft.note, mode: 'overdub', scale: keys.scale } }]);
+  core.setOverdub('overwrite');
+  assert.equal(play(7, 0)[0].place.mode, 'overwrite');
+  feedMidiCC(MINI, 1, 91, 127); // up
+  assert.equal(focusView(MINI_PROFILE).overdub.cells.find((c) => c.padRow === 7 && c.col === 0).note, bottomLeft.note + 12);
   r.l.stop();
+  core.setOverdub(null);
+  reset();
+});
+
+test('seq(): a step pressed while another is held sets the loop, both in, and turns neither on nor off', () => {
+  perfRig('seq("0.2 . . 0.8 . . . .")', 'seq');
+  core.setOverdub(false);
+  const got = toldAll(() => {
+    feedMidiNote(MINI, 1, pad(0, 1), 1); // off: turned on as it goes down
+    feedMidiNote(MINI, 1, pad(0, 4), 1);
+    feedMidiNote(MINI, 1, pad(0, 4), 0);
+    feedMidiNote(MINI, 1, pad(0, 1), 0);
+  }).filter((m) => m.type === 'seqEdit').map((m) => m.op);
+  assert.deepEqual(got, [
+    { step: 1, change: { value: 0.2, length: 1, repeat: false } },
+    { step: 1, change: '.' },
+    { loop: [1, 5] },
+  ]);
+  const lit = toldAll(() => {
+    feedMidiNote(MINI, 1, pad(0, 3), 1); // on: would go off when let go
+    feedMidiNote(MINI, 1, pad(0, 0), 1);
+    feedMidiNote(MINI, 1, pad(0, 0), 0);
+    feedMidiNote(MINI, 1, pad(0, 3), 0);
+  }).filter((m) => m.type === 'seqEdit').map((m) => m.op);
+  assert.deepEqual(lit, [{ loop: [0, 4] }], 'the lit one stays on');
+  reset();
+});
+
+test('Shift held with up or down moves a seq() in focus an octave; let go, the arrows scroll again', () => {
+  perfRig('seq("0.2 . . 0.8")', 'seq');
+  const ops = (fn) => toldAll(fn).filter((m) => m.type === 'seqEdit').map((m) => m.op);
+  feedMidiCC(MINI, 1, 95, 127);
+  assert.equal(core.shiftHeld(MINI), true);
+  assert.deepEqual(desiredLights({ focusDevices: [MINI] }).get(`${MINI}|1|95`).rgb, [127, 127, 127], 'Shift lit while held');
+  assert.deepEqual(ops(() => feedMidiCC(MINI, 1, 91, 127)), [{ octave: 1 }], 'up');
+  assert.deepEqual(ops(() => feedMidiCC(MINI, 1, 92, 127)), [{ octave: -1 }], 'down');
+  feedMidiCC(MINI, 1, 95, 0);
+  assert.equal(core.shiftHeld(MINI), false);
+  assert.deepEqual(ops(() => feedMidiCC(MINI, 1, 91, 127)), []);
   reset();
 });

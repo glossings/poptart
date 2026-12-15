@@ -537,3 +537,69 @@ test('recording a pulses drag keeps every value it passed through, and plays the
   const { sigs: back } = evalLines(`seq(". . . . . . . .", { pulses: knob(${t.value}, 0, 8, 1).record({ cycles: ${t.cycles}, take: "seq-pulses-take" }), mono: false })`, 0);
   assert.deepEqual(dragged.map((_, i) => played(back[0], 8, 5 + i).length), dragged);
 });
+
+test('a stack is heights written with commas, played together; moved or thrown it moves whole', () => {
+  const [s] = parseSeqRow('0.5,0.2:2');
+  assert.deepEqual([s.kind, s.values, s.value, s.length], ['on', [0.2, 0.5], 0.5, 2]);
+  assert.equal(seqToken(s), '0.2,0.5:2');
+  assert.equal(setSeqStep('0.2,0.5 .', 0, { value: 0.7 }), '0.4,0.7 .', 'a new top height moves the stack');
+  assert.equal(setSeqStep('0.2,0.5 .', 0, { length: 2 }), '0.2,0.5:2 .');
+  assert.equal(core.randomSeqHeights('0.2,0.5', () => 0.3), '0,0.3');
+  const { sigs } = evalLines('x: seq("0,0.5 0.25 . .", { mono: false, span: 12 }).scale("chromatic")');
+  assert.deepEqual(played(sigs[0], 4).map(([h, a, b]) => [h, a, b]), [[0, 0, 1], [0.5, 0, 1], [0.25, 1, 2]]);
+  assert.deepEqual(sigs[0].stepsForCycle(0).filter((e) => e.value != null).map((e) => e.value), [60, 66, 63]);
+});
+
+test('a seq() a midikeys() track plays picks its notes in the track scale, wherever .scale() is', () => {
+  const notes = (code) => evalLines(code).sigs[0].stepsForCycle(0).filter((e) => e.value != null).map((e) => e.value);
+  const row = 'seq("0 0.5 . 0.25", { mono: false })';
+  assert.deepEqual(notes(`x: midikeys("X")().note(${row}).synth("W")`), [60, 72, 67], 'C major, as its pads are, with no scale');
+  assert.deepEqual(notes(`x: midikeys("X")().scale("d major").note(${row}).synth("W")`), [61, 73, 67]);
+  assert.deepEqual(notes(`x: midikeys("X")().note(${row}).scale("d major").synth("W")`), [61, 73, 67]);
+  const sig = evalLines(`x: midikeys("X")().note(${row}).scale("d major").synth("W")`).sigs[0];
+  assert.ok(sig.midiNotes && sig.midiNotes.scale === 'd major', 'the keys take the scale too');
+});
+
+test('.seq("…") on a track is .note(seq("…")): the same row, its widget where it is written', () => {
+  const notes = (code) => evalLines(code).sigs[0].stepsForCycle(0).filter((e) => e.value != null).map((e) => e.value);
+  assert.deepEqual(notes('x: midikeys("X")().seq("0 0.5 . 0.25", { mono: false }).scale("d major").synth("W")'), [61, 73, 67]);
+  assert.deepEqual(notes('x: synth("W").seq("0 0.5 . 0.25", { mono: false }).scale("chromatic")'), notes('x: synth("W").note(seq("0 0.5 . 0.25", { mono: false })).scale("chromatic")'));
+  const { widgets } = evalLines('x: midikeys("X")().seq("0 0.5", { mono: false }).synth("W")');
+  assert.deepEqual(widgets.inputs.filter((w) => w.kind === 'seq').map((w) => w.at), [19]);
+  assert.equal(findWidgetCalls('x.seq(a, b)').length, 0, 'patterns joined is not a row');
+  assert.throws(() => evalLines('x: synth("W").seq(n("0 1"), n("2"))'), /a row of steps/);
+});
+
+test('seq(): overdub\'s note plays through the line now, that very note, whatever the line\'s reach', async () => {
+  const { withPadsNow } = await import('./src/pads.mjs');
+  setGlobalScale(null);
+  const { sigs, widgets } = evalLines('seq("0 . . .")', 0);
+  const at = widgets.inputs[0].at;
+  const key = `a:${at}|pads`;
+  for (const note of [72, 40, 100]) {
+    const steps = withPadsNow({ key, pos: 0.6, hits: [{ pad: note, vel: 0.7 }] }, () => sigs[0].stepsForCycle(0));
+    const added = steps.filter((st) => Math.abs(st.start - 0.6) < 1e-9);
+    assert.deepEqual([added.length, added[0].value, added[0].hitVel], [1, note, 0.7]);
+  }
+  assert.equal(sigs[0].stepsForCycle(0).filter((st) => st.value != null).length, 1, 'no hit: the row alone');
+  assert.equal(core.seqHit('a', at, 64), true, 'its pads are there to hit');
+});
+
+test('seqPlaceNote: overdub makes a chord, overwrite replaces, an off step takes the note alone', () => {
+  const place = (text, i, note, mode) => core.seqPlaceNote(text, i, note, { scale: 'c major', mode });
+  assert.deepEqual(place('0 . 0.5:2 . | 0.25 |', 1, 64, 'overdub'), { text: '0 0.14 0.5:2 . | 0.25 |', root: null, span: null });
+  assert.deepEqual(place('0 . 0.5:2 .', 2, 64, 'overdub'), { text: '0 . 0.14,0.5:2 .', root: null, span: null }, 'a chord, the length kept');
+  assert.deepEqual(place('0 . 0.5:2 .', 2, 64, 'overwrite'), { text: '0 . 0.14:2 .', root: null, span: null }, 'in place of it, the length kept');
+  assert.deepEqual(place('0 . 0.5 .', 0, 60, 'overdub'), { text: '0 . 0.5 .', root: null, span: null }, 'the note it plays already');
+});
+
+test('seqPlaceNote: a note out of reach widens it, and every step keeps its note', () => {
+  const place = (text, i, note) => core.seqPlaceNote(text, i, note, { scale: 'c major' });
+  // c2 under the reach (c3 over two octaves): the root down an octave, the heights moved
+  assert.deepEqual(place('0 . 0.5 .', 1, 48), { text: '0.33 0 0.67 .', root: 48, span: 21 });
+  // d5 over it: the span up to the octave above
+  assert.deepEqual(place('0 . 1 .', 1, 86), { text: '0 0.71 0.67 .', root: null, span: 21 });
+  const { seqReach } = core;
+  const r = seqReach('c major', { root: 48, span: 21 });
+  assert.equal(r.root, 48);
+});

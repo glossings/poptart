@@ -211,3 +211,60 @@ test('farthestFrom: max-min distance to the kit, most isolated when the kit is e
   assert.strictEqual(sm.farthestFrom(points, [0, 2], { candidates: [1, 3] }), 3, 'restricted to candidates');
   assert.strictEqual(sm.farthestFrom(points, [0, 2], { exclude: new Set([4]) }), 3, 'exclusions honored');
 });
+
+// "new kit" over a map whose labels are known: three kits' folders, each with a full set, plus a
+// loop and an unlabeled sound that must never be picked.
+const KIT_MAP = (() => {
+  const paths = [];
+  const labels = [];
+  for (const kit of ['808', '909', 'acoustic']) {
+    for (const type of ['kick', 'snare', 'clap', 'hat', 'openhat', 'tom', 'perc']) {
+      for (let n = 0; n < 3; n++) { paths.push(`/lib/${kit}/${type}${n}.wav`); labels.push(type); }
+    }
+  }
+  paths.push('/lib/loops/break.wav'); labels.push('loop');
+  paths.push('/lib/misc/thing.wav'); labels.push(null);
+  return { paths, labels };
+})();
+
+test('mapNewKit: one point per type, in the kit order, each of its type', () => {
+  const { picks, types, missing } = sm.mapNewKit(KIT_MAP, { rng: sm.mulberry32(1) });
+  assert.deepStrictEqual(types, ['kick', 'snare', 'clap', 'hat', 'openhat', 'tom', 'perc'], 'kick first, then the order KIT_TYPES gives');
+  assert.strictEqual(picks.length, types.length);
+  picks.forEach((i, slot) => assert.strictEqual(KIT_MAP.labels[i], types[slot], `slot ${slot} is a ${types[slot]}`));
+  assert.deepStrictEqual(missing, ['rim', 'ride', 'crash'], 'types the map has no sound for are skipped and named');
+  assert.deepStrictEqual(sm.KIT_TYPES.slice(0, 5), ['kick', 'snare', 'clap', 'hat', 'openhat']);
+});
+
+test('mapNewKit: each press rolls a different kit; a seed repeats one', () => {
+  const kitOf = (seed) => sm.mapNewKit(KIT_MAP, { rng: sm.mulberry32(seed) }).picks.join(',');
+  const kits = new Set([1, 2, 3, 4, 5, 6, 7, 8].map(kitOf));
+  assert.ok(kits.size >= 7, `eight presses, ${kits.size} different kits`);
+  assert.strictEqual(kitOf(42), kitOf(42), 'the same seed, the same kit');
+  // Across many presses every member of a type is reached.
+  const rng = sm.mulberry32(9);
+  const kicks = new Set();
+  for (let i = 0; i < 200; i++) kicks.add(sm.mapNewKit(KIT_MAP, { rng }).picks[0]);
+  assert.strictEqual(kicks.size, 9, 'every kick on the map comes up');
+});
+
+test('mapNewKit: picks come from different folders while there are any left', () => {
+  for (let seed = 1; seed <= 20; seed++) {
+    const { picks } = sm.mapNewKit(KIT_MAP, { rng: sm.mulberry32(seed) });
+    const folders = picks.map((i) => KIT_MAP.paths[i].split('/')[2]);
+    // Three folders and seven types: the first three picks come from three different folders,
+    // and the kit as a whole uses all three.
+    assert.strictEqual(new Set(folders.slice(0, 3)).size, 3, `seed ${seed}: ${folders}`);
+    assert.strictEqual(new Set(folders).size, 3, `seed ${seed}: ${folders}`);
+  }
+  // A type that only one folder has still gets its sound, from that folder.
+  const m = { paths: ['/a/kick.wav', '/a/snare.wav'], labels: ['kick', 'snare'] };
+  assert.deepStrictEqual(sm.mapNewKit(m, { rng: () => 0 }).picks, [0, 1]);
+});
+
+test('mapNewKit: no map, or no members, skips every type', () => {
+  assert.deepStrictEqual(sm.mapNewKit(null), { picks: [], types: [], missing: sm.KIT_TYPES });
+  const loopsOnly = { paths: ['/l/a.wav'], labels: ['loop'] };
+  assert.deepStrictEqual(sm.mapNewKit(loopsOnly).missing, sm.KIT_TYPES);
+  assert.deepStrictEqual(sm.mapNewKit(KIT_MAP, { types: ['snare', 'kick'], rng: () => 0 }).types, ['snare', 'kick'], 'a types list sets the order');
+});

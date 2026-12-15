@@ -296,6 +296,12 @@ class MappedEngine {
     this.engine.clearParamEnv(trackId, slot, name);
   }
 
+  // A rhythm's env() opening or closing on its hits: a gate, not a value, so nothing to convert -
+  // but a real method, since the Scheduler feature-detects it on this wrapper.
+  gateParamEnv(trackId, slot, name, on, targetTime) {
+    this.engine.gateParamEnv?.(trackId, slot, name, on, targetTime);
+  }
+
   setParamCC(trackId, slot, name, ir) {
     const spec = this._spec(trackId, slot, name);
     const mapped = spec
@@ -381,6 +387,7 @@ class MappedEngine {
   injectMidi(trackId, slot, name, ...a) { return this.engine.injectMidi(trackId, slot, this._trackRef(name, trackId), ...a); }
   clearMidiInject(...a) { return this.engine.clearMidiInject(...a); }
   triggerRoute(...a) { return this.engine.triggerRoute(...a); }
+  strikeDevice(...a) { return this.engine.strikeDevice(...a); }
   // An expression on a control (see pattern-core's Expressions): the audio sources inside it are
   // routing names, translated like the injectors above, and a plugin parameter a mapping file
   // gives real units has the whole expression converted at its root - the inputs and the math are

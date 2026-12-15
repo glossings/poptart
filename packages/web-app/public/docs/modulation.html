@@ -125,6 +125,16 @@ kick: s("bd*4").postgain(0.45)</code></pre>
           scale with it.
         </p>
         <p>
+          <code>.env({ ... })</code> on a rhythm is the same envelope, started by the rhythm's hits instead
+          of the notes: it opens at each hit and closes at the end of its step. It takes the same settings.
+          A rest, a <code>0</code> or <code>false</code> is no hit, except in a line of notes such as
+          <code>seq()</code> or <code>n()</code>.
+        </p>
+        <pre data-run><code>pad: n(0).sc().chord("m9").synth("FM").legato()
+  .fx("Filter").param("Mode", "ladder")
+  .param("Cutoff", seq("0 . . . 0 0 0 . . . . . . . . .")
+    .env({ attack: 0.005, decay: 0.25, sustain: 0 }).range(0.15, 0.7)).postgain(0.4)</code></pre>
+        <p>
           <code>.attack()</code>, <code>.decay()</code>, <code>.sustain()</code>, <code>.release()</code> and
           <code>.adsr()</code> set a synth's own amp envelope, in the same units:
           <code>note("c3").synth("Wavetable").adsr(0.005, 0.3, 0, 0.2)</code> is a pluck.

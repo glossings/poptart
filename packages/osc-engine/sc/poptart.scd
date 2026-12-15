@@ -2666,6 +2666,27 @@ server.waitForBoot {
         var v = lo + (envSig * (hi - lo));
         Out.ar(out, [v, v]);
     }).add;
+    // A rhythm's env() (pattern-core's Sig#env): the same two envelopes, opened and closed by the
+    // rhythm's hits ('/poptart/gateParamEnv') instead of the notes. Their gate is `hit` and their
+    // retrigger `t_rehit`, so the notes' `gate` and `t_retrig`, set on every envelope of the track,
+    // are no controls of theirs and leave them alone.
+    SynthDef(\poptart_env_hits, { |out, atk = 0.01, dec = 0.1, sus = 0.7, rel = 0.2, curve = -4, hit = 0, lo = 0, hi = 1, retrig = 0, t_rehit = 0|
+        var again = t_rehit * retrig * (Delay1.kr(hit) > 0);
+        var envSig = Select.kr(retrig > 0, [
+            EnvGen.kr(Env.adsr(atk, dec, sus, rel, 1.0, curve), hit),
+            EnvGen.kr(Env([0, 0, 1, sus, 0], [0, atk, dec, rel], curve, 3), hit - again)
+        ]);
+        Out.kr(out, lo + (envSig * (hi - lo)));
+    }).add;
+    SynthDef(\poptart_env_hits_ar, { |out, atk = 0.01, dec = 0.1, sus = 0.7, rel = 0.2, curve = -4, hit = 0, lo = 0, hi = 1, retrig = 0, t_rehit = 0|
+        var again = Trig1.ar(t_rehit * retrig * (Delay1.kr(hit) > 0), SampleDur.ir);
+        var envSig = Select.ar(retrig > 0, [
+            EnvGen.ar(Env.adsr(atk, dec, sus, rel, 1.0, curve), hit),
+            EnvGen.ar(Env([0, 0, 1, sus, 0], [0, atk, dec, rel], curve, 3), hit - again)
+        ]);
+        var v = lo + (envSig * (hi - lo));
+        Out.ar(out, [v, v]);
+    }).add;
     // The bare `vel`: the velocity of the track's notes, held from each note-on to the next. Every
     // note-on sets `vel` in the same bundle that opens the envelopes (see the noteOn OSCdefs), so it
     // moves in the block its note starts in, as an envelope does. Filed with the envelopes, since it
@@ -5613,6 +5634,9 @@ OSCdef(\poptartSetParamEnv, { |msg|
     var retrig = (msg[11] ? 0).asInteger;
     // 1: the bare `vel`, a velocity latch (poptart_vel) rather than an ADSR.
     var latch = (msg[12] ? 0).asInteger;
+    // 1: a rhythm's env() (pattern-core's Sig#env), opened by its hits ('/poptart/gateParamEnv')
+    // rather than the notes - poptart_env_hits, whose gate the notes' messages do not name.
+    var hits = (msg[13] ? 0).asInteger;
     fork {
         var track = awaitTrack.(key);
         var target, isChannel, ctl, index, envKey, existing, atAudio;
@@ -5628,7 +5652,7 @@ OSCdef(\poptartSetParamEnv, { |msg|
                     existing = track[\envs][envKey];
                     // A latch steps once a note, so a control bus is all it needs, on any control.
                     atAudio = target[\mapAudio].notNil and: { latch == 0 };
-                    if (existing.notNil and: { ((existing[\audio] ? false) != atAudio) or: { (existing[\latch] ? 0) != latch } }) {
+                    if (existing.notNil and: { ((existing[\audio] ? false) != atAudio) or: { (existing[\latch] ? 0) != latch } or: { (existing[\hits] ? 0) != hits } }) {
                         // A plugin swapped for a native device or back: the bus is the wrong kind
                         // for what reads it now, so this envelope starts over on the right one. An
                         // envelope turned into a latch or back is another synth altogether.
@@ -5653,19 +5677,38 @@ OSCdef(\poptartSetParamEnv, { |msg|
                         existing[\synth].set(\atk, atk, \dec, dec, \sus, sus, \rel, rel, \curve, curve, \lo, lo, \hi, hi, \retrig, retrig);
                     } {
                         var bus = if (atAudio) { Bus.audio(server, 2) } { Bus.control(server, 1) };
-                        var envSynth = Synth(if (latch == 1) { \poptart_vel } { if (atAudio) { \poptart_env_ar } { \poptart_env } },
+                        // One the notes gate is born open while notes are held; one a rhythm's hits gate, closed.
+                        var envSynth = Synth(case
+                                { latch == 1 } { \poptart_vel }
+                                { hits == 1 } { if (atAudio) { \poptart_env_hits_ar } { \poptart_env_hits } }
+                                { if (atAudio) { \poptart_env_ar } { \poptart_env } },
                             [\out, bus, \atk, atk, \dec, dec, \sus, sus, \rel, rel, \curve, curve, \lo, lo, \hi, hi,
-                             \retrig, retrig, \gate, if (track[\held] > 0) { 1 } { 0 }],
+                             \retrig, retrig, \gate, if ((track[\held] > 0) and: { hits == 0 }) { 1 } { 0 }],
                             target: track[\group], addAction: \addToHead);
                         dropRamp.(key, track, envKey);
                         if (atAudio) { target[\mapAudio].(bus, 1, 0) } { target[\map].(bus) };
-                        track[\envs][envKey] = (synth: envSynth, bus: bus, index: index, audio: atAudio, latch: latch);
+                        track[\envs][envKey] = (synth: envSynth, bus: bus, index: index, audio: atAudio, latch: latch, hits: hits);
                     };
                 };
         };
         if (track.isKindOf(Event)) { tellMods.(track) };
     };
 }, '/poptart/setParamEnv');
+
+// One edge of a rhythm's env() (pattern-core's Sig#env, see setParamEnv's `hits`): msg[4] 1 opens
+// it at its hit's onset - restarting the attack, from the floor if it retriggers - and 0 closes it
+// at the hit's end, in a timestamped bundle as a note is. The scheduler keeps the held count, so
+// an opening inside an open gate comes only from one that retriggers. One arriving before its
+// envelope is built (the setParamEnv fork awaiting the plugin) finds no entry and is dropped.
+OSCdef(\poptartGateParamEnv, { |msg|
+    var key = msg[1].asSymbol, slot = msg[2].asInteger, paramName = msg[3].asString;
+    var on = msg[4].asInteger, latency = msg[5].asFloat;
+    var track = tracks[key];
+    var entry = if (track.isKindOf(Event)) { track[\envs][("slot" ++ slot ++ "_" ++ paramName).asSymbol] };
+    if (entry.notNil and: { (entry[\hits] ? 0) == 1 }) {
+        bundleNow.(latency, { if (on == 1) { entry[\synth].set(\hit, 1, \t_rehit, 1) } { entry[\synth].set(\hit, 0) } });
+    };
+}, '/poptart/gateParamEnv');
 
 // Unmapping a channel control (slot -1) also resets it to its neutral value - map(ctl, -1)
 // removes the bus mapping but leaves the control at whatever the modulator last wrote.

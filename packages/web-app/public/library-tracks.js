@@ -9,9 +9,9 @@
 // Loaded in the browser as a module of its own (never as a plain script: its names would join the
 // editor's) and require()d by the desktop and the tests. Pure: nothing here reads a disk.
 //
-// The document: { version: 2, tracks, playlists: [{ id, name, folder?, items }], active, saves }.
-// A track record is one file - { id, path, title, artist?, album?, bpm?, key?, rating?,
-// anchorSec?, byHand?, detected?, analyzed?, added } - and a playlist item is a saved pattern's
+// The document: { version: 2, tracks, playlists: [{ id, name, folder?, items }], active, saves,
+// tagDefs: [{ id, name, color }] }. A track record is one file - { id, path, title, artist?,
+// album?, bpm?, key?, rating?, tags?, anchorSec?, byHand?, detected?, analyzed?, added } - and a playlist item is a saved pattern's
 // name or { kind: 'track', id } on disk, HYDRATED for the editor into the { kind: 'file', path,
 // title, bpm?, key?, trackId } shape the decks and pickers speak (see hydrateLibrary).
 
@@ -39,6 +39,35 @@ function cleanTrackBpm(n) {
 /** The title a track falls back to when neither its tags nor the user gave it one. */
 function titleFromPath(p) {
   return String(p).split(/[/\\]/).pop().replace(/\.[^.]+$/, '') || String(p);
+}
+
+// A song tag the listener designed: a name and a color. Tracks hold the tag's id, so renaming or
+// recoloring it shows everywhere at once. An unusable color falls back to this gray rather than
+// losing the tag.
+const DEFAULT_TAG_COLOR = '#888888';
+const MAX_TAG_NAME = 40;
+
+function cleanTagColor(c) {
+  const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(typeof c === 'string' ? c.trim() : '');
+  if (!m) return null;
+  const h = m[1].toLowerCase();
+  return `#${h.length === 3 ? [...h].map((x) => x + x).join('') : h}`;
+}
+
+/** The tag definitions coerced: unique ids, trimmed non-empty names, hex colors. */
+function normalizeTagDefs(list) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of Array.isArray(list) ? list : []) {
+    if (!raw || typeof raw !== 'object') continue;
+    const name = cleanTrackText(raw.name)?.slice(0, MAX_TAG_NAME).trim();
+    if (!name) continue;
+    const id = String(raw.id ?? newLibraryId());
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, name, color: cleanTagColor(raw.color) ?? DEFAULT_TAG_COLOR });
+  }
+  return out;
 }
 
 // One track record coerced to the shape above, or null for junk. `added` keeps whatever it had
@@ -77,6 +106,10 @@ function normalizeTrack(t) {
   if (detected.length) track.detected = [...new Set(detected)].sort();
   const analyzed = Number(t.analyzed);
   if (Number.isFinite(analyzed) && analyzed > 0) track.analyzed = analyzed;
+  // Tag ids, in the order they were given. Which of them still exist is the library's to say
+  // (normalizeLibrary), since a record cannot see the definitions.
+  const tags = [...new Set((Array.isArray(t.tags) ? t.tags : []).map(String).filter(Boolean))];
+  if (tags.length) track.tags = tags;
   const added = Number(t.added);
   track.added = Number.isFinite(added) && added > 0 ? added : Date.now();
   return track;
@@ -169,6 +202,16 @@ function normalizeLibrary(doc) {
       if (folder) list.folder = folder;
       return list;
     });
+  // Tag definitions, and the records' references to them: an id with no definition is dropped,
+  // which is also how deleting a tag takes it off every song.
+  const tagDefs = normalizeTagDefs(src.tagDefs);
+  const known = new Set(tagDefs.map((d) => d.id));
+  for (const track of index.tracks) {
+    if (!track.tags) continue;
+    const left = track.tags.filter((id) => known.has(id));
+    if (left.length) track.tags = left;
+    else delete track.tags;
+  }
   const active = playlists.some((p) => p.id === src.active) ? src.active : null;
   // Per-SAVE facts, keyed by the save's own name ("techno/stomper"). A livecode save says almost
   // everything about itself in its own source - @title, @tags, its setbpm - and that is the rule
@@ -185,7 +228,7 @@ function normalizeLibrary(doc) {
   }
   // A collection nobody references is still the collection: imported tracks are kept whether or
   // not a set happens to name them, which is the whole point of importing rather than queueing.
-  return { version: 2, tracks: index.tracks, playlists, active, saves };
+  return { version: 2, tracks: index.tracks, playlists, active, saves, tagDefs };
 }
 
 /**
@@ -215,9 +258,21 @@ function hydrateLibrary(doc) {
 }
 
 
-function editOneTrack(track, fields) {
+function editOneTrack(track, fields, tagIds = null) {
   const byHand = new Set(track.byHand ?? []);
   for (const [field, value] of Object.entries(fields)) {
+    // One tag on or off; not a file fact, so never marked byHand. An id with no definition is ignored.
+    if (field === 'tagOn') {
+      const id = String(value);
+      if (tagIds?.has(id) && !(track.tags ?? []).includes(id)) track.tags = [...(track.tags ?? []), id];
+      continue;
+    }
+    if (field === 'tagOff') {
+      const left = (track.tags ?? []).filter((id) => id !== String(value));
+      if (left.length) track.tags = left;
+      else delete track.tags;
+      continue;
+    }
     if (field === 'rating') {
       const rating = Math.round(Number(value));
       if (Number.isFinite(rating) && rating >= 1 && rating <= 5) track.rating = rating;
@@ -308,7 +363,8 @@ function rescanTrack(track, tags) {
 function editTracks(doc, ids, fields = {}) {
   const want = (Array.isArray(ids) ? ids : [ids]).map(String);
   const hit = doc.tracks.filter((t) => want.includes(t.id));
-  for (const track of hit) editOneTrack(track, fields);
+  const tagIds = new Set((doc.tagDefs ?? []).map((d) => d.id));
+  for (const track of hit) editOneTrack(track, fields, tagIds);
   return hit;
 }
 
@@ -447,7 +503,7 @@ function tracksToMeasure(tracks, { force = false } = {}) {
 
 const poptartLibraryTracks = {
   TRACK_TAG_FIELDS, cleanTrackText, cleanTrackBpm, titleFromPath, normalizeTrack, indexTracks,
-  normalizeLibrary, hydrateLibrary, editTracks, applyTrackFacts, applyTrackAnchor, clearTrackTempo, forgetFrom,
+  normalizeTagDefs, cleanTagColor, normalizeLibrary, hydrateLibrary, editTracks, applyTrackFacts, applyTrackAnchor, clearTrackTempo, forgetFrom,
   importInto, tracksToMeasure, fillTrackGaps, rescanTrack, trackHasNoGaps,
 };
 

@@ -299,3 +299,24 @@ test('a division on a control that does not take beats is said', () => {
   const lines = warnings(() => sends(synth('FM').param('Attack', '1/8'), 'Attack'));
   assert.match(lines.join('\n'), /"Attack" on FM can't take a value in beats: it is in s/);
 });
+
+test('a knob drawn over a range of its own is in the control\'s units; one over 0 to 1 is a position', async () => {
+  const core = await import('./src/index.mjs');
+  const drawn = (code) => {
+    const out = core.injectLocations(code, 0);
+    const names = Object.keys(core);
+    core.beginWidgets('a');
+    const sig = new Function(...names, `return ${out}`)(...names.map((n) => core[n]));
+    core.takeWidgets();
+    return sig;
+  };
+  const hz = sends(drawn('synth("Filter").param("Cutoff", knob(600, 20, 20000, { curve: "exp" }))'), 'Cutoff').values.at(-1);
+  assert.ok(near(hz, Math.log(600 / 20) / Math.log(20000 / 20)), `600 Hz is its position on the cutoff: got ${hz}`);
+  assert.equal(sends(drawn('synth("Filter").param("Cutoff", knob(0.25))'), 'Cutoff').values.at(-1), 0.25);
+  assert.equal(sends(synth('Filter').param('Cutoff', 600), 'Cutoff').values.at(-1), 600); // a bare number stays a position
+  // ...and it is still a control the window follows, not a setting.
+  const { steadyValue } = await import('./src/signal.mjs');
+  const sched = new Scheduler(mockEngine().engine, { trackId: 't' });
+  const entry = sched._expanded(drawn('synth("Filter").param("Cutoff", knob(600, 20, 20000))')).entries.find((e) => e.name === 'Cutoff');
+  assert.equal(steadyValue(entry.sig), undefined);
+});

@@ -4,7 +4,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as core from './src/index.mjs';
-import { hardwareBinding, midiObjectText, withBinding, MIDI_OPTION, inOpenTrack } from './src/widget-hardware.mjs';
+import { hardwareBinding, midiObjectText, withBinding, MIDI_OPTION, inOpenTrack, driveHardware } from './src/widget-hardware.mjs';
+import { latestCC } from './src/midi.mjs';
 
 const {
   setFocus, setFocusTracks, setPerformance, performanceOn,
@@ -211,4 +212,65 @@ test('learn scope: only the controls of the open track, and only in performance 
   assert.equal(inOpenTrack(state, 'a', null), false);
   assert.equal(inOpenTrack({ ...state, on: false }, 'a', 'kick'), false);
   assert.equal(inOpenTrack(null, 'a', 'kick'), false);
+});
+
+test('performance mode claims the knob controller: cc() and ordinary bindings stop hearing it, the open track\'s page takes it', () => {
+  reset();
+  const got = [];
+  const off = onWidgetMidi((m) => got.push(m));
+  bindWidget('a', 1, hardwareBinding('knob', { cc: 3 })); // a binding made for the whole song
+  feedMidiCC(TWISTER, 1, 3, 0.25);
+  assert.equal(latestCC(TWISTER, 3, 1), 0.25);
+  assert.equal(got.length, 1);
+  assert.ok(!got[0].performance);
+  got.length = 0;
+  setPerformance(true);
+  // No performance binding on the knob yet: still claimed - no cc(), no song-wide binding.
+  feedMidiCC(TWISTER, 1, 3, 0.75);
+  assert.equal(latestCC(TWISTER, 3, 1), 0.25);
+  assert.equal(got.length, 0);
+  // A performance binding on it: it alone hears it, marked so the editor moves only those.
+  bindWidget('a', 2, hardwareBinding('knob', { cc: 3, performance: true }));
+  feedMidiCC(TWISTER, 1, 3, 0.5);
+  assert.equal(got.length, 1);
+  assert.equal(got[0].performance, true);
+  assert.equal(latestCC(TWISTER, 3, 1), 0.25);
+  // A press on the knob controller (its channel 2) is still the song's: cc(n, 2) hears it, and the
+  // performance binding on that knob does not jump with it.
+  got.length = 0;
+  feedMidiCC(TWISTER, 2, 3, 1);
+  assert.equal(latestCC(TWISTER, 3, 2), 1);
+  assert.ok(got.every((m) => !m.performance));
+  // Another controller's knob that no performance binding takes is still the song's.
+  feedMidiCC('Faderfox', 1, 4, 0.9);
+  assert.equal(latestCC('Faderfox', 4, 1), 0.9);
+  // Performance mode off: the song's again.
+  setPerformance(false);
+  feedMidiCC(TWISTER, 1, 3, 0.1);
+  assert.equal(latestCC(TWISTER, 3, 1), 0.1);
+  bindWidget('a', 1, null);
+  bindWidget('a', 2, null);
+  off();
+  reset();
+});
+
+test('the editor\'s driver moves only performance bindings with a claimed knob', () => {
+  const moved = [];
+  const controls = [
+    { key: 'song', kind: 'knob', bind: hardwareBinding('knob', { cc: 3 }) },
+    { key: 'perf', kind: 'knob', bind: hardwareBinding('knob', { cc: 3, performance: true }) },
+  ];
+  const d = driveHardware({
+    controls: () => controls,
+    position: () => 0,
+    move: (k, axis, p) => moved.push(k),
+    flip() {}, press() {}, release() {}, light() {},
+  });
+  d.midi({ type: 'cc', device: TWISTER, channel: 1, num: 3, value: 0.5, performance: true });
+  assert.deepEqual([...new Set(moved)], ['perf']);
+  // A press (channel 2) does not move the performance binding on its knob.
+  moved.length = 0;
+  d.midi({ type: 'cc', device: TWISTER, channel: 2, num: 3, value: 1, offKnobChannel: true });
+  assert.ok(!moved.includes('perf'));
+  d.destroy();
 });

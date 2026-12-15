@@ -41,7 +41,7 @@ function notesOf(layout) {
 }
 
 const C_MINOR = 'c minor';
-const [C, D, EB, F, G, AB, BB] = [60, 62, 63, 65, 67, 68, 70];
+const [C, D, EB, F, G, AB, BB] = [48, 50, 51, 53, 55, 56, 58];
 
 // ------------------------------------------------------------------------------------- layout
 
@@ -81,23 +81,23 @@ test('keys: root pads are the scale\'s root, in every scale size', () => {
 
 test('keys: a pentatonic scale fills the pads with its five notes, a chromatic one with all twelve', () => {
   const pent = notesOf(keysPads(GRID, 'c minor pentatonic'));
-  assert.deepEqual(pent[0], [60, 63, 65, 67, 70, 72, 75, 77]);
-  assert.deepEqual(pent[1].slice(0, 4), [67, 70, 72, 75]); // three steps up: degree 3 is G
+  assert.deepEqual(pent[0], [48, 51, 53, 55, 58, 60, 63, 65]);
+  assert.deepEqual(pent[1].slice(0, 4), [55, 58, 60, 63]); // three steps up: degree 3 is G
   assert.ok(keysPads(GRID, 'c minor pentatonic').cells.every((c) => [0, 3, 5, 7, 10].includes(c.note % 12)));
   const chrom = keysPads(GRID, 'c chromatic');
   const rows = notesOf(chrom);
-  assert.deepEqual(rows[0], [60, 61, 62, 63, 64, 65, 66, 67]);
-  assert.deepEqual(rows[1], [63, 64, 65, 66, 67, 68, 69, 70]);
+  assert.deepEqual(rows[0], [48, 49, 50, 51, 52, 53, 54, 55]);
+  assert.deepEqual(rows[1], [51, 52, 53, 54, 55, 56, 57, 58]);
   assert.deepEqual(chrom.cells.filter((c) => c.root).map((c) => c.degree % 12), Array(chrom.cells.filter((c) => c.root).length).fill(0));
 });
 
 test('keys: the octave shifts the whole layout by twelve, and pads past the keyboard are left out', () => {
-  assert.equal(KEYS_ROOT_OCTAVE, 3);
+  assert.equal(KEYS_ROOT_OCTAVE, 2);
   const base = notesOf(keysPads(GRID, C_MINOR, { octave: 0 }));
   const up = notesOf(keysPads(GRID, C_MINOR, { octave: 1 }));
   const down = notesOf(keysPads(GRID, C_MINOR, { octave: -1 }));
-  assert.equal(up[0][0], 72);
-  assert.equal(down[0][0], 48);
+  assert.equal(up[0][0], 60);
+  assert.equal(down[0][0], 36);
   for (let r = 0; r < 3; r++) for (let c = 0; c < 8; c++) {
     assert.equal(up[r][c], base[r][c] + 12);
     assert.equal(down[r][c], base[r][c] - 12);
@@ -109,9 +109,9 @@ test('keys: the octave shifts the whole layout by twelve, and pads past the keyb
 });
 
 test('keys: a scale that names its octave keeps it; a bad name falls back to C major', () => {
-  assert.equal(notesOf(keysPads(GRID, 'f2 minor'))[0][0], 53);
-  assert.equal(notesOf(keysPads(GRID, 'f minor'))[0][0], 65);
-  assert.deepEqual(notesOf(keysPads(GRID, 'no such scale'))[0], [60, 62, 64, 65, 67, 69, 71, 72]);
+  assert.equal(notesOf(keysPads(GRID, 'f3 minor'))[0][0], 65);
+  assert.equal(notesOf(keysPads(GRID, 'f minor'))[0][0], 53);
+  assert.deepEqual(notesOf(keysPads(GRID, 'no such scale'))[0], [48, 50, 52, 53, 55, 57, 59, 60]);
 });
 
 test('keys: the scale is the track\'s own, else the song\'s, else C major', () => {
@@ -185,13 +185,13 @@ test('the table follows the track, the octave, the song scale and what is in foc
   const { off } = keysRig({ scale: null });
   setGlobalScale('f minor');
   setKeysTrack('a', 'pad', { device: PRO, scale: 'f minor', trackId: 't-pad' }); // as its scheduler captures the song's
-  assert.equal(padKeysFor(profileOf(PRO)).table[pad(BOTTOM, 0)], 65);
+  assert.equal(padKeysFor(profileOf(PRO)).table[pad(BOTTOM, 0)], 53);
   feedMidiCC(PRO, 1, BUTTONS.up, 1); // an octave up
   assert.equal(focusKeysOctave(), 1);
-  assert.equal(padKeysFor(profileOf(PRO)).table[pad(BOTTOM, 0)], 77);
+  assert.equal(padKeysFor(profileOf(PRO)).table[pad(BOTTOM, 0)], 65);
   feedMidiCC(PRO, 1, BUTTONS.down, 1);
   feedMidiCC(PRO, 1, BUTTONS.down, 1);
-  assert.equal(padKeysFor(profileOf(PRO)).table[pad(BOTTOM, 0)], 53);
+  assert.equal(padKeysFor(profileOf(PRO)).table[pad(BOTTOM, 0)], 41);
   setFocus({ deck: 'a', at: 4, kind: 'steps', color: null, label: 'x' });
   const none = padKeysFor(profileOf(PRO));
   assert.deepEqual([none.track, none.table.every((n) => n === -1)], ['', true], 'a widget in focus: the pads reach no midikeys()');
@@ -222,7 +222,7 @@ test('the lights tell the host\'s engine once per change, and hand a controller 
   feedMidiCC(PRO, 1, BUTTONS.up, 1);
   lights.tick();
   assert.equal(told.length, 2);
-  assert.equal(told[1][1].table[pad(BOTTOM, 0)], 72);
+  assert.equal(told[1][1].table[pad(BOTTOM, 0)], 60);
   driven = [];
   lights.tick();
   assert.deepEqual(told[2], [PRO, null]);
@@ -262,7 +262,7 @@ test('lights: the side track list stays lit, the picked keys track on', () => {
   const btn = (i) => want.get(`${PRO}|1|${BUTTONS.tracks[i]}`);
   const own = hexToRgb127('#ff8800');
   assert.equal(btn(0).vel, ON_COLOR, 'pad is the picked one');
-  assert.deepEqual(btn(0).rgb, own);
+  assert.deepEqual(btn(0).rgb, dim(own, 0.5), 'half: performance mode is off');
   assert.equal(btn(1).vel, 0, 'drone is listed, dim');
   assert.ok(btn(1).rgb.some(Boolean));
   assert.deepEqual(btn(2), { vel: 0, rgb: [0, 0, 0] }, 'no third track');
@@ -334,8 +334,8 @@ test('two midikeys tracks on one controller: each is picked in turn, and the eng
   const second = picked('drone');
   const again = picked('pad');
   assert.deepEqual([first.track, second.track, again.track], ['tid-pad', 'tid-drone', 'tid-pad']);
-  assert.equal(first.table[pad(BOTTOM, 0)], 60, 'pad: the song\'s C major');
-  assert.equal(second.table[pad(BOTTOM, 0)], 65, 'drone: its own F minor');
+  assert.equal(first.table[pad(BOTTOM, 0)], 48, 'pad: the song\'s C major');
+  assert.equal(second.table[pad(BOTTOM, 0)], 53, 'drone: its own F minor');
   assert.deepEqual(again.table, first.table, 'back on the first, exactly as it was');
   padSch.stop();
   drone.stop();

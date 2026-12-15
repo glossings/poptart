@@ -107,11 +107,11 @@ test('acid(): an option it does not have is said', () => {
   const said = [];
   setPatternWarn((m) => said.push(m));
   try {
-    evalLines('acid("0 1", { density: 0.5 })');
+    evalLines('acid("0 1", { pulses: 3 })');
   } finally {
     setPatternWarn(null);
   }
-  assert.ok(said.some((m) => /no option "density"/.test(m)));
+  assert.ok(said.some((m) => /no option "pulses"/.test(m)));
 });
 
 test('a seeded throw: the same seed is the same row, and a knob moves it without scrambling it', () => {
@@ -234,4 +234,93 @@ test('acid(): .range() and a control read the bar heights, 0 to 1', () => {
 test('acid(): with no song scale it plays C minor from C1', () => {
   core.setGlobalScale(null);
   assert.deepEqual(values(acid('0 0.07 0.15 0.5 1')), [36, 38, 39, 48, 60]);
+});
+
+test('acid({ root, span }): seq\'s - where height 0 plays and how many scale steps height 1 reaches', () => {
+  const notes = (sig, cycle = 0) => sig.stepsForCycle(cycle).filter((e) => e.value != null).map((e) => e.value);
+  core.setGlobalScale(null);
+  // No options: the song's scale root in octave 1, two octaves of the scale - as it always was.
+  assert.deepEqual(notes(acid('0 . 1 .')), [36, 60]);
+  assert.deepEqual(notes(acid('0 0.5 1')), [36, 48, 60]);
+  assert.deepEqual(notes(acid('0 1').scale('a minor')), [45, 69]);
+  core.setGlobalScale('d dorian');
+  assert.deepEqual(notes(acid('0 . 1 .')), [38, 62]);
+  core.setGlobalScale(null);
+  // A root, a span, both - the way seq()'s move its notes.
+  assert.deepEqual(notes(acid('0 . 1 .', { root: 48 })), [48, 72]);
+  assert.deepEqual(notes(acid('0 . 1 .', { span: 7 })), [36, 48]);
+  assert.deepEqual(notes(acid('0 . 1 .', { root: 'c2' })), [48, 72]);
+  assert.deepEqual(notes(acid('0 . 1 .', { root: 'e2', span: 10 })), notes(core.seq('0 . 1 .', { root: 'e2', span: 10 })));
+  assert.deepEqual(notes(acid('0 . 1 .', { root: 'e2', span: 10 })), [53, 70]);
+  // .scale() after it picks again from the same root and span; a default root follows the scale.
+  assert.deepEqual(notes(acid('0 0.5 1', { root: 48, span: 7 }).scale('a minor')), [48, 55, 60]);
+  assert.deepEqual(notes(acid('0 0.5 1', { span: 7 }).scale('a minor')), [45, 52, 57]);
+  // A pattern is read at each note's onset.
+  const p = acid('0 . 1 .', { root: '<36 41>' });
+  assert.deepEqual([0, 1, 2].map((c) => notes(p, c)), [[36, 60], [41, 65], [36, 60]]);
+  // Its heights are still the row's: .range() reads them.
+  assert.deepEqual(values(acid('0 1', { root: 48 }).range(0, 10)), [0, 10]);
+});
+
+test('acid({ root, span }): read from the call, kept in range, said as seq()\'s are, and played from the hand', () => {
+  const said = [];
+  setPatternWarn((line) => said.push(line));
+  try {
+    const { sigs, widgets } = evalLines('acid("0 . 1 .", { root: 48, span: 12 })\nacid("0 . 1 .", { root: 200 })\nacid("0 . 1 .", { span: "<3 5>" })\nacid("0 . 1 .", { root: "x" })\nacid("0 . 1 .", { span: -1.5 })\nacid("0 . 1 .", { pulses: 3 })\nacid("0 . 1 .")', 0);
+    assert.deepEqual(widgets.inputs.map((x) => JSON.parse(JSON.stringify(x.opts))), [{ root: 48, span: 12 }, { root: 127 }, { spanLive: true }, {}, { span: 0 }, {}, {}]);
+    assert.deepEqual(sigs[0].stepsForCycle(0).map((e) => e.value), [48, 68]);
+    assert.deepEqual(sigs[6].stepsForCycle(0).map((e) => e.value), [36, 60]);
+    assert.ok(said.some((l) => /acid\(\{ root \}\) is a MIDI note from 0 to 127 - got 200, using 127/.test(l)), said.join('\n'));
+    assert.ok(said.some((l) => /acid\(\{ root \}\) is a MIDI note from 0 to 127, or a note's name - got "x"/.test(l)), said.join('\n'));
+    assert.ok(said.some((l) => /acid\(\{ span \}\) is a whole number of the scale's steps, from 0 - got -1.5, using 0/.test(l)), said.join('\n'));
+    assert.ok(said.some((l) => /acid\(\) has no option "pulses" \(it has .*root, span/.test(l)), said.join('\n'));
+    // A head slider under the hand plays ahead of the code, until the code is evaluated again.
+    const at = widgets.inputs[0].at;
+    assert.ok(core.setSeqHand('a', at, 'root', 41));
+    assert.deepEqual(sigs[0].stepsForCycle(0).map((e) => e.value), [41, 62]);
+    assert.ok(!core.setSeqHand('a', at, 'pulses', 3));
+    assert.ok(core.setSeqHand('a', at, 'root', null));
+    assert.deepEqual(sigs[0].stepsForCycle(0).map((e) => e.value), [48, 68]);
+  } finally {
+    setPatternWarn(null);
+  }
+});
+
+test('acid({ density, gravity, notes }): the throwing knobs live in the call; the row is what plays', () => {
+  const notes = (sig, cycle = 0) => sig.stepsForCycle(cycle).filter((e) => e.value != null).map((e) => e.value);
+  core.setGlobalScale(null);
+  const row = '0 1 0.5 . 0.25 . 1 .';
+  // They play nothing of their own: the same notes as with none, and .scale() after keeps them.
+  assert.deepEqual(notes(acid(row, { density: 0.6, gravity: 0.3, notes: 4 })), notes(acid(row)));
+  assert.deepEqual(notes(acid('0 . 1 .')), [36, 60]);
+  assert.deepEqual(notes(acid(row, { density: 0.6, notes: 4, root: 48 }).scale('a minor')), notes(acid(row, { root: 48 }).scale('a minor')));
+  const said = [];
+  setPatternWarn((line) => said.push(line));
+  try {
+    const { sigs, widgets } = evalLines([
+      `acid("${row}", { density: 0.6, gravity: 0.3, notes: 4 })`,
+      `acid("${row}", { density: 2 })`,
+      `acid("${row}", { notes: 0 })`,
+      `acid("${row}", { gravity: \"((\" })`,
+      `acid("${row}", { density: knob(0.6, 0, 1) })`,
+      `acid("${row}", { gravity: "<0.2 0.8>" })`,
+      `acid("${row}")`,
+    ].join('\n'), 0);
+    const opts = widgets.inputs.filter((x) => x.kind === 'acid').map((x) => JSON.parse(JSON.stringify(x.opts)));
+    assert.deepEqual(opts[0], { density: 0.6, gravity: 0.3, notes: 4 });
+    assert.deepEqual(opts[1], { density: 1 });
+    assert.deepEqual(opts[2], { notes: 1 });
+    assert.deepEqual(opts[3], {});
+    assert.equal(opts[4].density, 0.6);
+    assert.ok(Number.isFinite(opts[4].densityFrom));
+    assert.equal(opts[5].gravityLive, true);
+    assert.deepEqual(opts[6], {});
+    assert.deepEqual(sigs[0].stepsForCycle(0).map((e) => e.value), sigs[6].stepsForCycle(0).map((e) => e.value));
+    assert.ok(said.some((l) => /acid\(\{ density \}\) is a number from 0 to 1 - got 2, using 1/.test(l)), said.join('\n'));
+    assert.ok(said.some((l) => /acid\(\{ notes \}\) is a number from 1 to 8 - got 0, using 1/.test(l)), said.join('\n'));
+    assert.ok(said.some((l) => /acid\(\{ gravity \}\) is a number from 0 to 1, a signal or a pattern - got "\(\("/.test(l)), said.join('\n'));
+    assert.ok(!said.some((l) => /has no option/.test(l)), said.join('\n'));
+  } finally {
+    setPatternWarn(null);
+  }
 });

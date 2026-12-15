@@ -116,6 +116,29 @@ export function acidPads(steps, freeRows, { scroll = 0, stepScroll = 0, cols = 8
 // and down arrows scroll the notes under them; with fewer, they scroll the whole layout. The left and
 // right arrows move the roll eight steps; the steps above show the sixteen it is in.
 
+// --- pages (seq() and steps()) ---------------------------------------------------------------------
+//
+// A seq() or steps() in focus takes "add page" and "remove page" from the controller: two buttons of
+// its own where the profile has them free (`buttons.addPage`, `buttons.removePage`), else the last two
+// pads of the bottom free row, which the layout then leaves to them.
+
+/** The kinds that take pages from the controller. */
+export const PAGE_KINDS = Object.freeze(['steps', 'seq']);
+
+/**
+ * The page pads of a controller with no page buttons: `{ rows, cells: [{ padRow, col, role }] }` -
+ * `rows` the free rows left to the layout, `role` 'removePage' or 'addPage'. Null when the profile
+ * has the buttons, or there is no second free row to leave the layout.
+ */
+export function pagePads(freeRows, buttons, cols = 8) {
+  if (buttons?.addPage != null || freeRows.length < 2) return null;
+  const padRow = freeRows[freeRows.length - 1];
+  return {
+    rows: freeRows.slice(0, -1),
+    cells: [{ padRow, col: cols - 2, role: 'removePage' }, { padRow, col: cols - 1, role: 'addPage' }],
+  };
+}
+
 /** How many pad rows seq()'s steps take. */
 export const SEQ_PAD_STEP_ROWS = 2;
 
@@ -169,10 +192,10 @@ export function seqPads(steps, freeRows, { scroll = 0, page = 0, cols = 8, span 
 
 /** How many scale steps each row starts above the row below it. */
 export const KEYS_ROW_STEP = 3;
-/** The octave the bottom-left root sits in (this module's c3 = 60), when the scale names none. */
-export const KEYS_ROOT_OCTAVE = DEFAULT_SCALE_OCTAVE;
+/** The octave the bottom-left root sits in (this module's c3 = 60), when the scale names none: an octave under the scale's, c2 = 48. */
+export const KEYS_ROOT_OCTAVE = DEFAULT_SCALE_OCTAVE - 1;
 /** How many octaves the arrows move the layout, down and up from where it starts. */
-export const KEYS_OCTAVE_RANGE = Object.freeze({ min: -4, max: 3 });
+export const KEYS_OCTAVE_RANGE = Object.freeze({ min: -3, max: 4 });
 
 /**
  * The keys on a grid (`{ rows, cols, note(row, col) }`, row 0 the top) for `scale` (a scale name, or
@@ -293,13 +316,43 @@ export function setFocus(f) {
 
 export const focusNow = () => focus;
 
-/** How many steps of its scale the heights of the seq() at `at` reach over, told by the editor. */
-export function setFocusSeqSpan(deck, at, span) {
-  spans.set(`${deck === 'b' ? 'b' : 'a'}:${Number(at)}`, Math.max(0, Math.round(Number(span) || 0)));
+/**
+ * How many steps of its scale the heights of the seq() at `at` reach over, told by the editor, and
+ * `scale`, the scale the line plays in (overdub's keyboard is in it).
+ */
+export function setFocusSeqSpan(deck, at, span, scale = null) {
+  const k = `${deck === 'b' ? 'b' : 'a'}:${Number(at)}`;
+  spans.set(k, Math.max(0, Math.round(Number(span) || 0)));
+  if (scale) seqScales.set(k, String(scale));
   changes++;
 }
+const seqScales = new Map(); // "deck:at" -> the scale a seq() line plays in, as its editor reads it
 /** That span, or two octaves of a mode (14) before the editor has said. */
 export const focusSeqSpan = (deck, at) => spans.get(`${deck === 'b' ? 'b' : 'a'}:${Number(at)}`) ?? 14;
+/** The scale the seq() at `at` plays in, or null before the editor has said. */
+export const focusSeqScale = (deck, at) => seqScales.get(`${deck === 'b' ? 'b' : 'a'}:${Number(at)}`) ?? null;
+
+// Overdub: the seq() in focus played from the keys on the pads as it loops - 'overdub', each note
+// added to its step, or 'overwrite', each note in place of what the step played; null for neither.
+let overdub = null;
+/** 'overdub', 'overwrite' or null: what the keys on the pads do to a seq() in focus. */
+export const overdubOn = () => overdub;
+export function setOverdub(mode) {
+  const m = mode === 'overdub' || mode === 'overwrite' ? mode : null;
+  if (overdub === m) return;
+  overdub = m;
+  changes++;
+}
+
+// Shift, held down on a controller: "device" -> true while it is.
+const shifts = new Set();
+/** Whether Shift is held on `device`. */
+export const shiftHeld = (device) => shifts.has(device);
+export function setShiftHeld(device, on) {
+  if (on) shifts.add(device);
+  else shifts.delete(device);
+  changes++;
+}
 
 /**
  * The height last set from the roll's pads for the seq() in focus (null when none): kept while the
@@ -317,6 +370,15 @@ export function setFocusTracks(deck, list) {
   changes++;
 }
 
+const labelColors = { a: new Map(), b: new Map() }; // per deck: every track's color, by label
+
+/** The color each track of `deck` is drawn in, `{ [label]: "#rrggbb" }`: what a midikeys() track's pad is lit in. */
+export function setFocusTrackColors(deck, map) {
+  const d = deck === 'b' ? 'b' : 'a';
+  labelColors[d] = new Map(Object.entries(map ?? {}).filter(([, c]) => typeof c === 'string'));
+  changes++;
+}
+
 /**
  * Every track with such a widget, deck A's then deck B's - and, given the name of a controller, the
  * tracks playing live from that controller (a midikeys() whose device name it answers to), kind
@@ -329,7 +391,7 @@ export function focusTracks(device = null) {
     for (const t of keysTracks.values()) {
       if (t.deck !== d || !midiDeviceMatches(t.device, device)) continue;
       if (out.some((x) => x.deck === d && x.label === t.label)) continue;
-      out.push({ deck: d, label: t.label, color: null, at: -1, kind: 'keys' });
+      out.push({ deck: d, label: t.label, color: labelColors[d].get(t.label) ?? null, at: -1, kind: 'keys' });
     }
   }
   return out;
@@ -346,6 +408,8 @@ export function setKeysTrack(deck, label, info) {
   else keysTracks.delete(key);
   changes++;
 }
+/** Whether a track plays live from a grid controller (a midikeys() naming one): its pads are the keys, so it is taken over. */
+export const keysOnGrid = () => [...keysTracks.values()].some((t) => !!profileOf(t.device)?.grid);
 export const keysTrackFor = (deck, label) => keysTracks.get(`${deck === 'b' ? 'b' : 'a'}:${label}`) ?? null;
 
 export const focusKeysOctave = () => keysOctave;
@@ -433,11 +497,65 @@ export function setPerformance(on) {
 
 // The pads of performance mode, for a controller's free rows, from the top: the first row holds
 // Randomize (its first pad), Re-roll (the second, a kit only) and the four quantizations (the last
-// four); the second holds the tap pads - one, or for a matrix or a kit one a row (a drum).
+// four); the second holds the tap pad. A kit() or a matrix() is played instead: every free row under
+// the first is its drums (see drumPads), and the first row holds Record too (its third pad) on a
+// controller with no record button of its own (`buttons.record`).
 
 /** The quantizations of a tap, as a fraction of a bar: 1/4, 1/8, 1/16, 1/32. */
 export const PERFORMANCE_QUANTS = Object.freeze([4, 8, 16, 32]);
 let quant = 16;
+/**
+ * Step record: the midikeys() track whose keys write steps now, `{ deck, label }`, or null. Each key let
+ * go writes the next step - the keys held down together one step, a chord - and timing is ignored (see
+ * stepRecordEdge); what a step is written as is the editor's to do (client.js's stepRecordWrite).
+ */
+let stepRec = null;
+const stepHeld = new Set();
+let stepChord = [];
+export const stepRecordTarget = () => stepRec;
+export function setStepRecord(t) {
+  stepRec = t ? { deck: t.deck === 'b' ? 'b' : 'a', label: String(t.label) } : null;
+  stepHeld.clear();
+  stepChord = [];
+  changes++;
+}
+
+/**
+ * A live key on `track` (the host's name for it: the label, `b:`-prefixed on deck B) going down or up,
+ * as it sounded. While step record is on for that track: the notes held together are gathered, and when
+ * the last of them is let go they come back as one step, `{ notes }`, lowest first. Null otherwise.
+ */
+export function stepRecordEdge(track, note, isOn) {
+  if (!stepRec || !Number.isFinite(Number(note))) return null;
+  const key = stepRec.deck === 'b' ? `b:${stepRec.label}` : stepRec.label;
+  if (String(track) !== key) return null;
+  const n = Math.round(Number(note));
+  if (isOn) {
+    stepHeld.add(n);
+    if (!stepChord.includes(n)) stepChord.push(n);
+    return null;
+  }
+  stepHeld.delete(n);
+  if (stepHeld.size || !stepChord.length) return null;
+  const notes = stepChord.sort((a, b) => a - b);
+  stepChord = [];
+  return { notes };
+}
+
+/**
+ * The header capture's quantize, as the editor has it: the number under 1/, 0 for off. The order a
+ * controller's Quantize button steps through them in is CAPTURE_QUANTS.
+ */
+export const CAPTURE_QUANTS = Object.freeze([0, 16, 8, 4]);
+let captureQuant = 16;
+export const captureQuantize = () => captureQuant;
+export function setCaptureQuantize(q) {
+  const n = Number(q) || 0;
+  if (n === captureQuant) return;
+  captureQuant = n;
+  changes++;
+}
+
 /** The quantization of a tap now (the number under 1/): 16 until another is chosen. */
 export const performanceQuant = () => quant;
 export function setPerformanceQuant(q) {
@@ -448,33 +566,94 @@ export function setPerformanceQuant(q) {
 
 /**
  * The pads of performance mode: `{ cells: [{ padRow, col, role, index }] }`, `role` one of 'randomize',
- * 'reroll', 'quant' (`index` its place in PERFORMANCE_QUANTS) and 'tap' (`index` the row of the widget
- * it writes to). `rows` is how many rows a matrix or a kit has.
+ * 'reroll', 'quant' (`index` its place in PERFORMANCE_QUANTS), 'tap' (`index` the row of the widget
+ * it writes to), and for a kit or a matrix 'record' and 'drum' (`index` the drum, its row). `rows` is
+ * how many rows a matrix or a kit has; `buttons` the controller's (a record button of its own leaves
+ * the record pad out).
  */
-export function performancePads(kind, freeRows, { cols = 8, rows = 1 } = {}) {
+export function performancePads(kind, freeRows, { cols = 8, rows = 1, buttons = null } = {}) {
   const cells = [];
   const top = freeRows[0];
-  const taps = freeRows[1];
+  const drums = DRUM_KINDS.includes(kind);
   if (top != null) {
     cells.push({ padRow: top, col: 0, role: 'randomize', index: 0 });
     if (kind === 'kit') cells.push({ padRow: top, col: 1, role: 'reroll', index: 0 });
+    if (drums && buttons?.record == null) cells.push({ padRow: top, col: 2, role: 'record', index: 0 });
     PERFORMANCE_QUANTS.forEach((_, i) => cells.push({ padRow: top, col: cols - PERFORMANCE_QUANTS.length + i, role: 'quant', index: i }));
   }
-  if (taps != null) {
-    const n = kind === 'matrix' || kind === 'kit' ? Math.min(cols, Math.max(1, rows)) : 1;
-    for (let i = 0; i < n; i++) cells.push({ padRow: taps, col: i, role: 'tap', index: i });
-  }
+  if (drums) cells.push(...drumPads(Math.max(1, rows), freeRows.slice(1), cols));
+  else if (freeRows[1] != null) cells.push({ padRow: freeRows[1], col: 0, role: 'tap', index: 0 });
   return { cells };
+}
+
+// --- drums ----------------------------------------------------------------------------------------
+//
+// In performance mode a kit() or a matrix() is a drum grid: a block of pads a drum (a row of it), the
+// first at the bottom left and on to the right, then up, as pads() numbers its pads. The blocks are as
+// large as the rows they have allow: one drum takes them all, two side by side, three or four two by
+// two, five to eight two across and four up, nine to sixteen four by four. A block row that does not
+// divide the rows leaves the extra rows to the lowest blocks. More than sixteen drums, or too few
+// rows for the blocks, is a pad a drum, in the same order.
+
+/** The widgets played as drums in performance mode. */
+export const DRUM_KINDS = Object.freeze(['kit', 'matrix']);
+
+/** How the blocks of `n` drums are laid out: `[across, up]`. */
+export function drumBlockShape(n) {
+  if (n <= 1) return [1, 1];
+  if (n <= 2) return [2, 1];
+  if (n <= 4) return [2, 2];
+  if (n <= 8) return [2, 4];
+  if (n <= 16) return [4, 4];
+  return null;
+}
+
+/**
+ * The pads of `n` drums over pad rows `rows` (top to bottom), `cols` wide: `[{ padRow, col, role:
+ * 'drum', index }]`, `index` the drum. A drum that does not fit has no pads.
+ */
+export function drumPads(n, rows, cols = 8) {
+  const out = [];
+  const R = rows.length;
+  if (!R || !(n >= 1)) return out;
+  let shape = drumBlockShape(n);
+  if (!shape || shape[0] > cols || shape[1] > R) shape = [cols, R]; // a pad a drum
+  const [across, up] = shape;
+  // block row j from the bottom: its height, the extra rows to the lowest
+  const base = Math.floor(R / up);
+  const extra = R % up;
+  let bottom = R; // the place in `rows` under the block row being laid
+  for (let j = 0; j < up; j++) {
+    const h = base + (j < extra ? 1 : 0);
+    for (let k = 0; k < across; k++) {
+      const index = j * across + k;
+      if (index >= n) continue;
+      const c0 = Math.round((k * cols) / across);
+      const c1 = Math.round(((k + 1) * cols) / across);
+      for (let r = bottom - h; r < bottom; r++) for (let col = c0; col < c1; col++) out.push({ padRow: rows[r], col, role: 'drum', index });
+    }
+    bottom -= h;
+  }
+  return out;
+}
+
+/** Whether recording is armed: a drum hit is written into its row, as a tap is. */
+let recording = false;
+export const performanceRecording = () => recording;
+export function setPerformanceRecording(on) {
+  if (recording === !!on) return;
+  recording = !!on;
+  changes++;
 }
 
 /**
  * The cell a tap writes: `heard` is where the row is heard - `{ col, frac, len }`, its cell, how far
- * through that cell, and its length - and `len` the length of the row tapped on (a drum's). The row is
- * a bar: the place in it is snapped to the nearest 1/`q` of it, then to the nearest cell (a 1/`q` finer
- * than the cells is just the cell).
+ * through that cell, and its length - and `len` the length of the row tapped on (a drum's). A page of
+ * the row is a bar (the whole row, on one page): the place in it is snapped to the nearest 1/`q` of
+ * the bar, then to the nearest cell (a 1/`q` finer than the cells is just the cell).
  */
-export function tapCell(heard, len, q = quant) {
+export function tapCell(heard, len, q = quant, pages = 1) {
   const at = ((heard.col + heard.frac) / heard.len) * len; // in cells of the row tapped on
-  const unit = len / q; // a grid finer than the cells is the cells
+  const unit = len / Math.max(1, Math.round(Number(pages) || 1)) / q; // a grid finer than the cells is the cells
   return Math.round(unit > 1 ? Math.round(at / unit) * unit : at) % len;
 }

@@ -546,7 +546,8 @@ export function createStorage(store, { meta = globalThis, now = () => Date.now()
     writeLibrary: (doc) => libraryInTurn(async () => {
       const src = doc && typeof doc === 'object' ? doc : {};
       const held = src.tracks === undefined ? ((await readLibraryRaw())?.tracks ?? []) : src.tracks;
-      const clean = normalizeLibrary({ ...src, tracks: held });
+      const heldTags = src.tagDefs === undefined ? ((await readLibraryRaw())?.tagDefs ?? []) : src.tagDefs;
+      const clean = normalizeLibrary({ ...src, tracks: held, tagDefs: heldTags });
       await write(LIBRARY_KEY, JSON.stringify(clean, null, 2));
       return hydrateLibrary(clean);
     }),

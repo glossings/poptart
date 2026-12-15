@@ -429,6 +429,21 @@ export function createDesk({ patternCore, engine, transport, songSync, linkSync,
     return s.manualRate;
   }
 
+  // A synced deck following someone else's grid: its tempo slider sits on the rate it plays at,
+  // so the handover and the first touch start from there (see the desktop's songMirrorSlider).
+  function songMirrorSlider(deck) {
+    const s = songDecks[deck];
+    if (!s?.sync || !s.bpm || deck === songMasterDeck) return;
+    if (!s.playing && !othersPlaying(deck) && mixState.tempoOverride == null) return; // about to take the grid itself
+    const rate = songSync.syncRate(transport.cps * 240, s.bpm, songOctave(deck));
+    if (rate == null) return;
+    const t = mixState.deckTempo[deck];
+    const pct = (rate - 1) * 100;
+    if (Math.abs(pct) > t.range) t.range = DECK_TEMPO_RANGES.find((r) => r >= Math.abs(pct)) ?? DECK_TEMPO_RANGES.at(-1);
+    t.frac = Math.max(-1, Math.min(1, pct / t.range));
+    s.manualRate = Math.min(songSync.RATE_MAX, Math.max(songSync.RATE_MIN, rate));
+  }
+
   function songOctave(deck) {
     const s = songDecks[deck];
     if (!s || !s.bpm) return 1;
@@ -445,7 +460,10 @@ export function createDesk({ patternCore, engine, transport, songSync, linkSync,
     const takes = !!(heir?.playing && heir.sync && heir.bpm);
     songMasterOctave = takes ? songOctave(to) : 1;
     songMasterDeck = takes ? to : null;
-    if (takes) songApplyRate(to);
+    if (takes) {
+      songApplyRate(to);
+      songClockToGrid(to); // a deck nudged into line takes the grid where it is
+    }
     return songMasterDeck;
   }
 
@@ -457,6 +475,7 @@ export function createDesk({ patternCore, engine, transport, songSync, linkSync,
   function songApplyRate(deck) {
     const s = songDecks[deck];
     if (!s) return;
+    songMirrorSlider(deck);
     const eff = songSync.effectiveRate(songBaseRate(deck), s.nudge, s.bend ?? 0, mixState.deckTempo[deck].range);
     if (eff === s.rate) return;
     const tid = trackIdOf(SONG_KEYS[deck]);
@@ -484,12 +503,15 @@ export function createDesk({ patternCore, engine, transport, songSync, linkSync,
     if (hold !== undefined) {
       s.nudge = Math.sign(Number(hold) || 0);
       songApplyRate(deck);
+      if (!s.nudge) songClockToGrid(deck); // let go: the room's bars follow the grid-holder
     }
     const dir = Math.sign(Number(jog) || 0);
     if (dir) {
       const to = Math.min(Math.max(0, songPlayheadSec(deck) + (s.bpm ? (60 / s.bpm) * mixState.deckJog[deck].beats : 0.1) * dir), s.duration);
-      if (s.playing) songSeekPlaying(deck, to);
-      else s.posSec = to;
+      if (s.playing) {
+        songSeekPlaying(deck, to);
+        songClockToGrid(deck);
+      } else s.posSec = to;
     }
     mixNotify();
     return { deck, nudge: s.nudge, pos: s.posSec, rate: s.rate };
@@ -1096,6 +1118,31 @@ export function createDesk({ patternCore, engine, transport, songSync, linkSync,
     }
   }
 
+  // The room's bar lines put back under the song holding the grid once a nudge, jog or bend lets
+  // go, or when a deck nudged into line inherits the grid (see the desktop's songClockToGrid).
+  function songClockToGrid(deck) {
+    const s = songDecks[deck];
+    if (transport.paused || deck !== songMasterDeck) return 0;
+    if (!s?.playing || !s.sync || !s.bpm) return 0;
+    const t = now();
+    if (t < s.startSec) return 0;
+    const o = other(deck);
+    if (!songDecks[o] && deckAudible(o) && deckLive[o].sync) return 0;
+    const want = songSync.gridPhase(songPlayheadSec(deck, t), songGridBpm(deck), s.anchorSec);
+    const at = transport.cycleAt(t);
+    let off = want - (at - Math.floor(at));
+    off -= Math.round(off);
+    if (Math.abs(off) < 1e-6) return 0;
+    const before = Object.fromEntries(DECKS.map((d) => [d, deckClocks[d].cycleAt(t)]));
+    transport.shiftCycles(off);
+    for (const d of DECKS) {
+      const moved = deckClocks[d].cycleAt(t) - before[d];
+      if (moved) for (const sch of deckSchedulers(d)) sch.relocate(moved);
+    }
+    mixNotify();
+    return off;
+  }
+
   function clockTakeLeaderPlace(forDeck) {
     if (transport.paused || !mixState.dj) return 0;
     const lead = deckLeader();
@@ -1570,12 +1617,16 @@ export function createDesk({ patternCore, engine, transport, songSync, linkSync,
       const step = songSync.bendStep(st.carry, revs, dt);
       st.carry = step.carry;
       s.bend = step.bend;
-      if (!revs && !step.carry && !step.bend) {
+      const done = !revs && !step.carry && !step.bend;
+      if (done) {
         clearInterval(st.timer);
         st.timer = null;
       }
       if (s === deckLive[deck]) deckClockApply(deck);
-      else songApplyRate(deck);
+      else {
+        songApplyRate(deck);
+        if (done) songClockToGrid(deck); // the platter let go: the room's bars follow the grid-holder
+      }
       mixNotify(); // the pane's rate readout follows the bend (throttled like every desk frame)
     }, SONG_BEND_FLUSH_MS);
   }

@@ -648,6 +648,9 @@ function install(E) {
     const retrig = isInt(msg[11] ?? 0);
     // 1: the bare `vel`, a velocity latch (poptart_vel) rather than an ADSR.
     const latch = isInt(msg[12] ?? 0);
+    // 1: a rhythm's env() (pattern-core's Sig#env), opened by its hits ('/poptart/gateParamEnv')
+    // rather than the notes - poptart_env_hits, whose gate the notes' messages do not name.
+    const hits = isInt(msg[13] ?? 0);
     E.fork(async () => {
       const track = E.builtTrack(key) ?? await E.awaitTrack(key);
       if (track == null) {
@@ -661,7 +664,7 @@ function install(E) {
           let existing = track.envs.get(envKey);
           // A latch steps once a note, so a control bus is all it needs, on any control.
           const atAudio = target.mapAudio != null && latch === 0;
-          if (existing != null && ((existing.audio ?? false) !== atAudio || (existing.latch ?? 0) !== latch)) {
+          if (existing != null && ((existing.audio ?? false) !== atAudio || (existing.latch ?? 0) !== latch || (existing.hits ?? 0) !== hits)) {
             // A plugin swapped for a native device or back: this envelope starts over on the right bus.
             // An envelope turned into a latch or back is another synth altogether.
             existing.synth.free();
@@ -682,18 +685,34 @@ function install(E) {
             existing.synth.set('atk', atk, 'dec', dec, 'sus', sus, 'rel', rel, 'curve', curve, 'lo', lo, 'hi', hi, 'retrig', retrig);
           } else {
             const bus = atAudio ? Bus.audio(S, 2) : Bus.control(S, 1);
-            const envSynth = Synth.new(S, latch === 1 ? 'poptart_vel' : atAudio ? 'poptart_env_ar' : 'poptart_env',
+            // One the notes gate is born open while notes are held; one a rhythm's hits gate, closed.
+            const def = latch === 1 ? 'poptart_vel' : `poptart_env${hits === 1 ? '_hits' : ''}${atAudio ? '_ar' : ''}`;
+            const envSynth = Synth.new(S, def,
               ['out', bus.index, 'atk', atk, 'dec', dec, 'sus', sus, 'rel', rel, 'curve', curve, 'lo', lo, 'hi', hi,
-                'retrig', retrig, 'gate', track.held > 0 ? 1 : 0],
+                'retrig', retrig, 'gate', track.held > 0 && hits === 0 ? 1 : 0],
               track.group, 'addToHead');
             E.dropRamp(key, track, envKey);
             if (atAudio) target.mapAudio(bus, 1, 0); else target.map(bus);
-            track.envs.set(envKey, { synth: envSynth, bus, index, audio: atAudio, latch });
+            track.envs.set(envKey, { synth: envSynth, bus, index, audio: atAudio, latch, hits });
           }
         }
       }
       if (E.isTrack(track)) E.tellMods(track);
     });
+  });
+
+  // One edge of a rhythm's env() (see setParamEnv's `hits`): msg[4] 1 opens it at its hit's onset,
+  // 0 closes it at the hit's end, in a timestamped bundle as a note is (see poptart.scd).
+  E.on('/poptart/gateParamEnv', (msg) => {
+    const key = String(msg[1]);
+    const slot = isInt(msg[2]);
+    const paramName = String(msg[3]);
+    const on = isInt(msg[4]);
+    const latency = Number(msg[5]);
+    const track = E.tracks.get(key);
+    const entry = E.isTrack(track) ? track.envs.get(`slot${slot}_${paramName}`) : null;
+    if (entry == null || (entry.hits ?? 0) !== 1) return;
+    E.bundleNow(latency, () => (on === 1 ? entry.synth.set('hit', 1, 't_rehit', 1) : entry.synth.set('hit', 0)));
   });
 
   // Unmapping a channel control (slot -1) also resets it to its neutral value.

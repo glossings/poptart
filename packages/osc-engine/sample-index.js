@@ -334,6 +334,17 @@ class SampleIndex {
   reshuffle(kitPaths, { k = 8, rng = Math.random } = {}) {
     return sm.mapReshuffle(kitPaths.map((p) => path.resolve(String(p))), (p) => this.neighbors(p, k), { rng });
   }
+
+  /**
+   * A fresh kit: one file per drum type the map has inferred, in KIT_TYPES order, each a random
+   * member of its type, drawn from different folders where it can be. Types with no members are
+   * skipped and named in `missing`. `rng` is injectable so a test can pin the outcome.
+   * @returns {{ kit: string[], types: string[], missing: string[] }}
+   */
+  newKit({ types, rng = Math.random } = {}) {
+    const { picks, types: found, missing } = sm.mapNewKit(this.map, { types: types ?? sm.KIT_TYPES, rng });
+    return { kit: picks.map((i) => this.map.paths[i]), types: found, missing };
+  }
 }
 
 module.exports = { SampleIndex, defaultCacheFile };

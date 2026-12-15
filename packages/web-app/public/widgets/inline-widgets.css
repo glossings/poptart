@@ -50,16 +50,16 @@
 
 /* Learn mode: every control a MIDI controller can move is a target; the one waiting for the
    hardware pulses. The border only changes its style and color, so nothing moves. */
-body.iw-learn .CodeMirror-widget .iw-slider,
-body.iw-learn .CodeMirror-widget .iw-knob,
-body.iw-learn .CodeMirror-widget .iw-toggle,
-body.iw-learn .CodeMirror-widget .iw-button,
-body.iw-learn .iw-xy .iw-pad {
+body.iw-learn .CodeMirror-widget .iw-slider:not(.iw-learn-off):not(.iw-learn-off *),
+body.iw-learn .CodeMirror-widget .iw-knob:not(.iw-learn-off):not(.iw-learn-off *),
+body.iw-learn .CodeMirror-widget .iw-toggle:not(.iw-learn-off):not(.iw-learn-off *),
+body.iw-learn .CodeMirror-widget .iw-button:not(.iw-learn-off):not(.iw-learn-off *),
+body.iw-learn .iw-xy .iw-pad:not(.iw-learn-off):not(.iw-learn-off *) {
   cursor: crosshair;
   border-style: dashed;
   border-color: #c678dd;
 }
-body.iw-learn .iw-pads .iw-pad-grid,
+body.iw-learn .iw-pads .iw-pad-grid:not(.iw-learn-off):not(.iw-learn-off *),
 body.iw-learn .CodeMirror-widget .iw-learning,
 body.iw-learn .iw-xy.iw-learning .iw-pad,
 body.iw-learn .iw-pads.iw-learning .iw-pad-grid {
@@ -68,18 +68,34 @@ body.iw-learn .iw-pads.iw-learning .iw-pad-grid {
   animation: iw-learn 0.9s ease-in-out infinite alternate;
 }
 /* ...and a row of cells or bars, which has no border of its own to change: an outline round it. */
-body.iw-learn .iw-fold.iw-steps .iw-cells,
-body.iw-learn .iw-fold.iw-matrix .iw-matrix,
-body.iw-learn .iw-fold.iw-sliders .iw-bars {
+body.iw-learn .iw-fold:not(.iw-learn-off).iw-steps .iw-cells,
+body.iw-learn .iw-fold:not(.iw-learn-off).iw-matrix .iw-matrix,
+body.iw-learn .iw-fold:not(.iw-learn-off).iw-sliders .iw-bars {
   cursor: crosshair;
   outline: 1px dashed #c678dd;
   outline-offset: 2px;
+}
+/* ...and a widget's head slider an option is written by, which learn makes a knob() - or learns the
+   knob() already driving it, which leaves it to no hand but learn's. */
+body.iw-learn .iw-learnable.disabled:not(.iw-learn-off *) {
+  pointer-events: auto;
+}
+body.iw-learn .iw-learnable:not(.iw-learn-off *) {
+  cursor: crosshair;
+  outline: 1px dashed #c678dd;
+  outline-offset: 1px;
 }
 body.iw-learn .iw-fold.iw-learning .iw-cells,
 body.iw-learn .iw-fold.iw-learning .iw-matrix,
 body.iw-learn .iw-fold.iw-learning .iw-bars {
   outline-style: solid;
   animation: iw-learn 0.9s ease-in-out infinite alternate;
+}
+/* ...and the open track's device window is: each of its controls is one to learn. */
+body.iw-learn.iw-learn-perf .device-widget:not(.driven) {
+  cursor: crosshair;
+  outline: 1px dashed #c678dd;
+  outline-offset: 2px;
 }
 @keyframes iw-learn {
   from { box-shadow: 0 0 0 1px #c678dd; }
@@ -321,6 +337,16 @@ body.iw-learn .iw-fold.iw-learning .iw-bars {
 }
 .iw-acid-notes .iw-cell.on {
   background: var(--bg);
+}
+/* A stack's lower heights: a notch across its bar at each. */
+.iw-seq-stack {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  margin-bottom: -1px;
+  background: var(--bg);
+  pointer-events: none;
 }
 /* A tied step goes on from the step before: its bar drawn fainter, as part of that note. */
 .iw-acid-notes .iw-cell.tie .iw-acid-fill {
@@ -618,4 +644,29 @@ body:not(.iw-learn) .iw-bound.iw-fold.iw-acid {
 }
 .iw-switcher-off {
   opacity: 0.4;
+}
+
+/* The first step of each page after the first (seq()'s and steps()' { pages }): a line in the gap
+   before it, drawn over the gap so nothing moves. */
+.iw-cells .iw-cell.page,
+.iw-acid-ruler .iw-cell.page {
+  position: relative;
+  overflow: visible;
+}
+.iw-cells .iw-cell.page::before,
+.iw-acid-ruler .iw-cell.page::before {
+  content: '';
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  left: -3px;
+  width: 1px;
+  background: var(--text-dim);
+  pointer-events: none;
+}
+.iw-cells .iw-cell.page.beat::before {
+  left: calc(var(--iw-cell) / -4 - 2px);
+}
+.iw-acid-ruler .iw-cell.page.beat::before {
+  left: calc(var(--iw-bar-w) / -4 - 2px);
 }

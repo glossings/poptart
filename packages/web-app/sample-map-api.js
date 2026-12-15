@@ -120,6 +120,14 @@ function createSampleMapApi({ settings, saveSettings, index = new SampleIndex(),
       const out = index.reshuffle(kit);
       return { status: 200, body: { kit: out, points: out.map((p) => index.pointOf(p)) } };
     },
+
+    // Body: { types?: string[] }. A fresh kit, one file per type in order; `missing` names the
+    // types the map has no sound for.
+    'POST /api/sampleMap/newKit': async (body) => {
+      const opts = Array.isArray(body?.types) ? { types: body.types.map(String) } : {};
+      const out = index.newKit(opts);
+      return { status: 200, body: { ...out, points: out.kit.map((p) => index.pointOf(p)) } };
+    },
   };
 
   return { routes, start, index };

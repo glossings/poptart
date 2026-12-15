@@ -303,5 +303,9 @@ export function createWebSampleMap({ core, store = null, packs, bytesOf, decode,
       const named = kit.map((p) => { const at = splitPoint(p); return at ? pointPath(at.pack, at.file) : String(p); });
       return core.mapReshuffle(named, (p) => this.neighbors(p, k), { rng });
     },
+    newKit({ types = core.KIT_TYPES, rng = Math.random } = {}) {
+      const { picks, types: found, missing } = core.mapNewKit(map, { types, rng });
+      return { kit: picks.map((i) => map.paths[i]), types: found, missing };
+    },
   };
 }

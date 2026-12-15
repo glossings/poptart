@@ -6607,8 +6607,9 @@ class Adsr {
 // beat falls - so it is on the grid whatever is playing through it. Played by another track's
 // notes (`.fx("Ducker").midi("kick")`) it dips on each note instead, at the note's own sample,
 // which is the way to duck to a kick exactly without listening for it. With a sidechain patched
-// in (`.audio("kick")`) it triggers on that signal's transients. Trigger dips it each time it
-// rises past a half - `.param("Trigger", button())` - and setting it stops the clock dipping on its
+// in (`.audio("kick")`) it triggers on that signal's transients. Trigger dips it too: a rhythm
+// on each hit, timed as a note is, and anything else each time it rises past a half -
+// `.param("Trigger", button())` - and setting it stops the clock dipping on its
 // own, as a route of notes does. Either way the shape is the thing: a curve from the dip's floor back up to full over the
 // length set, which is what a sidechain compressor's release does with far less to set.
 
@@ -6650,7 +6651,7 @@ const DUCKER = defineDevice({
     { id: 'threshold', name: 'Threshold', min: -60, max: 0, default: -24, unit: 'dB',
       description: 'The level a sidechained signal has to reach to trigger the dip. Notes trigger it whatever their level.' },
     { id: 'trigger', name: 'Trigger', min: 0, max: 1, default: 0, ui: 'button', saved: false,
-      description: 'Starts a dip each time it rises past a half. Set, it stops the clock dipping on its own.' },
+      description: 'Starts a dip: a rhythm on each hit, anything else each time it rises past a half. Set, it stops the clock dipping on its own.' },
   ],
   figures: [
     {
@@ -8506,7 +8507,8 @@ class GrainEchoProcessor {
 // or put an env() or lfo() on it, and the response smooths whatever arrives. With notes routed
 // in (`.fx("LPG").midi("lead")`), each note STRIKES it: a few milliseconds of drive, as high as
 // Level times the note's velocity, and then it closes on its own over Decay. Trigger strikes it
-// the same way each time it rises past a half - `.param("Trigger", button())` - and setting it
+// the same way: a rhythm on it on each hit, timed as a note is - `.param("Trigger", seq("0 . 0 0"))`
+// - and anything else each time it rises past a half - `.param("Trigger", button())`. Setting it
 // rests the gate closed between strikes, as a route of notes does.
 //
 // Translated line for line into native/devices/own/lpg.cc for the desktop, and held to it by
@@ -8550,7 +8552,7 @@ const LPG = defineDevice({
   notes: true,
   params: [
     { id: 'level', name: 'Level', min: 0, max: 1, default: 1,
-      description: 'How far open the gate is. With notes routed in with .midi(), how far each note strikes it open, times its velocity; with Trigger set, how far each press does.' },
+      description: 'How far open the gate is. With notes routed in with .midi(), how far each note strikes it open, times its velocity; with Trigger set, how far each strike does.' },
     { id: 'decay', name: 'Decay', min: 0.02, max: 5, default: 0.4, unit: 's', curve: 'pow', curveExp: 2,
       description: 'How long the gate takes to close. The end of the close is slower than the start.' },
     { id: 'mode', name: 'Mode', default: 0, options: [...LPG_MODES], rate: 'k',
@@ -8559,7 +8561,7 @@ const LPG = defineDevice({
       description: 'A peak at the cutoff, which rings as the gate closes.' },
     { id: 'output', name: 'Output', min: -24, max: 24, default: 0, unit: 'dB' },
     { id: 'trigger', name: 'Trigger', min: 0, max: 1, default: 0, ui: 'button', saved: false,
-      description: 'Strikes the gate open each time it rises past a half. Set, it rests the gate closed between strikes.' },
+      description: 'Strikes the gate open: a rhythm on each hit, anything else each time it rises past a half. Set, it rests the gate closed between strikes.' },
   ],
   presets: LPG_PRESETS,
 });

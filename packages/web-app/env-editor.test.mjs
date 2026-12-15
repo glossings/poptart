@@ -78,14 +78,19 @@ function fakeCm(text) {
 function panelOn(ed, code) {
   const evals = [];
   const names = ['envModDescriptor', 'envModCall', 'envModRead', 'envModValues', 'envModFixedText', 'envModFigureData',
-    'envModSend', 'envModPreview', 'envModWriteLive', 'envModRepaint', 'envModCommit'];
-  const api = new Function('envctlMod', 'deckEvalSoon', 'closeEnvModEditor', 'evalEditor', 'ed', 'mods', `
+    'envModSend', 'envModPreview', 'envModWriteLive', 'envModRepaint', 'envModCommit', 'envMoveRange', 'envModReportMoves'];
+  const moves = [];
+  const api = new Function('envctlMod', 'deckEvalSoon', 'closeEnvModEditor', 'evalEditor', 'ed', 'mods', 'moves', `
     let envModCM = ed;
     let envModWriting = false;
     const envModEvalSoon = { timer: null, ed: null };
     const ENV_MOD_EVAL_DEBOUNCE_MS = 0;
     const ENV_MOD_LIVE_MS = 0;
+    const deckOfCM = () => 'a';
+    const api = (method, path, body) => { moves.push([path, body]); };
+    const envMoveOpenRanges = new Map();
     ${grabStatement('ENV_MOD_FIELDS')}
+    ${SRC.slice(SRC.indexOf('const ENV_MOVE_RANGES = '), SRC.indexOf('};\n', SRC.indexOf('const ENV_MOVE_RANGES = ')) + 2)}
     ${names.map(grab).join('\n')}
     let envModState = null;
     return {
@@ -99,8 +104,8 @@ function panelOn(ed, code) {
       values: envModValues,
       state: () => envModState,
     };
-  `)(envctl, (slot, which) => evals.push(which), () => {}, (which) => evals.push(which), ed, { buildFigures, denormalize });
-  return { ...api, evals, start: code.indexOf('env(') };
+  `)(envctl, (slot, which) => evals.push(which), () => {}, (which) => evals.push(which), ed, { buildFigures, denormalize }, moves);
+  return { ...api, evals, moves, start: code.indexOf('env(') };
 }
 
 for (const deck of ['a', 'b']) {
@@ -121,6 +126,8 @@ for (const deck of ['a', 'b']) {
     assert.ok(panel.evals.length && panel.evals.every((x) => x === ed), 'the deck the call is in is the one re-evaluated');
     assert.equal(other.text, code, 'and nothing else is touched');
     assert.equal(panel.state().draft, null);
+    // Each frame is kept for the header's capture, over the range its take is written on.
+    assert.deepEqual(panel.moves[0], ['/api/envMove', { deck: 'a', at: panel.start, moves: [{ key: 'release', value: 0.75, curve: 'pow', curveExp: 3, min: 0, max: 10 }] }]);
   });
 }
 

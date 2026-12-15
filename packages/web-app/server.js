@@ -632,6 +632,25 @@ function songBaseRate(deck) {
   return s.manualRate;
 }
 
+// A synced deck following someone else's grid plays at the rate the room needs, so its tempo
+// slider sits there too - from the moment it is loaded, not only once it leads. Left where it was,
+// the slider lied about the deck's tempo, and the first touch after it inherited the lead set the
+// room to the deck's own bpm times that stale position: a jump back to its native tempo, live.
+// With the slider on the rate it plays at, the handover and the first touch both start from where
+// the deck is. A range too narrow to show that rate widens to the first that can.
+function songMirrorSlider(deck) {
+  const s = songDecks[deck];
+  if (!s?.sync || !s.bpm || !transport || deck === songMasterDeck) return;
+  if (!s.playing && !othersPlaying(deck) && mixState.tempoOverride == null) return; // about to take the grid itself
+  const rate = songSync.syncRate(transport.cps * 240, s.bpm, songOctave(deck));
+  if (rate == null) return;
+  const t = mixState.deckTempo[deck];
+  const pct = (rate - 1) * 100;
+  if (Math.abs(pct) > t.range) t.range = DECK_TEMPO_RANGES.find((r) => r >= Math.abs(pct)) ?? DECK_TEMPO_RANGES.at(-1);
+  t.frac = Math.max(-1, Math.min(1, pct / t.range));
+  s.manualRate = Math.min(songSync.RATE_MAX, Math.max(songSync.RATE_MIN, rate));
+}
+
 // The tempo ratio a deck's sync is riding (0.5 | 1 | 2 - song tempo over clock tempo; see
 // songSync.syncOctave), and the bpm its GRID counts in at that ratio: a 70 bpm song running
 // half-time under a 140 clock is aligned as a 140 - its eighths are the clock's beats, its
@@ -680,7 +699,10 @@ function songHandGridOver(deck) {
   const takes = !!(heir?.playing && heir.sync && heir.bpm);
   songMasterOctave = takes ? songOctave(to) : 1; // read BEFORE the flag moves, or it reads as pinned
   songMasterDeck = takes ? to : null;
-  if (takes) songApplyRate(to);
+  if (takes) {
+    songApplyRate(to);
+    songClockToGrid(to); // a deck nudged into line takes the grid where it is, not where the clock was
+  }
   return songMasterDeck;
 }
 
@@ -701,7 +723,8 @@ function songSendRate(deck) {
 function songApplyRate(deck) {
   const s = songDecks[deck];
   if (!s) return;
-  const eff = songSync.effectiveRate(songBaseRate(deck), s.nudge, s.bend ?? 0, mixState.deckTempo[deck].range);
+  songMirrorSlider(deck);
+  const eff =songSync.effectiveRate(songBaseRate(deck), s.nudge, s.bend ?? 0, mixState.deckTempo[deck].range);
   if (eff === s.rate) return;
   if (s.playing && engine && engine.getTime() >= s.startSec) {
     const now = engine.getTime();
@@ -768,6 +791,7 @@ function songNudge(deck, { hold, jog }) {
   if (hold !== undefined) {
     s.nudge = Math.sign(Number(hold) || 0);
     songApplyRate(deck);
+    if (!s.nudge) songClockToGrid(deck); // let go: the room's bars follow the grid-holder
   }
   const dir = Math.sign(Number(jog) || 0);
   if (dir) {
@@ -778,6 +802,7 @@ function songNudge(deck, { hold, jog }) {
       s.startSec = engine.getTime();
       s.servo = 0;
       songArmTimers(deck);
+      songClockToGrid(deck);
     } else {
       s.posSec = to;
     }
@@ -1071,12 +1096,16 @@ function songBend(deck, ticks, ticksPerRev = songSync.JOG_TICKS_PER_REV) {
     const step = songSync.bendStep(st.carry, revs, dt);
     st.carry = step.carry;
     s.bend = step.bend;
-    if (!revs && !step.carry && !step.bend) {
+    const done = !revs && !step.carry && !step.bend;
+    if (done) {
       clearInterval(st.timer);
       st.timer = null;
     }
     if (s === deckLive[deck]) deckClockApply(deck);
-    else songApplyRate(deck);
+    else {
+      songApplyRate(deck);
+      if (done) songClockToGrid(deck); // the platter let go: the room's bars follow the grid-holder
+    }
     mixNotify(); // the pane's rate readout follows the bend (throttled like every desk frame)
   }, SONG_BEND_FLUSH_MS);
 }
@@ -3674,6 +3703,45 @@ function clockFollowSong({ adopt = false } = {}) {
 }
 
 /**
+ * The room's bar lines put back under the song holding the grid. A nudge, a jog or a platter bend
+ * moves a song against the clock, and the place it gains is kept on purpose - that is what
+ * beatmatching by hand IS. But the clock is what every later start lands on: left where it was,
+ * a song nudged into line and then handed the grid (or the grid-holder nudged itself) had every
+ * next record starting on the bar lines the room had BEFORE the nudge (reported 2026-12-12).
+ * So once the hand lets go, the clock moves to where the grid-holder's bars actually are, by the
+ * shortest way round (never more than half a bar).
+ *
+ * Left alone when moving it would be heard: a Link session or MIDI clock riding the room, or the
+ * other deck playing code to it in sync. A song on the other deck is not carried by the clock
+ * once it has started, so it does not move.
+ * Returns how far the room moved, in cycles.
+ */
+function songClockToGrid(deck) {
+  const s = songDecks[deck];
+  if (!engine || !transport || transport.paused || deck !== songMasterDeck) return 0;
+  if (!s?.playing || !s.sync || !s.bpm) return 0;
+  if ((linkState.enabled && linkState.peers) || midiClockActive) return 0;
+  const now = engine.getTime();
+  if (now < s.startSec) return 0; // a start not heard yet already stands on the clock
+  const other = deck === 'a' ? 'b' : 'a';
+  if (!songDecks[other] && deckAudible(other) && deckLive[other].sync) return 0;
+  const want = songSync.gridPhase(songPlayheadSec(deck, now), songGridBpm(deck), s.anchorSec);
+  const at = transport.cycleAt(now);
+  let off = want - (at - Math.floor(at));
+  off -= Math.round(off); // the shortest way round: within half a bar
+  if (Math.abs(off) < 1e-6) return 0;
+  const before = Object.fromEntries(['a', 'b'].map((d) => [d, deckClocks[d] ? deckClocks[d].cycleAt(now) : 0]));
+  transport.shiftCycles(off);
+  for (const d of ['a', 'b']) {
+    const moved = deckClocks[d] ? deckClocks[d].cycleAt(now) - before[d] : 0;
+    if (moved) for (const sch of deckSchedulers(d)) sch.relocate(moved);
+  }
+  syncEngineClock('rebase');
+  mixNotify();
+  return off;
+}
+
+/**
  * The room's clock onto the place of the deck leading it, before `forDeck` comes in. A nudge or a
  * jog moves one deck against the room - which is the gesture's whole use while another deck is
  * playing, and leaves the room somewhere nobody is once that deck is the only one: the next deck
@@ -4637,7 +4705,8 @@ function wireEngine() {
   // files it on a deck's clock when asked (pattern-core's motion.mjs). A stopped deck has no
   // position for a move to land on.
   patternCore.setMotionClock({
-    now: () => engine.getTime(),
+    // No engine (a restart for a new audio device): no time, and every reader skips the moment.
+    now: () => (engine ? engine.getTime() : NaN),
     cycleAt: (deck, sec) => {
       const c = clockOf(deck);
       return c.paused ? null : c.cycleAt(sec);
@@ -4860,7 +4929,7 @@ function extendStringPrototype(core) {
   const METHODS = [
     'add', 'sub', 'mul', 'div', 'mod', 'round', 'abs', 'floor', 'ceil', 'clamp',
     'gte', 'gt', 'lte', 'lt', 'eq', 'neq', 'when', 'hold', 'seg', 'segment', 'scale', 'range', 'synth', 'fx', 'param',
-    'gain', 'postgain', 'pan', 'o', 'vel', 'clip', 'as', 'sc',
+    'gain', 'postgain', 'pan', 'o', 'vel', 'clip', 'as', 'sc', 'env',
   ];
   // The binops are getters on Sig (so `.add.in(x)` reads as it does on a pattern) and are
   // mirrored as getters here too.
@@ -5566,7 +5635,8 @@ function patternSigs(sig) {
       if (!ir) return [s];
       // An env()'s settings take signals as its bounds do (a knob on the decay).
       const bounds = [ir.min, ir.max, ir.attack, ir.decay, ir.sustain, ir.release, ir.curve].filter((b) => b && typeof b === 'object');
-      return [s, ...(ir.shapePattern ? [ir.shapePattern] : []), ...(ir.rateSig ? [ir.rateSig] : []), ...bounds];
+      // A rhythm's env() lights its rhythm: its hits are what open it.
+      return [s, ...(ir.shapePattern ? [ir.shapePattern] : []), ...(ir.rateSig ? [ir.rateSig] : []), ...(ir.hits ? [ir.hits] : []), ...bounds];
     });
 }
 
@@ -6087,6 +6157,7 @@ const liveKey = (note, index) => (Number.isFinite(index) ? `${note}:${Math.max(0
 
 function handleMidiNoteIn(trackId, note, vel, isOn, index = null) {
   if (!engine || !transport) return;
+  patternCore.stepRecordNote(trackId, note, isOn && vel > 0); // step record (see pattern-core's stepRecordEdge)
   const now = clockOf('a').cycleAt(engine.getTime());
   const key = liveKey(note, index);
   if (isOn && vel > 0) {
@@ -9092,6 +9163,8 @@ const routes = {
     if (body?.tracing !== undefined) patternCore.traceWidget(body?.deck === 'b' ? 'b' : 'a', Number(body?.at), !!body.tracing);
     // { colors }: each bound control's track color, by where its call is - what its pads are lit in.
     if (body?.colors !== undefined) patternCore.setWidgetColors(body?.deck === 'b' ? 'b' : 'a', body.colors);
+    // { names }: what the controller map calls each bound control, by where its call is.
+    if (body?.names !== undefined) patternCore.setWidgetNames(body?.deck === 'b' ? 'b' : 'a', body.names);
     if (body?.on !== undefined) patternCore.setWidgetLearn(!!body.on);
     if (body?.on || body?.bind) {
       try { engine?.enableMidi(); } catch { /* no engine yet; the next evaluation asks again */ }
@@ -9099,6 +9172,10 @@ const routes = {
     if (body?.on !== undefined) syncControllerModes();
     return { status: 200, body: { ok: true } };
   },
+
+  // The controller map (pattern-core's controller-map.mjs): what each connected controller's pads, buttons and
+  // knobs do now - `[{ device, profile, kind, ... }]`.
+  'GET /api/widgets/map': async () => ({ status: 200, body: patternCore.controllerMap(engine ? (await engine.getMidiDestinations()) ?? [] : []) }),
 
   // The code view mixer's controls bound to a controller - a track's mute, solo and fader (see
   // pattern-core's setTrackBindings). Kept in settings.json beside the desk's own mappings
@@ -9136,9 +9213,11 @@ const routes = {
   // color, label }, or { focus: null } - and each deck's tracks with such a widget - { deck, tracks }.
   'POST /api/widgets/focus': async (body) => {
     if (body?.tracks !== undefined) patternCore.setFocusTracks(body?.deck === 'b' ? 'b' : 'a', body.tracks);
+    if (body?.colors !== undefined) patternCore.setFocusTrackColors(body?.deck === 'b' ? 'b' : 'a', body.colors);
+    if (body?.quantize !== undefined) patternCore.setCaptureQuantize(body.quantize);
     if (body?.focus !== undefined) patternCore.setFocus(body.focus);
     if (body?.knobs) patternCore.setFocusKnobs(body.knobs.deck, body.knobs.at, body.knobs.knobs ?? {}, body.knobs.pool ?? null);
-    if (body?.span) patternCore.setFocusSeqSpan(body.span.deck, body.span.at, body.span.span);
+    if (body?.span) patternCore.setFocusSeqSpan(body.span.deck, body.span.at, body.span.span, body.span.scale);
     return { status: 200, body: { ok: true } };
   },
 
@@ -9279,6 +9358,11 @@ const routes = {
   'POST /api/seqMove': async (body) => {
     patternCore.setSeqHand(body?.deck === 'b' ? 'b' : 'a', Number(body?.at), body?.option, body?.value);
     patternCore.feedParamMove(patternCore.seqMove(body));
+    return { status: 200, body: {} };
+  },
+  // An env() setting moved in its editor, kept for the capture (see pattern-core's feedEnvMoves).
+  'POST /api/envMove': async (body) => {
+    patternCore.feedEnvMoves(body ?? {});
     return { status: 200, body: {} };
   },
 

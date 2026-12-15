@@ -71,6 +71,21 @@ test('every pack is on the map by default, and like sits near like', async () =>
   assert.notEqual(shuffled[0], `${ROOT}/kicks/kick0.wav`);
 });
 
+test('new kit: one sound per type the map knows, kick first, named as the pack panel names a file', async () => {
+  const { map } = rig();
+  assert.deepEqual(map.newKit(), { kit: [], types: [], missing: core.KIT_TYPES }, 'no map yet: every type skipped');
+  await map.refresh();
+  const a = map.newKit({ rng: core.mulberry32(1) });
+  assert.deepEqual(a.types, ['kick', 'hat']);
+  assert.equal(splitPoint(a.kit[0]).pack, 'kicks');
+  assert.equal(splitPoint(a.kit[1]).pack, 'hats');
+  assert.equal(map.pointOf(a.kit[1]).label, 'hat');
+  assert.deepEqual(a.missing, core.KIT_TYPES.filter((t) => t !== 'kick' && t !== 'hat'));
+  const rolls = new Set([2, 3, 4, 5, 6].map((seed) => map.newKit({ rng: core.mulberry32(seed) }).kit.join()));
+  assert.ok(rolls.size > 1, 'pressing again rolls another kit');
+  assert.equal(map.reshuffle(a.kit, { rng: () => 0 }).length, 2, 'reshuffle works on the result');
+});
+
 test('a map is kept: a fresh page reads it back and analyzes nothing', async () => {
   const store = memoryStore();
   await rig({ store }).map.refresh();

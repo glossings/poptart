@@ -92,7 +92,8 @@ export function trimEnd(code, kind, from, end) {
 /**
  * The env(...) call around `idx`, and whether `idx` is on its name - the handle. Offsets are the
  * document's: `start` is the name, `open`/`close` the parens. A commented-out or quoted `env(` is
- * not a call, and neither is a method of that name (`x.env(`) or a longer word ending in it.
+ * not a call, and neither is a longer word ending in it. A rhythm's `.env(` (`seq("0 . 0").env({
+ * ... })`, see signal.mjs's Sig#env) is one: it takes the same settings, edited the same way.
  */
 export function findEnvCallAt(code, idx) {
   const text = String(code);
@@ -102,7 +103,7 @@ export function findEnvCallAt(code, idx) {
   let m;
   while ((m = re.exec(text)) !== null) {
     if (isCode[m.index] !== 1) continue;
-    if (m.index > 0 && /[\w$.]/.test(text[m.index - 1])) continue;
+    if (m.index > 0 && /[\w$]/.test(text[m.index - 1])) continue;
     const open = m.index + m[0].length - 1;
     const close = matchClose(text, kind, open);
     if (close < 0) continue;
@@ -240,7 +241,7 @@ export function readEnvCall(code, call) {
  * they apply in order. A literal is rewritten where it stands; a missing setting is added to the
  * object (or an object is written into an empty `env()`); a setting written as anything but a
  * number - or any setting at all of an argument the editor cannot read - is left alone and
- * reported in `skipped`.
+ * reported in `skipped`. A setting given as `{ text }` is written as that code.
  */
 export function envCallEdits(code, call, set) {
   const text = String(code);
@@ -256,6 +257,8 @@ export function envCallEdits(code, call, set) {
       // What a call that leaves it out already says.
       if (set[key] === ENV_FLAGS[key] && !fields[key]) continue;
       value = String(set[key]);
+    } else if (typeof set[key]?.text === 'string') {
+      value = set[key].text; // code written as it is: a capture's knob(...).record(...)
     } else {
       const num = Number(set[key]);
       if (!Number.isFinite(num)) continue;

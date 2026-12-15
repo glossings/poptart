@@ -48,7 +48,7 @@ function grabBlock(startsWith, name) {
 }
 
 const FNS = ['orgRowMatches', 'orgRowCompare', 'orgSavedRow', 'orgTrackRow', 'orgItemRow',
-  'orgBpmText', 'pathBasename'];
+  'orgBpmText', 'orgTrackTags', 'pathBasename'];
 
 // eslint-disable-next-line no-new-func
 const makeOrg = new Function('orgQuery', 'orgSongs', 'songFileExists', 'libDoc', `
@@ -708,4 +708,21 @@ test('rating a selection writes a save by name and a track by id', () => {
   assert.match(body, /delete libDoc\.saves\[name\]/, '...and cleared, not set to zero');
   assert.match(body, /'\/api\/library\/track', \{ ids, fields: \{ rating \} \}/,
     'a track still goes through the route that marks it hand-typed');
+});
+
+// --- song tags on track rows ---
+
+test('a track row carries its song tags by name, and the search and sort read them', () => {
+  const o = makeOrg('', SAVED, {}, { saves: {}, tagDefs: [{ id: 'e', name: 'Energy', color: '#e5484d' }, { id: 'h', name: 'Hard To Mix', color: '#3e9bff' }] });
+  const t = { id: 't1', path: '/m/x.wav', title: 'X', tags: ['h', 'gone', 'e'] };
+  const row = o.orgTrackRow(t);
+  assert.deepEqual(row.tags, ['Hard To Mix', 'Energy'], 'in the record\'s order, an id with no definition skipped');
+  assert.deepEqual(row.tagIds, ['h', 'e']);
+  const hit = (q) => { const x = makeOrg(q, SAVED, {}, { saves: {}, tagDefs: [{ id: 'e', name: 'Energy', color: '#e5484d' }, { id: 'h', name: 'Hard To Mix', color: '#3e9bff' }] }); return x.orgRowMatches(x.orgTrackRow(t)); };
+  assert.equal(hit('energy'), true);
+  assert.equal(hit('tag:mix'), true);
+  assert.equal(hit('tag:synth'), false);
+  assert.equal(o.ORG_COLUMNS.tags.key(row), 'Hard To Mix Energy');
+  const item = o.orgItemRow({ kind: 'file', path: '/m/x.wav', title: 'X', trackId: 't1', tags: ['e'] }, 0);
+  assert.deepEqual(item.tags, ['Energy']);
 });

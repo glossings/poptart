@@ -5,8 +5,9 @@
 // beat falls - so it is on the grid whatever is playing through it. Played by another track's
 // notes (`.fx("Ducker").midi("kick")`) it dips on each note instead, at the note's own sample,
 // which is the way to duck to a kick exactly without listening for it. With a sidechain patched
-// in (`.audio("kick")`) it triggers on that signal's transients. Trigger dips it each time it
-// rises past a half - `.param("Trigger", button())` - and setting it stops the clock dipping on its
+// in (`.audio("kick")`) it triggers on that signal's transients. Trigger dips it too: a rhythm
+// on each hit, timed as a note is, and anything else each time it rises past a half -
+// `.param("Trigger", button())` - and setting it stops the clock dipping on its
 // own, as a route of notes does. Either way the shape is the thing: a curve from the dip's floor back up to full over the
 // length set, which is what a sidechain compressor's release does with far less to set.
 
@@ -53,7 +54,7 @@ export const DUCKER = defineDevice({
     { id: 'threshold', name: 'Threshold', min: -60, max: 0, default: -24, unit: 'dB',
       description: 'The level a sidechained signal has to reach to trigger the dip. Notes trigger it whatever their level.' },
     { id: 'trigger', name: 'Trigger', min: 0, max: 1, default: 0, ui: 'button', saved: false,
-      description: 'Starts a dip each time it rises past a half. Set, it stops the clock dipping on its own.' },
+      description: 'Starts a dip: a rhythm on each hit, anything else each time it rises past a half. Set, it stops the clock dipping on its own.' },
   ],
   figures: [
     {

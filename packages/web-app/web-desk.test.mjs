@@ -681,3 +681,85 @@ test('an FX device window opens on the unit\'s return, and what is set there is 
   assert.equal((await rig.store.get('settings/dj-fx')).chains.dark.code, written);
   assert.equal(await rig.desk.fxPinState(2, 'abc='), null, 'the same state again changes nothing');
 });
+
+// --- a follower's tempo slider ---------------------------------------------------------------------
+
+test('a synced deck following the room wears the rate it plays at, so taking the lead moves nothing', async () => {
+  const rig = makeRig({ '/music/a.wav': { bpm: 128 }, '/music/b.wav': { bpm: 140 } });
+  await rig.call('POST /api/song/load', { deck: 'a', path: '/music/a.wav' });
+  await settle();
+  await rig.call('POST /api/song/play', { deck: 'a' });
+  rig.ctx.advance(1);
+  await rig.call('POST /api/song/load', { deck: 'b', path: '/music/b.wav' });
+  await settle();
+  // Loaded under a room at 128, B's slider is already where 128 is for a 140 track: -8.6%, past
+  // the default range, so the range widens to the first that shows it.
+  const { mixState } = rig.desk.state();
+  assert.equal(mixState.deckTempo.b.range, 10);
+  assert.ok(Math.abs((1 + (mixState.deckTempo.b.frac * 10) / 100) - 128 / 140) < 1e-9);
+  await rig.call('POST /api/song/play', { deck: 'b', now: true });
+  rig.ctx.advance(2);
+  await rig.call('POST /api/song/pause', { deck: 'a' });
+  rig.desk.state(); // the leader is sampled on every desk frame
+  assert.equal(rig.desk.state().songMasterDeck, 'b');
+  // The first touch of the new leader's slider moves the room from where it is, not to 140.
+  const frac = rig.desk.state().mixState.deckTempo.b.frac + 0.01;
+  await rig.call('POST /api/mix/decktempo', { deck: 'b', frac });
+  const bpm = rig.transport.cps * 240;
+  assert.ok(Math.abs(bpm - 128 * (1 + 0.1 * 0.01) / 1) < 0.5, `the room stays near 128, at ${bpm}`);
+});
+
+// --- the room's bars follow the record holding the grid ----------------------------------------
+
+const barPhase = (x) => x - Math.floor(x);
+const phaseGap = (a, b) => { const d = barPhase(a) - barPhase(b); return Math.abs(d - Math.round(d)); };
+
+test('a deck nudged into line that inherits the grid takes the room\'s bars with it', async () => {
+  const rig = makeRig({ '/music/a.wav': { bpm: 120 }, '/music/b.wav': { bpm: 120 }, '/music/c.wav': { bpm: 120 } });
+  await rig.call('POST /api/song/load', { deck: 'a', path: '/music/a.wav' });
+  await rig.call('POST /api/song/load', { deck: 'b', path: '/music/b.wav' });
+  await settle();
+  await rig.call('POST /api/song/play', { deck: 'a' });
+  rig.ctx.advance(1);
+  await rig.call('POST /api/song/play', { deck: 'b' });
+  rig.ctx.advance(3);
+  // The hand pushes B ahead for two seconds, then lets go: B now sits off the room's bar lines.
+  await rig.call('POST /api/song/nudge', { deck: 'b', hold: 1 });
+  rig.ctx.advance(2);
+  await rig.call('POST /api/song/nudge', { deck: 'b', hold: 0 });
+  rig.ctx.advance(1);
+  const { songDecks } = rig.desk.state();
+  const bAt = (t) => songSync.gridPhase(songDecks.b.posSec + (t - songDecks.b.startSec) * songDecks.b.rate, 120, songDecks.b.anchorSec ?? 0);
+  const t0 = rig.ctx.currentTime;
+  assert.ok(phaseGap(bAt(t0), rig.transport.cycleAt(t0)) > 0.005, 'B was nudged off the room\'s bars');
+  // A stops: B takes the grid, and the room's bars move under B.
+  await rig.call('POST /api/song/pause', { deck: 'a' });
+  rig.desk.state();
+  assert.equal(rig.desk.state().songMasterDeck, 'b');
+  const t1 = rig.ctx.currentTime;
+  assert.ok(phaseGap(bAt(t1), rig.transport.cycleAt(t1)) < 1e-6, 'the room is on B\'s bars now');
+  // So the next record starts on B's downbeat, not the old one.
+  await rig.call('POST /api/song/load', { deck: 'a', path: '/music/c.wav' });
+  await settle();
+  await rig.call('POST /api/song/play', { deck: 'a', pos: 0 });
+  const cStart = rig.desk.state().songDecks.a.startSec; // on the audio clock, like the room's
+  assert.ok(phaseGap(rig.transport.cycleAt(cStart), 0) < 1e-6, 'C starts on a bar line of the room');
+  assert.ok(phaseGap(bAt(cStart), 0) < 1e-6, `...which is B's (B at bar phase ${barPhase(bAt(cStart))})`);
+});
+
+test('nudging the record that holds the grid moves the room\'s bars with it', async () => {
+  const rig = makeRig({ '/music/a.wav': { bpm: 120 } });
+  await rig.call('POST /api/song/load', { deck: 'a', path: '/music/a.wav' });
+  await settle();
+  await rig.call('POST /api/song/play', { deck: 'a' });
+  rig.ctx.advance(2);
+  await rig.call('POST /api/song/nudge', { deck: 'a', hold: -1 });
+  rig.ctx.advance(2);
+  await rig.call('POST /api/song/nudge', { deck: 'a', hold: 0 });
+  await rig.call('POST /api/song/nudge', { deck: 'a', jog: 1 });
+  const { songDecks } = rig.desk.state();
+  const a = songDecks.a;
+  const t = rig.ctx.currentTime + 0.5;
+  const aPhase = songSync.gridPhase(a.posSec + (t - a.startSec) * a.rate, 120, a.anchorSec ?? 0);
+  assert.ok(phaseGap(aPhase, rig.transport.cycleAt(t)) < 1e-6);
+});

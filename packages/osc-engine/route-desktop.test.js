@@ -217,6 +217,19 @@ test('Trigger set on the LPG tells it it is struck, until neither Trigger nor a 
   assert.deepEqual(routes(2), [], 'a Filter has no Trigger and is told nothing');
 });
 
+test('a strike from a rhythm on Trigger plays the LPG as a routed note does, at its time', () => {
+  const { e, sent } = engine();
+  e.loadEffect('lead', 'LPG', 1);
+  e.loadEffect('lead', 'Filter', 2);
+  e.strikeDevice('lead', 1, 0.8, 0.25);
+  e.strikeDevice('lead', 2, 1, 0.25);
+  const ons = sent.filter((m) => m.addr === '/poptart/noteOnSlot');
+  assert.deepEqual(ons.map((m) => m.args), [['lead', 1, 60, 0.8, 0.25]], 'into slot 1 at its latency; the Filter is told nothing');
+  const offs = sent.filter((m) => m.addr === '/poptart/noteOffSlot');
+  assert.equal(offs.length, 1);
+  assert.ok(offs[0].args[3] > 0.25 && offs[0].args[3] < 0.26, 'its off a moment after');
+});
+
 test('effectSlots says how far a track\'s effects go, however far that is', () => {
   const { e } = engine();
   for (let slot = 1; slot <= 30; slot++) e.loadEffect('t', 'Filter', slot);

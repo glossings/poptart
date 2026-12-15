@@ -537,7 +537,7 @@ test('the playlists are kept in the desktop shape, and a write answers with what
   // sets under `folder` and stars saves in `saves`, and a document missing any of them took the
   // window down on the web build. The pass and tonight's played marks ride along, as on the desktop.
   assert.deepEqual(await rig.host.call('GET', '/api/library'), {
-    version: 2, tracks: [], playlists: [], active: null, saves: {},
+    version: 2, tracks: [], playlists: [], active: null, saves: {}, tagDefs: [],
     analyzing: null, playedSession: [], playedSaves: [], onDeck: {},
   });
   const kept = await rig.host.call('POST', '/api/library', {

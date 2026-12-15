@@ -14,13 +14,37 @@
 
 import { euclidHits } from './mini.mjs';
 import { acidLoop } from './acid.mjs';
-import { degreeToMidi, midiToDegree, scaleSize } from './notes.mjs';
+import { degreeToMidi, midiToDegree, scaleSize, scaleParts, scaleAtOctave } from './notes.mjs';
 
 /** How many steps seq() with no row has. */
 export const SEQ_DEFAULT_STEPS = 16;
 
+/** A `{ pages }` as a row plays it: a whole number from 1, else 1 (see widgets.mjs's pagesOption). */
+export const pagesOf = (pages) => (Number.isInteger(Number(pages)) && Number(pages) >= 1 ? Number(pages) : 1);
+
+/**
+ * How a row of `n` steps lies on `pages` pages (seq()'s and steps()' `{ pages }`), each page a
+ * cycle: `{ pages, per, len }` - `per` the steps of a page (and of a cycle), `len` the steps the
+ * whole row takes, pages times per. A count that does not split evenly has pages of
+ * ceil(n / pages) steps and a last page that is shorter, the rest of its cycle silent.
+ */
+export function rowPages(n, pages = 1) {
+  const p = pagesOf(pages);
+  const count = Math.max(0, Math.round(Number(n) || 0));
+  const per = Math.max(1, Math.ceil(count / p));
+  return { pages: p, per, len: p * per };
+}
+
 /** Where a row's heights start when its call says no `{ root }`: C3 (60), where a sample plays at its own pitch. */
 export const SEQ_ROOT = 60;
+
+/** The octave an acid() line's root sits in (c3 = 60): C1 is MIDI 36, F1 41, B1 47. */
+export const ACID_ROOT_OCTAVE = 1;
+
+/** The scale an acid() line picks from: `name`, its root in ACID_ROOT_OCTAVE unless the name says an octave. */
+export function acidScale(name) {
+  return scaleParts(name).octave == null ? scaleAtOctave(name, ACID_ROOT_OCTAVE) : String(name).trim();
+}
 
 /**
  * The note a row's height 0 plays, and how many steps of `scaleName` its height 1 is above it:
@@ -28,22 +52,27 @@ export const SEQ_ROOT = 60;
  * scale. `root` is a MIDI note; one not in the scale is the scale's next note up (a scale name's
  * own root only says which notes it has). `span` counts steps of the scale - semitones of
  * "chromatic", seven an octave of a mode, a tuning's own steps, each note of a list of notes - and
- * is two octaves of it when not given. What signal.mjs's seqLine plays, and the head shows.
+ * is two octaves of it when not given. A row that gives no root starts on C3 (SEQ_ROOT), or on the
+ * scale's own root when `home` (acid()'s). What signal.mjs's seqLine plays, and the head shows.
  */
-export function seqReach(scaleName, { root = null, span = null } = {}) {
-  const r = root !== null && Number.isFinite(Number(root)) ? Number(root) : SEQ_ROOT;
-  let degree = midiToDegree(r, scaleName);
+export function seqReach(scaleName, { root = null, span = null, home = false } = {}) {
+  const given = root !== null && Number.isFinite(Number(root));
+  // A row that says no root starts on the scale's own root (acid()'s) when `home`, else on C3.
+  const r = given ? Number(root) : home ? degreeToMidi(0, scaleName) : SEQ_ROOT;
+  let degree = given || !home ? midiToDegree(r, scaleName) : 0;
   while (degreeToMidi(degree, scaleName) < r - 1e-6) degree++;
   while (degreeToMidi(degree - 1, scaleName) >= r - 1e-6) degree--;
   const reach = span !== null && Number.isFinite(Number(span)) ? Math.max(0, Math.round(Number(span))) : 2 * scaleSize(scaleName);
   return { root: degreeToMidi(degree, scaleName), degree, span: reach };
 }
 
-const TOKEN = /^(\d*\.?\d+)(?:([:*])(\d+))?$/;
+const TOKEN = /^(\d*\.?\d+(?:,\d*\.?\d+)*)(?:([:*])(\d+))?$/;
 
 /**
- * The row's steps: `[{ kind, value, length, repeat, from, to }]` - `kind` 'on' or 'rest' - with
- * where each token is in the text. A token that is not a height with a mark is a rest.
+ * The row's steps: `[{ kind, value, values, length, repeat, from, to }]` - `kind` 'on' or 'rest' -
+ * with where each token is in the text. A token that is not a height with a mark is a rest. A hit
+ * is a height, or a stack of them written with commas (`0.2,0.5`), played together: `values` are
+ * its heights from the lowest, and `value` its top one - the height its bar is drawn to.
  */
 export function parseSeqRow(text) {
   const src = String(text ?? '');
@@ -57,7 +86,8 @@ export function parseSeqRow(text) {
     if (!k) out.push({ kind: 'rest', value: null, length: 1, repeat: false, ...at });
     else {
       const length = Math.max(1, Number(k[3] ?? 1));
-      out.push({ kind: 'on', value: Math.min(1, Number(k[1])), length, repeat: k[2] === '*' && length > 1, ...at });
+      const values = [...new Set(k[1].split(',').map((v) => Math.min(1, Number(v))))].sort((a, b) => a - b);
+      out.push({ kind: 'on', value: values[values.length - 1], values, length, repeat: k[2] === '*' && length > 1, ...at });
     }
   }
   return out;
@@ -84,10 +114,23 @@ export function seqNoteOfHeight(height, span) {
   return Math.round(Math.min(1, Math.max(0, Number(height) || 0)) * s);
 }
 
-/** A hit, written as its token: one step bare, a hold `:n`, a repeat `*n`. */
-export function seqToken({ value = 0, length = 1, repeat = false }) {
+/** A hit, written as its token: one step bare, a hold `:n`, a repeat `*n`; a stack (`values`) its heights joined by commas. */
+export function seqToken({ value = 0, values = null, length = 1, repeat = false }) {
   const n = Math.max(1, Math.round(Number(length) || 1));
-  return n === 1 ? fmt(value) : `${fmt(value)}${repeat ? '*' : ':'}${n}`;
+  const heights = values?.length > 1 ? [...new Set(values.map(fmt))].sort((a, b) => a - b).join(',') : fmt(value);
+  return n === 1 ? heights : `${heights}${repeat ? '*' : ':'}${n}`;
+}
+
+/**
+ * A hit `s` with its top height moved to `value`: a stack moves whole, each of its heights by as
+ * much, kept from 0 to 1 - the way a bar dragged or thrown at random moves its chord.
+ */
+export function seqMoveTop(s, value) {
+  const v = Math.min(1, Math.max(0, Number(value) || 0));
+  if (!(s?.values?.length > 1)) return { ...s, value: v, values: [v] };
+  const d = v - s.value;
+  const values = s.values.map((h) => Math.min(1, Math.max(0, h + d)));
+  return { ...s, value: values[values.length - 1], values };
 }
 
 /** A row of `n` steps, every one off: what `seq(16)` stands for. */
@@ -103,16 +146,19 @@ export function seqNotes(steps) {
   const out = [];
   steps.forEach((s, i) => {
     if (s.kind !== 'on') return;
-    if (s.repeat) for (let k = 0; k < s.length; k++) out.push({ index: i + k, length: 1, value: s.value, at: i });
-    else out.push({ index: i, length: s.length, value: s.value, at: i });
+    const values = s.values ?? [s.value];
+    if (s.repeat) for (let k = 0; k < s.length; k++) out.push({ index: i + k, length: 1, value: s.value, values, at: i });
+    else out.push({ index: i, length: s.length, value: s.value, values, at: i });
   });
   return out;
 }
 
 /**
  * How a row plays a pass of its loop (the whole row when it has none), step by step: `{ total,
- * from, to, span, place, starts, notes }`. A step is 1/`total` (the whole row's count) of a cycle
- * either way, and a pass is `span` of them, over and over from cycle 0.
+ * per, from, to, span, place, starts, notes }`. A step is 1/`per` of a cycle either way - the whole
+ * row's count, or with `live.pages` a page's (see rowPages) - and a pass is `span` of them, over
+ * and over from cycle 0. A row with no loop marks on pages that do not split it evenly has its
+ * pass padded with silence to the end of its last page.
  *
  * Mono - seq()'s own way, unless its call says `{ mono: false }` - plays one note at a time by
  * pushing: a hit takes up as many steps as it is long - a held note sounding through them, a
@@ -134,6 +180,7 @@ export function seqTimeline(text, mono = false, live = {}) {
   const steps = parseSeqRow(text);
   const { from, to } = acidLoop(text);
   const total = steps.length || 1;
+  const { per, len } = rowPages(total, live.pages);
   const loop = seqLoopSteps(steps.slice(from, to), live);
   const place = [];
   const source = [];
@@ -154,10 +201,12 @@ export function seqTimeline(text, mono = false, live = {}) {
     if (s.kind !== 'on') return;
     // On the grid a hit begins on its own step; pushed, where the pass has got to.
     const index = mono ? at : j;
-    if (s.repeat) for (let k = 0; k < s.length; k++) notes.push({ index: index + k, length: 1, value: s.value, at: s.at });
-    else notes.push({ index, length: s.length, value: s.value, at: s.at });
+    const values = s.values ?? [s.value];
+    if (s.repeat) for (let k = 0; k < s.length; k++) notes.push({ index: index + k, length: 1, value: s.value, values, at: s.at });
+    else notes.push({ index, length: s.length, value: s.value, values, at: s.at });
   });
-  return { total, from, to, span: place.length || 1, place, source, starts, notes, probe };
+  const whole = from === 0 && to === total;
+  return { total, per, from, to, span: (place.length || 1) + (whole ? len - total : 0), place, source, starts, notes, probe };
 }
 
 /**
@@ -175,14 +224,14 @@ export function seqLoopSteps(loop, { pulses = null, rotate = 0 } = {}) {
   if (span && Number.isFinite(p)) {
     const hits = euclidHits(Math.max(0, Math.min(span, Math.round(p))), span, 0);
     out = loop.map((s, j) => {
-      if (!hits[j]) return { ...s, kind: 'rest', value: null, length: 1, repeat: false, at: j };
+      if (!hits[j]) return { ...s, kind: 'rest', value: null, values: undefined, length: 1, repeat: false, at: j };
       if (s.kind === 'on') return { ...s, at: j };
       let near = null;
       for (let k = 1; k < span && !near; k++) {
         const t = loop[(((j - k) % span) + span) % span];
         if (t.kind === 'on') near = t;
       }
-      return { ...s, kind: 'on', value: near ? near.value : 0, length: near ? near.length : 1, repeat: near ? near.repeat : false, at: j };
+      return { ...s, kind: 'on', value: near ? near.value : 0, values: near ? near.values : [0], length: near ? near.length : 1, repeat: near ? near.repeat : false, at: j };
     });
   }
   const r = Number(rotate);
@@ -236,12 +285,12 @@ export function seqBakePulses(text, pulses) {
   return applyEdits(src, edits);
 }
 
-/** The row step sounding at cycle position `pos`, as seqTimeline lays the row out (`live` its pulses and rotate): what the loop ruler's playhead marks. */
+/** The row step sounding at cycle position `pos`, as seqTimeline lays the row out (`live` its pulses, rotate and pages): what the loop ruler's playhead marks. Null in the silence after a short last page. */
 export function seqPlayStep(text, pos, mono = false, live = {}) {
   const t = seqTimeline(text, mono, live);
   if (!t.place.length) return null;
-  const g = Math.floor(Number(pos) * t.total + 1e-9);
-  return t.place[((g % t.span) + t.span) % t.span];
+  const g = Math.floor(Number(pos) * t.per + 1e-9);
+  return t.place[((g % t.span) + t.span) % t.span] ?? null;
 }
 
 // `edits` ({ from, to, text }, in order, not overlapping) applied to `src`.
@@ -264,8 +313,10 @@ export function setSeqStep(text, index, change) {
   const src = String(text ?? '');
   const s = parseSeqRow(src)[index];
   if (!s) return src;
-  const was = s.kind === 'on' ? s : { value: 0, length: 1, repeat: false };
-  const t = change === '.' ? '.' : seqToken({ ...was, ...change });
+  const was = s.kind === 'on' ? s : { value: 0, values: [0], length: 1, repeat: false };
+  // A new height for a stack moves it whole (see seqMoveTop); `values` given is the stack itself.
+  const moved = change !== '.' && change?.value !== undefined && change.values === undefined ? seqMoveTop(was, change.value) : was;
+  const t = change === '.' ? '.' : seqToken({ ...moved, ...change, values: change.values ?? moved.values });
   return src.slice(0, s.from) + t + src.slice(s.to);
 }
 
@@ -294,7 +345,7 @@ export function randomSeqHeights(text, random = Math.random) {
   for (let i = from; i < to; i++) {
     const s = steps[i];
     if (s?.kind !== 'on') continue;
-    edits.push({ from: s.from, to: s.to, text: seqToken({ ...s, value: random() }) });
+    edits.push({ from: s.from, to: s.to, text: seqToken(seqMoveTop(s, random())) });
   }
   return applyEdits(src, edits);
 }
@@ -358,7 +409,7 @@ export function seqDensityRow(text, amount) {
  */
 export function seqStepAt(text, pos, mono = false, live = {}) {
   const t = seqTimeline(text, mono, live);
-  const at = Math.round(Number(pos) * t.total);
+  const at = Math.round(Number(pos) * t.per);
   const k = ((at % t.span) + t.span) % t.span;
   // The step sounding there as it is drawn, before the loop is turned; in a held note, the one
   // that comes after it, round the loop.
@@ -378,7 +429,7 @@ export function seqTapPress(text, pos, { mono = false, kept = null, live = {} } 
   const { step } = seqStepAt(src, pos, mono, live);
   const steps = parseSeqRow(src);
   const value = steps[step]?.kind === 'on' ? steps[step].value : seqHeightFor(steps, step, kept);
-  return { text: setSeqStep(src, step, { value, length: 1, repeat: false }), step, held: { step, pos: Number(pos) } };
+  return { text: setSeqStep(src, step, { value, length: 1, repeat: false }), step, held: { step, pos: Number(pos), pages: live.pages } };
 }
 
 /**
@@ -388,8 +439,50 @@ export function seqTapPress(text, pos, { mono = false, kept = null, live = {} } 
 export function seqTapRelease(text, pos, held) {
   const src = String(text ?? '');
   if (!held) return src;
-  const total = parseSeqRow(src).length || 1;
-  const length = Math.max(1, Math.round((Number(pos) - held.pos) * total));
+  const { per } = rowPages(parseSeqRow(src).length || 1, held.pages);
+  const length = Math.max(1, Math.round((Number(pos) - held.pos) * per));
   const s = parseSeqRow(src)[held.step];
   return s?.kind === 'on' ? setSeqStep(src, held.step, { length, repeat: false }) : src;
+}
+
+/**
+ * A note (MIDI) played into step `i` of a seq() row (its steps as parseSeqRow counts them), in
+ * `scale`, the row reaching from `root` over `span` steps (seqReach's, as the widget reads them):
+ * `'overdub'` adds it to what the step plays, a chord, and `'overwrite'` puts it in place of it,
+ * keeping the step's length; on a step that is off it is a step of its own either way. A note out
+ * of the row's reach widens it - the root down to the octave of the scale's root at or below it, or
+ * the span up to the octave above it - and every height moves with it, so each step plays the note
+ * it did: `{ text, root, span }`, root and span null when they stay.
+ */
+export function seqPlaceNote(text, i, note, { scale = 'c major', root = null, span = null, mode = 'overdub' } = {}) {
+  const src = String(text ?? '');
+  const steps = parseSeqRow(src);
+  if (!steps[i]) return { text: src, root: null, span: null };
+  const sc = scale || 'c major';
+  const size = scaleSize(sc);
+  const r = seqReach(sc, { root, span });
+  const d = midiToDegree(note, sc);
+  const lo = d < r.degree ? size * Math.floor(d / size) : r.degree;
+  const hi = Math.max(r.degree + r.span, d > r.degree + r.span ? lo + size * Math.ceil((d - lo) / size) : 0);
+  const sp = hi - lo;
+  const heightOf = (deg) => seqHeightOfNote(deg - lo, sp);
+  const moved = lo !== r.degree || sp !== r.span;
+  // every hit's heights as the notes they play, in the widened reach
+  const degOf = (h) => r.degree + Math.round(Math.min(1, Math.max(0, Number(h) || 0)) * r.span);
+  const tokens = steps.map((st) => (st.kind === 'on' && moved ? { ...st, values: st.values.map((h) => heightOf(degOf(h))) } : st));
+  const h = heightOf(d);
+  const cur = tokens[i];
+  tokens[i] = cur.kind !== 'on' ? { kind: 'on', values: [h], length: 1, repeat: false }
+    : mode === 'overwrite' ? { ...cur, values: [h] }
+    : { ...cur, values: [...new Set([...cur.values, h])] };
+  let out = '';
+  let at = 0;
+  steps.forEach((st, j) => {
+    const t = tokens[j];
+    const changed = j === i || (moved && st.kind === 'on');
+    out += src.slice(at, st.from) + (changed ? seqToken({ value: Math.max(...t.values), values: t.values, length: t.length, repeat: t.repeat }) : src.slice(st.from, st.to));
+    at = st.to;
+  });
+  out += src.slice(at);
+  return { text: out, root: lo !== r.degree ? degreeToMidi(lo, sc) : null, span: sp !== r.span ? sp : null };
 }

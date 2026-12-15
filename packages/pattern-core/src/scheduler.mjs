@@ -4,8 +4,9 @@
 // clearParamEnv/setParamCC/clearParamCC/setParamOSC/clearParamOSC/setMidiNotes/clearMidiNotes/
 // getTime, and - all optional -
 // setInputSource/clearInputSource/injectAudio/clearAudioInject/injectMidi/clearMidiInject for the
-// midi()/audio() source + injector routing, and setTrackRunning for the devices that follow
-// whether their track is playing).
+// midi()/audio() source + injector routing, setTrackRunning for the devices that follow
+// whether their track is playing, triggerRoute/strikeDevice for a device's Trigger, and
+// gateParamEnv for a rhythm's env(), which its hits open and close).
 // This class is engine-agnostic by design: anything implementing that interface works
 // unchanged - the OSC engine talking to SuperCollider (see @poptart/osc-engine) is the one in
 // use. Two independent mechanisms run side by side, matching the two ways a Sig can carry
@@ -21,13 +22,15 @@
 //    signal - the last one a midicc() or an osc()) is programmed into the engine once and runs
 //    natively on its audio thread. Any other signal - a product of two modulators, a .when()
 //    over one, a mini string - is polled at a fixed rate, and the engine ramps between polls
-//    (see ARCHITECTURE.md's "Modulation").
+//    (see ARCHITECTURE.md's "Modulation"). The one exception is a step pattern on a device's
+//    Trigger, which strikes the device at each hit, timed like a note (see _scheduleStrikes).
 //    Same signal, same shape either way: a note-gated modulator sampled here reads the track's
-//    own note grid (withNoteGate), which is what the engine gates the native one from too.
+//    own note grid (withNoteGate), which is what the engine gates the native one from too. A
+//    rhythm's env() (Sig#env) is gated by its hits instead, sent like notes (_scheduleEnvHits).
 
 import { audioReadsOf } from './bus-shadow.mjs';
 import { defScopeOf, withDefDeck } from './rolls.mjs';
-import { Sig, steadyValue, sampleBound, CHANNEL_DEFAULTS, channelDefault, GRAIN_CHANNELS, DEFAULT_BEND_RANGE, bendRangeWarning, bendIsMidi, LOOP_MODES, loopModeAt, channelAt, soundingEnd, timeShift, grooveVelScale, endEdgeStep, warnPattern, lfoRateHz, lfoPhaseCount, lfoShapes, resolvePreset, paramExpr, lfoRateChanges, envSettingsAt, ENV_SETTING_KEYS, withNoteGate, withEventSpan, noteGateFromGrid, withSampleLength, currentEventSpan, setTrackGate } from './signal.mjs';
+import { Sig, steadyValue, sampleBound, CHANNEL_DEFAULTS, channelDefault, GRAIN_CHANNELS, DEFAULT_BEND_RANGE, bendRangeWarning, bendIsMidi, LOOP_MODES, loopModeAt, channelAt, soundingEnd, timeShift, grooveVelScale, endEdgeStep, warnPattern, lfoRateHz, lfoPhaseCount, lfoShapes, resolvePreset, paramExpr, lfoRateChanges, envSettingsAt, ENV_SETTING_KEYS, withNoteGate, withEventSpan, noteGateFromGrid, withSampleLength, currentEventSpan, setTrackGate, rhythmHit, rhythmPitched } from './signal.mjs';
 import { scalePitchClasses, parseScaleName, degreeToMidi, quantizeToScale, globalScale, noteToMidi } from './notes.mjs';
 import { pitchSetScale, readsAsMidiNotes } from './harmony.mjs';
 import { songSteps, stepsUnderShift, withClipShift } from './arrange.mjs';
@@ -40,7 +43,7 @@ import { probedRows, withRowProbe, rowStep } from './row-probe.mjs';
 import { setKeysTrack } from './grid-focus.mjs';
 import { stepLocs } from './mini.mjs';
 import { routePlan, routeLatencies, routeControlDefault, routeItems } from './route.mjs';
-import { deviceParamSpec, deviceTakesScale, isCountSpec, unitConversion, unitPosition, unitTree, noteHz, midiHz, midiHzTree, takesHz, secondsPerBeat, BEATS } from './units.mjs';
+import { deviceParamSpec, deviceTakesScale, isCountSpec, unitConversion, unitPosition, unitTree, noteHz, midiHz, midiHzTree, takesHz, secondsPerBeat, BEATS, unitOf } from './units.mjs';
 import { plainText } from './eval-errors.mjs';
 import { ENV_DEFAULTS } from './envctl.mjs';
 
@@ -1215,7 +1218,7 @@ export class Scheduler {
         // Degrees on a device tuned to a scale is read with the scale, never sent as a control
         // (see _degreesEntry): not polled, held or run as a modulator.
         .filter(({ slot, name }) => !(isDegreesName(name) && deviceTakesScale(slot === 0 ? sig.instrument : sig.fxChain?.[slot - 1])))
-        .map(({ slot, name, sig: s }) => ({ slot, name, sig: s })),
+        .map(({ slot, name, sig: s, notes }) => (notes ? { slot, name, sig: s, notes } : { slot, name, sig: s })),
       ...Object.entries(this._channelSigs(sig)).map(([name, s]) => ({ slot: CHANNEL_SLOT, name, sig: s })),
     ];
   }
@@ -1238,6 +1241,9 @@ export class Scheduler {
     const spec = deviceParamSpec(typeof device === 'string' ? device : null, c.name);
     if (!spec) return null; // a plugin: a mapping file is what gives its numbers units
     if (!unit) {
+      // A knob or slider drawn over the control's range reads in the control's own units: 600 on a
+      // cutoff is 600 Hz, where a bare 600 would be a position (see widgets.mjs's rangedWidget).
+      if (c.sig?.ownUnits && unitOf(spec.unit)) return { spec, divide: 1 };
       // A count's number is the count (see units.mjs's isCountSpec): the engine reads a value sent
       // to it as one, and anything the engine runs - a modulator, an expression - is converted to
       // the position it drives the control at, as a value in units is.
@@ -1290,7 +1296,10 @@ export class Scheduler {
         }
       } else if (conv && !conv.count) {
         // Beats are seconds at the tempo of the moment each value is sent (see units.mjs).
-        c = { ...raw, sig: raw.sig.mapValue((v) => unitPosition(conv, v, this.transport.cps)) };
+        const mapped = raw.sig.mapValue((v) => unitPosition(conv, v, this.transport.cps));
+        // A control drawn in the code is followed as it moves, converted or not (see steadyValue).
+        if (raw.sig.widgetLive) mapped.widgetLive = raw.sig.widgetLive;
+        c = { ...raw, sig: mapped };
       }
       const converts = conv && (!conv.notes || midi);
       let node = paramExpr(raw.sig);
@@ -1621,7 +1630,7 @@ export class Scheduler {
     const expanded = this._expanded(sig);
     const polled = new Set(
       expanded.entries
-        .filter((e) => e.slot !== CHANNEL_SLOT && !(e.sig.lfoIR || e.sig.envIR || e.sig.ccIR))
+        .filter((e) => e.slot !== CHANNEL_SLOT && !(e.sig.lfoIR || e.sig.envIR || e.sig.ccIR) && !this._struck(sig, e))
         .map((e) => `${e.slot}:${e.name}`),
     );
     // A control the new code sets with a steady value where it had a pattern (or the other way
@@ -1796,7 +1805,10 @@ export class Scheduler {
     }
     for (const [key, prev] of this._activeModulators) {
       const next = nextModulators.get(key);
-      if (next?.kind === prev.kind) {
+      // An env() gated by the notes and one gated by a rhythm (Sig#env) are different synths.
+      if (next?.kind === prev.kind && Boolean(prev.sig.envIR?.hits) === Boolean(next.sig.envIR?.hits)) {
+        // A rhythm's gate carries on: a hit already sent still has its end to send.
+        if (prev.hitGate) next.hitGate = prev.hitGate;
         // Survives - updated in place below. An LFO the eval left as it was is still the same
         // running synth at the phase it had reached, so what the scheduler knows about that phase
         // goes with it: when it was last anchored, where its phase counts from (the last shape
@@ -1937,6 +1949,12 @@ export class Scheduler {
       // The engine is handed numbers: the pattern stays here, where its changes are scheduled.
       resolved = { ...resolved, ...(rateFromAnchors ? { rateFromAnchors: true } : {}) };
       delete resolved.rateSig;
+    }
+    if (ir.hits) {
+      // A rhythm's env() is gated by the hits sent on their own (see _scheduleEnvHits), not by the
+      // notes: the engine is told so, and handed no pattern.
+      const { hits, hitsPitched, ...rest } = resolved;
+      resolved = { ...rest, hits: true };
     }
     if (m.kind === 'lfo' && lfoAnchored(ir)) {
       // A free LFO is born where the grid says it is now, as the anchors count it (see _anchorAt):
@@ -2168,6 +2186,8 @@ export class Scheduler {
         this._stepReads ??= createStepReads();
         withStepReads(this._stepReads, this._scheduledUntilCycle, () => this._scheduleNoteEdges(this._scheduledUntilCycle, targetCycle, nowSec));
         this._probeRows(this._scheduledUntilCycle, targetCycle);
+        this._scheduleStrikes(this._scheduledUntilCycle, targetCycle);
+        this._scheduleEnvHits(this._scheduledUntilCycle, targetCycle);
         this._scheduleShapeSwaps(this._scheduledUntilCycle, targetCycle);
         this._scheduleRateChanges(this._scheduledUntilCycle, targetCycle);
         this._scheduledUntilCycle = targetCycle;
@@ -2504,6 +2524,82 @@ export class Scheduler {
   // otherwise a continuous vel channel (vel(sine)/vel(0.6)) is sampled at the onset; otherwise it's
   // unset (undefined) and the caller supplies the default (full on a synth, engine default gain on a
   // sampler). Maps to MIDI velocity or sample gain depending on the track kind - one read either way.
+  /**
+   * Whether control `c` of `sig` is a device's Trigger driven by a rhythm: a step pattern (seq(),
+   * steps(), a mini string, n()) on the Trigger of a device struck by notes (a low-pass gate, a
+   * ducker). That is struck on each hit (see _scheduleStrikes) and never polled. Anything else on
+   * Trigger - a button(), a 0/1 signal, a modulator - is polled, and strikes as it rises past a half.
+   */
+  _struck(sig, c) {
+    if (typeof this.engine.strikeDevice !== 'function' || c.slot === CHANNEL_SLOT) return false;
+    if (typeof c.sig?.stepsForCycle !== 'function' || c.sig.lfoIR || c.sig.envIR || c.sig.ccIR) return false;
+    const device = c.slot === 0 ? sig.instrument : sig.fxChain?.[c.slot - 1];
+    return deviceParamSpec(typeof device === 'string' ? device : null, String(c.name))?.id === 'trigger';
+  }
+
+  // A rhythm on a device's Trigger (see _struck): each hit strikes the device in that slot at its
+  // step's onset, timestamped like a note and as early as a note reaching that slot is (see
+  // _compensation). A rest does not strike, and neither does a step of exactly 0 or false - except
+  // in a pattern of notes or degrees, where 0 is a note and every step that sounds strikes. The
+  // strike's velocity is the step's own, else full; the device scales it by its Level.
+  _scheduleStrikes(fromCycle, toCycle) {
+    const sig = this.pattern;
+    for (const c of this._expanded(sig).entries) {
+      if (!this._struck(sig, c)) continue;
+      const pitched = rhythmPitched(c.sig, c.notes);
+      for (const { step, cycle, delta } of this._songSteps(c.sig.stepsForCycle, fromCycle, toCycle)) {
+        if (!rhythmHit(step, pitched)) continue;
+        const songStart = cycle + step.start;
+        const atSec = this.transport.secAt(songStart - delta);
+        const vel = channelAt('vel', step, c.sig.noteChannels, atSec, this.transport.cps, songStart) ?? 1;
+        if (!(vel > 0)) continue;
+        this.engine.strikeDevice(this.trackId, c.slot, Math.min(1, vel), atSec - (this._comp?.[c.slot] ?? 0));
+      }
+    }
+  }
+
+  // A rhythm's env() (Sig#env): its gate opens at each hit's onset and closes at the end of the
+  // hit's step, timestamped like a note and as early as a note reaching that slot is. The hits are
+  // walked as edges in time order, so the gate is a held count as the notes' is: a hit inside an
+  // open gate restarts the attack only with `retrigger`, and the gate closes when the last hit
+  // ends. An end lands a hair early (NOTE_OFF_EARLY_SEC), so back-to-back hits close and reopen
+  // it, as back-to-back notes do. A rest, a 0 or false (but for notes) or velocity 0 opens nothing.
+  _scheduleEnvHits(fromCycle, toCycle) {
+    if (typeof this.engine.gateParamEnv !== 'function') return;
+    const cps = this.transport.cps;
+    const untilSec = this.transport.secAt(toCycle);
+    for (const m of this._activeModulators.values()) {
+      const ir = m.sig.envIR;
+      if (m.kind !== 'env' || !ir?.hits) continue;
+      const gate = (m.hitGate ??= { held: 0, ends: [] });
+      const edges = [];
+      for (const { step, cycle, delta } of this._songSteps(ir.hits.stepsForCycle, fromCycle, toCycle)) {
+        if (!rhythmHit(step, ir.hitsPitched)) continue;
+        const songStart = cycle + step.start;
+        const onSec = this.transport.secAt(songStart - delta);
+        const vel = channelAt('vel', step, ir.hits.noteChannels, onSec, cps, songStart);
+        if (vel != null && !(vel > 0)) continue;
+        const endSec = this.transport.secAt(cycle + step.end - delta);
+        edges.push({ atSec: onSec, on: true });
+        gate.ends.push(Math.max(onSec + 0.001, endSec - NOTE_OFF_EARLY_SEC));
+      }
+      gate.ends.sort((a, b) => a - b);
+      while (gate.ends.length && gate.ends[0] < untilSec) edges.push({ atSec: gate.ends.shift(), on: false });
+      // An end before an onset at the same moment: the gate closes, then opens again.
+      edges.sort((a, b) => a.atSec - b.atSec || Number(a.on) - Number(b.on));
+      const early = this._comp?.[m.slot] ?? this._comp?.[0] ?? 0;
+      for (const e of edges) {
+        if (e.on) {
+          if (gate.held === 0 || ir.retrigger) this.engine.gateParamEnv(this.trackId, m.slot, m.name, true, e.atSec - early);
+          gate.held += 1;
+        } else if (gate.held > 0) {
+          gate.held -= 1;
+          if (gate.held === 0) this.engine.gateParamEnv(this.trackId, m.slot, m.name, false, e.atSec - early);
+        }
+      }
+    }
+  }
+
   // Patterned lfo("<pluck swell>"): the engine compiles every named shape up front and holds one
   // of them; this schedules WHICH, on the shape pattern's own step grid, timestamped like a note.
   // A swap restarts the new shape from its beginning - a modulator that changed shape mid-rise and
@@ -3154,6 +3250,7 @@ export class Scheduler {
       const lists = this._pollListParams(applySec, applyCycle);
       for (const c of this._expanded(this.pattern).entries) {
         if (c.sig.lfoIR || c.sig.envIR || c.sig.ccIR) continue; // runs natively, programmed once in setPattern()
+        if (this._struck(this.pattern, c)) continue; // struck on its steps (see _scheduleStrikes)
         if (lists?.has(`${c.slot}:${c.name}`)) continue; // sent whole, above
         // A mixer control being dragged holds this one at the value under your finger (see
         // holdChannel); the pattern's own value is what it returns to when you let go. Read with a

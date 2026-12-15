@@ -23,6 +23,7 @@ function fakeIndex() {
     neighbors(p, k) { calls.push(['neighbors', p, k]); return [{ path: '/b/hat.wav', dist: 1.5, label: 'hat' }]; },
     unique(kit, opts) { calls.push(['unique', kit, opts]); return kit.length ? '/a/kick.wav' : null; },
     reshuffle(kit) { calls.push(['reshuffle', kit]); return kit.map(() => '/a/kick.wav'); },
+    newKit(opts) { calls.push(['newKit', opts]); return { kit: ['/a/kick.wav', '/b/hat.wav'], types: ['kick', 'hat'], missing: ['snare'] }; },
   };
   return { ix, calls };
 }
@@ -127,4 +128,18 @@ test('unique and reshuffle forward the kit and filters', async () => {
   assert.deepStrictEqual(a.calls.pop(), ['reshuffle', ['/b/hat.wav', '/z.wav']]);
   assert.deepStrictEqual(r.body.kit, ['/a/kick.wav', '/a/kick.wav']);
   assert.strictEqual(r.body.points[0].label, 'kick');
+});
+
+test('newKit returns the kit, its types and what is missing, with each point', async () => {
+  const a = api({});
+  let r = await a.routes['POST /api/sampleMap/newKit']({});
+  assert.deepStrictEqual(a.calls.pop(), ['newKit', {}]);
+  assert.strictEqual(r.status, 200);
+  assert.deepStrictEqual(r.body.kit, ['/a/kick.wav', '/b/hat.wav']);
+  assert.deepStrictEqual(r.body.types, ['kick', 'hat']);
+  assert.deepStrictEqual(r.body.missing, ['snare']);
+  assert.strictEqual(r.body.points[0].label, 'kick');
+  assert.strictEqual(r.body.points[1], null);
+  r = await a.routes['POST /api/sampleMap/newKit']({ types: ['hat', 'kick'] });
+  assert.deepStrictEqual(a.calls.pop(), ['newKit', { types: ['hat', 'kick'] }]);
 });

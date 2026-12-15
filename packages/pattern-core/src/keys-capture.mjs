@@ -3,6 +3,10 @@
 // wins when a control moved too. The editor (web-app's client.js, captureAll) does the writing.
 
 import { splitLabeledBlocks, codeMask } from './labels.mjs';
+import { midiToDegree, midiNoteName, scaleSize, DEFAULT_SCALE } from './notes.mjs';
+import { findWidgetCalls, callArgs, positionalArgs, rowSource, optionsIndex, optionNumber, optionEdit, optionWrite, optionsMask } from './widget-calls.mjs';
+import { SEQ_DEFAULT_STEPS, SEQ_ROOT, seqReach, seqRestRow, seqToken, parseSeqRow, seqHeightOfNote, rowPages, pagesOf } from './seq.mjs';
+import { acidLoop } from './acid.mjs';
 
 /** String- and bracket-aware scan from an opening paren to its matching close; -1 if unbalanced. */
 export function matchParen(code, openIdx) {
@@ -216,4 +220,192 @@ export function pitchShiftAfter(code, at) {
 /** `events` with each note moved by `-shift`: the notes for a roll whose later ops will move them back. */
 export function shiftNotes(events, shift) {
   return shift ? events.map((ev) => ({ ...ev, note: ev.note - shift })) : events;
+}
+
+// --- step record ------------------------------------------------------------------------------------
+//
+// A midikeys() track's keys writing steps, timing ignored (see grid-focus.mjs's stepRecordEdge): each
+// step goes into the track's step string, `.note("<c3 e3 [g3,b3] ~ c4 _>*16")` - one step a 16th, so
+// the loop grows a 16th with every step - written beside the keys where a roll would go (rollSlot).
+
+// ---------------------------------------------------------------------------- step record
+
+/**
+ * The seq() a step-recorded track plays, in `block`: `{ call, parsed, text, row, optsText }` -
+ * `text` its row (a count, or no row, as that many steps off), `row` the span its row argument
+ * takes (null when it has none). Null when the block has no seq() call.
+ */
+export function stepSeqIn(code, block) {
+  const src = String(code);
+  const call = findWidgetCalls(src).find((c) => c.kind === 'seq' && c.at >= block.start && c.at < block.end);
+  if (!call) return null;
+  const parsed = callArgs(src, call.open);
+  if (!parsed) return null;
+  const row = positionalArgs('seq', parsed.args)[0] ?? null;
+  const form = row ? rowSource(row.text) : { form: 'none' };
+  if (form.form === 'code') return null;
+  const text = form.form === 'text' ? form.text : seqRestRow(form.form === 'count' ? form.count : SEQ_DEFAULT_STEPS);
+  const o = optionsIndex('seq', parsed.args);
+  return { call, parsed, text, row, optsText: o >= 0 ? parsed.args[o].text : null };
+}
+
+/** `label`'s seq(), as stepSeqIn has it, or null. */
+export function stepSeqOf(code, label) {
+  const track = midikeysTracks(code).find((t) => t.label === label);
+  return track ? stepSeqIn(code, track.block) : null;
+}
+
+/**
+ * The height a row of `{ root, span }` (seqReach's) plays MIDI note `note` at in `scale`: the
+ * scale's nearest step, moved by octaves of it into the row's reach.
+ */
+export function stepHeightOf(note, scale, reach) {
+  const size = scaleSize(scale);
+  let k = midiToDegree(note, scale) - reach.degree;
+  while (k < 0) k += size;
+  while (k > reach.span && k - size >= 0) k -= size;
+  return seqHeightOfNote(Math.min(k, reach.span), reach.span);
+}
+
+/**
+ * The `{ root }` a row needs to hold `notes` (MIDI) in `scale`: the C at or below the lowest note
+ * when it is below the default root (C3) or above the default reach, else null (no option).
+ */
+export function stepRootFor(notes, scale = DEFAULT_SCALE) {
+  if (!notes?.length) return null;
+  const low = Math.min(...notes);
+  const top = seqReach(scale || DEFAULT_SCALE).root + 2 * 12;
+  return low < SEQ_ROOT || low > top ? 12 * Math.floor(low / 12) : null;
+}
+
+/**
+ * Where step `i` of `steps` (parseSeqRow's, played on its grid) is held over from: the index of
+ * the hit before it whose length reaches it, or -1.
+ */
+function heldOver(steps, i) {
+  for (let j = i - 1; j >= 0; j--) if (steps[j].kind === 'on') return j + steps[j].length > i ? j : -1;
+  return -1;
+}
+
+/**
+ * The row with `step` written at `i` (seqRow's tokens, played on its grid): a note or the notes of a
+ * chord as one hit a step long - a stack - and a rest as a step off, either cutting short a hit
+ * held over it; a tie holds the note before it one step longer, over `i`. Null for a tie with no
+ * note before it.
+ */
+function writeStep(tokens, steps, i, step, heights) {
+  const out = tokens.slice();
+  const held = heldOver(steps, i);
+  if (step?.tie) {
+    const from = i > 0 ? (steps[i - 1].kind === 'on' ? i - 1 : heldOver(steps, i - 1)) : -1;
+    if (from < 0) return null;
+    out[from] = seqToken({ ...steps[from], length: i - from + 1, repeat: false });
+    out[i] = '.';
+    return out;
+  }
+  if (held >= 0) out[held] = seqToken({ ...steps[held], length: i - held });
+  out[i] = step?.rest ? '.' : seqToken({ value: heights[heights.length - 1], values: heights, length: 1 });
+  return out;
+}
+
+/**
+ * The edit that writes `step` (stepRecordEdge's: `{ notes }`, `{ rest }` or `{ tie }`) on the end of
+ * the loop of the seq() `label` plays in `code`, the notes as heights of `scale` - the track's, as
+ * its pads lay it out (seqReach's, from the call's `{ root }` and `{ span }`) - `{ from, to, text }`,
+ * or null when there is nothing to write: no such midikeys() track, or a tie with no note before it.
+ *
+ * The steps it plays are its loop, played on its grid (`{ mono: false }`), a step a 16th; a row with
+ * every step off starts its loop at the first, and a full one grows by a page of steps off. A track
+ * with no seq() gets one beside its keys, `.seq("| c | . . .", { mono: false })`: 16 steps,
+ * the first the loop, its root the C at or below the lowest note when that is below C3 or above the
+ * row's reach.
+ */
+export function stepRecordEdit(code, label, step, scale = DEFAULT_SCALE) {
+  const src = String(code);
+  const track = midikeysTracks(src).find((t) => t.label === label);
+  if (!track) return null;
+  const sc = scale || DEFAULT_SCALE;
+  const found = stepSeqIn(src, track.block);
+  if (!found) {
+    if (step?.tie) return null;
+    const notes = step?.notes ?? [];
+    const root = stepRootFor(notes, sc);
+    const reach = seqReach(sc, { root });
+    const heights = notes.map((n) => stepHeightOf(n, sc, reach));
+    const first = step?.rest || !heights.length ? '.' : seqToken({ value: Math.max(...heights), values: heights });
+    const row = `| ${first} | ${seqRestRow(SEQ_DEFAULT_STEPS - 1)}`;
+    const opts = root == null ? '{ mono: false }' : `{ root: ${root}, mono: false }`;
+    // On a line of its own under the keys, and the rest of the chain on the next when it went on
+    // after them on theirs, indented as the chain goes on or two spaces in.
+    const at = rollSlot(src, track.span[1]);
+    const lineStart = src.lastIndexOf('\n', at - 1) + 1;
+    const nextLine = /^[ \t]*\n([ \t]+)\./.exec(src.slice(at));
+    const indent = nextLine ? nextLine[1] : `${/^[ \t]*/.exec(src.slice(lineStart))[0]}  `;
+    const restOnLine = /^[ \t]*\./.test(src.slice(at));
+    return { from: at, to: at, text: `\n${indent}.seq("${row}", ${opts})${restOnLine ? `\n${indent}` : ''}` };
+  }
+  const { text, optsText } = found;
+  const num = (k) => (optsText ? optionNumber(optsText, k) : null);
+  const reach = seqReach(sc, { root: num('root'), span: num('span') });
+  const heights = (step?.notes ?? []).map((n) => stepHeightOf(n, sc, reach));
+  let steps = parseSeqRow(text);
+  let tokens = steps.map((st) => text.slice(st.from, st.to));
+  let { from, to } = acidLoop(text);
+  const pagesSaid = num('pages');
+  let pages = pagesOf(pagesSaid);
+  // A fresh row (every step off, no loop marked) starts its loop at the first step.
+  if (from === 0 && to === steps.length && steps.every((st) => st.kind !== 'on')) to = 0;
+  const i = to;
+  if (i >= tokens.length) {
+    const per = rowPages(tokens.length, pages).per;
+    tokens = tokens.concat(seqRestRow(per).split(' '));
+    pages += 1;
+  }
+  to = i + 1;
+  steps = parseSeqRow(tokens.join(' '));
+  const written = writeStep(tokens, steps, i, step, heights);
+  if (!written) return null;
+  const marked = from === 0 && to === written.length
+    ? written
+    : [...written.slice(0, from), '|', ...written.slice(from, to), '|', ...written.slice(to)];
+  return seqCallEdit(src, found, marked.join(' '), pages !== pagesOf(pagesSaid) ? pages : undefined);
+}
+
+// The edit that writes `rowText` as the row of `found` (stepSeqIn's), `{ mono: false }` into its
+// options, and `{ pages }` as `pages` says - left as written when undefined, taken out for 1.
+function seqCallEdit(src, found, rowText, pages) {
+  const { call, parsed, row, optsText } = found;
+  let cur = src;
+  const apply = (e) => { if (e) cur = cur.slice(0, e.from) + e.text + cur.slice(e.to); };
+  const quoted = `"${rowText}"`;
+  if (row) apply({ from: row.from, to: row.to, text: quoted });
+  else apply({ from: call.open + 1, to: call.open + 1, text: parsed.args.length ? `${quoted}, ` : quoted });
+  const now = () => callArgs(cur, call.open);
+  if (pages !== undefined) apply(optionWrite('seq', now(), 'pages', pages > 1 ? pages : null));
+  if (!/(?:^|[{,\s])mono\s*:\s*false\b/.test(optionsMask(optsText ?? ''))) apply(optionEdit('seq', now(), 'mono', false));
+  return { from: call.open, to: parsed.close + 1, text: cur.slice(call.open, now().close + 1) };
+}
+
+// The edit that clears `found`'s seq() (stepSeqIn's) for a take: 16 steps, all off, on one page -
+// its other options as written.
+const clearEdit = (src, found) => seqCallEdit(src, found, seqRestRow(SEQ_DEFAULT_STEPS), 1);
+
+/**
+ * `code` with a take - `steps`, stepRecordEdge's, in the order played - as the loop of `label`'s
+ * seq(), in place of the one it had (see stepRecordEdit): what Record going off writes.
+ */
+export function stepRecordTake(code, label, steps, scale = DEFAULT_SCALE) {
+  let cur = String(code);
+  const apply = (e) => { if (e) cur = cur.slice(0, e.from) + e.text + cur.slice(e.to); };
+  const found = stepSeqOf(cur, label);
+  if (found) apply(clearEdit(cur, found));
+  for (const step of steps) apply(stepRecordEdit(cur, label, step, scale));
+  return cur;
+}
+
+/** A step as the console lists a take: a note's name, a chord's joined by +, `~` a rest, `_` a tie. */
+export function stepWord(step) {
+  if (step?.rest) return '~';
+  if (step?.tie) return '_';
+  return (step?.notes ?? []).map((n) => midiNoteName(n).toLowerCase()).join('+');
 }

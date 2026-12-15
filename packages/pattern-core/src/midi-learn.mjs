@@ -38,7 +38,7 @@ function waitingFor(device) {
 }
 
 function fed(src) {
-  if (src.kind !== 'cc') return;
+  if (src.kind !== 'cc' || src.performance) return; // a knob performance mode claims fills no bare cc()
   const now = Date.now();
   const key = (cc) => `${src.device}|${src.channel}|${cc}`;
   if (src.cc < 32) coarseSeen.set(key(src.cc), now);
